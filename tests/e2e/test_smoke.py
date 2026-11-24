@@ -1875,3 +1875,165 @@ def test_box_score_dnp_span_clears_when_minutes_arrive(page, e2e_server):
         }''',
         timeout=20000,
     )
+
+
+def test_team_stats_game_logs_tab(page, e2e_server):
+    page.set_viewport_size({'width': 1280, 'height': 900})
+    page.goto(e2e_server + '/team-stats', wait_until='domcontentloaded')
+    _wait(page, '#ts-tabs')
+    _wait(page, '#ts-body .braves-clean-table')
+
+    tab_labels = page.evaluate(
+        '''() => [...document.querySelectorAll('#ts-tabs [role="tab"]')]
+            .map((tab) => (tab.innerText || '').replace(/\\s+/g, ' ').trim())'''
+    )
+    assert tab_labels == ['Box Score', 'Game Logs', 'Rotation', 'Shot Chart', 'Lineup Stats', 'Matchups']
+
+    _select_tab(page, 'Game Logs')
+    page.locator('#ts-game-logs').get_by_text('Select a team.').wait_for(state='visible', timeout=15000)
+    assert page.locator('#ts-show-opp').is_visible() is True
+
+    page.locator('#ts-team').click()
+    page.get_by_role('option', name=HOME, exact=True).click()
+    page.locator('#ts-game-logs a.ts-game-log-date-link').first.wait_for(state='visible', timeout=20000)
+
+    state = page.evaluate(
+        '''() => {
+            const gl = document.getElementById('ts-game-logs');
+            const tables = [...gl.querySelectorAll('.braves-clean-table')];
+            const last = tables[tables.length - 1];
+            const headTexts = [...last.querySelectorAll('thead th')].map((th) => th.innerText.trim());
+            const mainRow = last.querySelector('tbody tr.braves-clean-row:not(.braves-opp-row)');
+            const oppRow = last.querySelector('tbody tr.braves-opp-row');
+            const swInput = document.querySelector('#ts-show-opp input') || document.getElementById('ts-show-opp');
+            const link = last.querySelector('a.ts-game-log-date-link');
+            return {
+                tableCount: tables.length,
+                headHasDate: headTexts.includes('DATE'),
+                headHasTeam: headTexts.includes('TEAM'),
+                headHasOpp: headTexts.includes('OPP'),
+                headHasGp: headTexts.includes('GP'),
+                dateText: link ? link.innerText.trim() : '',
+                dateHref: link ? link.getAttribute('href') : '',
+                mainCells: [...mainRow.querySelectorAll('td')].map((td) => td.innerText.trim()),
+                oppDisplay: oppRow ? getComputedStyle(oppRow).display : '',
+                swDisabled: !!swInput.disabled,
+                swChecked: !!swInput.checked,
+            };
+        }'''
+    )
+    assert state['tableCount'] == 4
+    assert state['headHasDate'] is True
+    assert state['headHasTeam'] is True
+    assert state['headHasOpp'] is True
+    assert state['headHasGp'] is False
+    assert state['dateText'] == '2026-01-15'
+    assert state['dateHref'] == f'/game/plg/{FINISHED_ID}'
+    assert state['mainCells'][:4] == ['2026-01-15', HOME, f'vs {AWAY}', '200:00']
+    assert state['mainCells'][-1] == '88'
+    assert state['oppDisplay'] == 'none'
+    assert state['swDisabled'] is False
+    assert state['swChecked'] is False
+
+    # Toggle Show Opp on in Game Logs without reloading
+    page.locator('#ts-show-opp').click()
+    page.wait_for_function(
+        '''() => {
+            const opp = document.querySelector('#ts-game-logs tr.braves-opp-row');
+            return opp && getComputedStyle(opp).display !== 'none';
+        }''',
+        timeout=10000,
+    )
+    opp_info = page.evaluate(
+        '''() => {
+            const tables = [...document.querySelectorAll('#ts-game-logs .braves-clean-table')];
+            const opp = tables[tables.length - 1].querySelector('tr.braves-opp-row');
+            const cells = [...opp.querySelectorAll('td')];
+            return {
+                texts: cells.map((td) => td.innerText.trim()),
+                bg: getComputedStyle(cells[1]).backgroundColor,
+                align: getComputedStyle(cells[1]).textAlign,
+            };
+        }'''
+    )
+    assert opp_info['texts'][:4] == ['', 'Opp', '', '']
+    assert opp_info['texts'][-1] == '79'
+    assert opp_info['bg'] == 'rgb(241, 245, 249)'
+    assert opp_info['align'] == 'right'
+
+    # Toggle Show Opp back off, switch to Box Score (locked on), then return to Game Logs (unlocked off)
+    page.locator('#ts-show-opp').click()
+    page.wait_for_function(
+        '''() => {
+            const opp = document.querySelector('#ts-game-logs tr.braves-opp-row');
+            return opp && getComputedStyle(opp).display === 'none';
+        }''',
+        timeout=10000,
+    )
+    _select_tab(page, 'Box Score')
+    page.wait_for_function(
+        '''() => {
+            const el = document.querySelector('#ts-show-opp input') || document.getElementById('ts-show-opp');
+            return !!(el && el.disabled && el.checked);
+        }''',
+        timeout=10000,
+    )
+    _select_tab(page, 'Game Logs')
+    page.wait_for_function(
+        '''() => {
+            const el = document.querySelector('#ts-show-opp input') || document.getElementById('ts-show-opp');
+            return !!(el && !el.disabled && !el.checked);
+        }''',
+        timeout=10000,
+    )
+
+    # Period chip filters Game Logs
+    page.locator('#ts-period').get_by_text('1Q', exact=True).click()
+    page.wait_for_function(
+        '''() => {
+            const tables = [...document.querySelectorAll('#ts-game-logs .braves-clean-table')];
+            const row = tables[tables.length - 1]?.querySelector('tbody tr.braves-clean-row:not(.braves-opp-row)');
+            const cells = row ? [...row.querySelectorAll('td')] : [];
+            return cells.length > 0 && cells[cells.length - 1].innerText.trim() === '24';
+        }''',
+        timeout=15000,
+    )
+
+    # Click DATE header sort
+    page.locator('#ts-game-logs th button.ts-sort-hit', has_text='DATE').first.click()
+    page.wait_for_function(
+        '''() => !!document.querySelector('#ts-game-logs th button.ts-sort-hit.is-desc')''',
+        timeout=10000,
+    )
+
+    # Mobile 375px split labels & sticky DATE + 2-row 3-column tabs
+    page.set_viewport_size({'width': 375, 'height': 812})
+    page.wait_for_timeout(300)
+    mobile = page.evaluate(
+        '''() => {
+            const gl = document.getElementById('ts-game-logs');
+            const tables = [...gl.querySelectorAll('.braves-clean-table')];
+            const last = tables[tables.length - 1];
+            const splits = [...last.querySelectorAll('tbody tr.braves-clean-row:not(.braves-opp-row) .ts-team-label.is-split')];
+            return {
+                overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 4,
+                splitCount: splits.length,
+                teamLines: splits[0] ? [
+                    splits[0].querySelector('.ts-team-line1')?.innerText.trim(),
+                    splits[0].querySelector('.ts-team-line2')?.innerText.trim(),
+                ] : [],
+                oppLines: splits[1] ? [
+                    splits[1].querySelector('.ts-team-line1')?.innerText.trim(),
+                    splits[1].querySelector('.ts-team-line2')?.innerText.trim(),
+                ] : [],
+            };
+        }'''
+    )
+    assert mobile['overflow'] is False
+    assert mobile['splitCount'] == 2
+    assert mobile['teamLines'] == ['Taipei Fubon', 'Braves']
+    assert mobile['oppLines'] == ['vs Formosa', 'Dreamers']
+
+    # Clicking DATE navigates to the game page
+    page.locator('#ts-game-logs a.ts-game-log-date-link').first.click()
+    page.wait_for_url(f'**/game/plg/{FINISHED_ID}', timeout=15000)

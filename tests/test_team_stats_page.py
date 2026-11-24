@@ -659,7 +659,7 @@ class TeamStatsShowOppTests(unittest.TestCase):
             if isinstance(node, dmc.TabsTab)
         ]
         self.assertEqual(tabs, [
-            'tab-bs', 'tab-rotation', 'tab-shot-chart', 'tab-lineup', 'tab-matchups',
+            'tab-bs', 'tab-game-logs', 'tab-rotation', 'tab-shot-chart', 'tab-lineup', 'tab-matchups',
         ])
         opponent = next(node for node in _walk(tree) if getattr(node, 'id', None) == 'ts-opponent')
         self.assertIsInstance(opponent, dmc.Select)
@@ -1484,3 +1484,164 @@ class TeamStatsSortChromeTests(unittest.TestCase):
         self.assertEqual(fetch.call_args.kwargs['team'], 'aces')
         self.assertEqual(view.call_args.args[1], sort)
         self.assertFalse(fetch.call_args.kwargs.get('force', False))
+
+
+class TeamStatsGameLogsTests(unittest.TestCase):
+    def test_game_logs_pane_and_callbacks_are_wired(self):
+        layout = team_stats_page.layout()
+        pane = next(node for node in _walk(layout) if getattr(node, 'id', None) == 'ts-game-logs')
+        self.assertEqual(pane.style, {'display': 'none'})
+        sort_store = next(node for node in _walk(layout) if getattr(node, 'id', None) == 'ts-game-logs-sort')
+        self.assertEqual(sort_store.storage_type, 'memory')
+        self.assertIsNone(sort_store.data)
+        show = _callbacks('ts-game-logs.className')
+        self.assertEqual(len(show), 1)
+        self.assertTrue(show[0].get('clientside_function'))
+        self.assertEqual(_pairs(show[0]['inputs']), [('ts-show-opp', 'checked')])
+        render_cb = [
+            item for item in _callbacks('ts-game-logs.children')
+            if not item.get('clientside_function') and 'ts-game-logs-sort.data' not in item['output']
+        ]
+        self.assertEqual(len(render_cb), 1)
+        self.assertIn(('ts-period', 'value'), _pairs(render_cb[0]['inputs']))
+        self.assertIn(('ts-tabs', 'value'), _pairs(render_cb[0]['inputs']))
+        sort_cb = [
+            item for item in _callbacks('ts-game-logs-sort.data')
+            if any('ts-gl-sort-th' in str(dep.get('id')) for dep in item['inputs'])
+        ]
+        self.assertEqual(len(sort_cb), 1)
+
+    def test_show_opp_stays_unlocked_on_game_logs_and_locks_on_box_score(self):
+        # Single team on Game Logs leaves Show Opp unlocked.
+        self.assertEqual(
+            team_stats_page.lock_show_opp('aces', False, False, None, tab='tab-game-logs'),
+            (no_update, no_update, no_update),
+        )
+        # Switching from Box Score locked single-team to Game Logs unlocks and restores memory.
+        self.assertEqual(
+            team_stats_page.lock_show_opp('aces', True, True, False, tab='tab-game-logs'),
+            (False, False, no_update),
+        )
+        # User toggles Show Opp on in Game Logs and switches to Box Score: locks on and saves True.
+        self.assertEqual(
+            team_stats_page.lock_show_opp('aces', True, False, False, tab='tab-bs'),
+            (True, True, True),
+        )
+        # Returning to Game Logs restores True unlocked.
+        self.assertEqual(
+            team_stats_page.lock_show_opp('aces', True, True, True, tab='tab-game-logs'),
+            (True, False, no_update),
+        )
+
+    def test_hidden_tab_pending_error_and_all_teams(self):
+        with self.assertRaises(PreventUpdate):
+            team_stats_page.render_team_game_logs(
+                'tab-bs', {'ok': True}, 'aces', 'all', 'all', 'all', 'all', 0,
+                'PLG', 's', 'REGULAR', None, None,
+            )
+        pending = team_stats_page.render_team_game_logs(
+            'tab-game-logs', {'league': 'PLG', 'season': 'old', 'game_type': 'REGULAR', 'ok': True},
+            'aces', 'all', 'all', 'all', 'all', 0,
+            'PLG', 'old', 'REGULAR', {'league': 'EASL', 'season': 'new', 'game_type': None}, None,
+        )
+        self.assertIn('Skeleton', _names(pending))
+        err = team_stats_page.render_team_game_logs(
+            'tab-game-logs', {'ok': False}, 'aces', 'all', 'all', 'all', 'all', 0,
+            'PLG', 's', 'REGULAR', None, None,
+        )
+        self.assertIsInstance(err, dmc.Alert)
+        with patch.object(team_stats_page, 'team_game_logs_payload') as fetch:
+            all_teams = team_stats_page.render_team_game_logs(
+                'tab-game-logs', {'ok': True}, 'all', 'all', 'all', 'all', 'all', 0,
+                'PLG', 's', 'REGULAR', None, None,
+            )
+        fetch.assert_not_called()
+        self.assertIn('Select a team.', _text_bits(all_teams))
+        self.assertIn('Choose one team.', _text_bits(all_teams))
+
+    def test_render_and_sort_game_logs_cards(self):
+        from dash import html
+
+        cell = lambda text, **extra: {'text': text, 'winner': False, 'opp_best': False, **extra}
+        cards = {
+            'pace': {
+                'id': 'pace', 'title': 'Pace & Four Factors',
+                'columns': ['Date', 'Team', 'Opp', 'Pace', 'eFG%', 'TO%', 'ORB%', 'FT-R'],
+                'rows': [
+                    {'Date': cell('2026-02-01', href='/game/plg/g2'), 'Team': cell('Aces'), 'Opp': cell('vs Bears'), 'Pace': cell('70.0'), 'eFG%': cell('50.0%'), 'TO%': cell('10.0%'), 'ORB%': cell('20.0%'), 'FT-R': cell('25.0%'), 'sort_ts': 200.0},
+                    {'Date': cell('2026-01-01', href='/game/plg/g1'), 'Team': cell('Aces'), 'Opp': cell('@ Cubs'), 'Pace': cell('74.0'), 'eFG%': cell('55.0%'), 'TO%': cell('12.0%'), 'ORB%': cell('22.0%'), 'FT-R': cell('30.0%'), 'sort_ts': 100.0},
+                ],
+                'opp_rows': [
+                    {'Date': cell(''), 'Team': cell('Opp'), 'Opp': cell(''), 'Pace': cell('70.0'), 'eFG%': cell('45.0%'), 'TO%': cell('15.0%'), 'ORB%': cell('18.0%'), 'FT-R': cell('20.0%'), 'opp': True, 'sort_ts': 200.0},
+                    {'Date': cell(''), 'Team': cell('Opp'), 'Opp': cell(''), 'Pace': cell('74.0'), 'eFG%': cell('48.0%'), 'TO%': cell('14.0%'), 'ORB%': cell('19.0%'), 'FT-R': cell('21.0%'), 'opp': True, 'sort_ts': 100.0},
+                ],
+            },
+            'advanced': {
+                'id': 'advanced', 'title': 'ADVANCED',
+                'columns': ['Date', 'Team', 'Opp', 'PPP', 'AS/TO', 'AST%', '3P-R', 'TS%'],
+                'rows': [
+                    {'Date': cell('2026-02-01', href='/game/plg/g2'), 'Team': cell('Aces'), 'Opp': cell('vs Bears'), 'PPP': cell('1.05'), 'AS/TO': cell('1.50'), 'AST%': cell('60.0%'), '3P-R': cell('30.0%'), 'TS%': cell('54.0%'), 'sort_ts': 200.0},
+                    {'Date': cell('2026-01-01', href='/game/plg/g1'), 'Team': cell('Aces'), 'Opp': cell('@ Cubs'), 'PPP': cell('1.12'), 'AS/TO': cell('1.20'), 'AST%': cell('50.0%'), '3P-R': cell('35.0%'), 'TS%': cell('58.0%'), 'sort_ts': 100.0},
+                ],
+                'opp_rows': [
+                    {'Date': cell(''), 'Team': cell('Opp'), 'Opp': cell(''), 'PPP': cell('0.95'), 'AS/TO': cell('1.00'), 'AST%': cell('45.0%'), '3P-R': cell('28.0%'), 'TS%': cell('49.0%'), 'opp': True, 'sort_ts': 200.0},
+                    {'Date': cell(''), 'Team': cell('Opp'), 'Opp': cell(''), 'PPP': cell('1.00'), 'AS/TO': cell('1.10'), 'AST%': cell('48.0%'), '3P-R': cell('32.0%'), 'TS%': cell('51.0%'), 'opp': True, 'sort_ts': 100.0},
+                ],
+            },
+            'key': {
+                'id': 'key', 'title': 'Paint / 2nd Chance / Fastbreak / Off TO / Bench',
+                'columns': ['Date', 'Team', 'Opp', 'PIPM', 'PIPA', 'PIP', 'BP'],
+                'rows': [
+                    {'Date': cell('2026-02-01', href='/game/plg/g2'), 'Team': cell('Aces'), 'Opp': cell('vs Bears'), 'PIPM': cell('10'), 'PIPA': cell('15'), 'PIP': cell('20'), 'BP': cell('14'), 'sort_ts': 200.0},
+                    {'Date': cell('2026-01-01', href='/game/plg/g1'), 'Team': cell('Aces'), 'Opp': cell('@ Cubs'), 'PIPM': cell('12'), 'PIPA': cell('18'), 'PIP': cell('24'), 'BP': cell('18'), 'sort_ts': 100.0},
+                ],
+                'opp_rows': [
+                    {'Date': cell(''), 'Team': cell('Opp'), 'Opp': cell(''), 'PIPM': cell('8'), 'PIPA': cell('12'), 'PIP': cell('16'), 'BP': cell('10'), 'opp': True, 'sort_ts': 200.0},
+                    {'Date': cell(''), 'Team': cell('Opp'), 'Opp': cell(''), 'PIPM': cell('9'), 'PIPA': cell('14'), 'PIP': cell('18'), 'BP': cell('12'), 'opp': True, 'sort_ts': 100.0},
+                ],
+            },
+            'team': {
+                'id': 'team', 'title': None,
+                'columns': ['Date', 'Team', 'Opp', 'Min', 'PTS'],
+                'rows': [
+                    {'Date': cell('2026-02-01', href='/game/plg/g2'), 'Team': cell('Aces'), 'Opp': cell('vs Bears'), 'Min': cell('200:00'), 'PTS': cell('88'), 'sort_ts': 200.0},
+                    {'Date': cell('2026-01-01', href='/game/plg/g1'), 'Team': cell('Aces'), 'Opp': cell('@ Cubs'), 'Min': cell('200:00'), 'PTS': cell('96'), 'sort_ts': 100.0},
+                ],
+                'opp_rows': [
+                    {'Date': cell(''), 'Team': cell('Opp'), 'Opp': cell(''), 'Min': cell(''), 'PTS': cell('79'), 'opp': True, 'sort_ts': 200.0},
+                    {'Date': cell(''), 'Team': cell('Opp'), 'Opp': cell(''), 'Min': cell(''), 'PTS': cell('90'), 'opp': True, 'sort_ts': 100.0},
+                ],
+            },
+        }
+        payload = {'ok': True, 'select_team': False, 'empty': False, 'cards': cards}
+        with patch.object(team_stats_page, '_triggered_id', return_value='ts-tabs'), \
+                patch.object(team_stats_page, 'team_game_logs_payload', return_value=payload):
+            view = team_stats_page.render_team_game_logs(
+                'tab-game-logs', {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR', 'ok': True},
+                'aces', 'all', 'all', 'all', 'all', 0,
+                'PLG', 's', 'REGULAR', None, None,
+            )
+        links = [node for node in _walk(view) if isinstance(node, html.A)]
+        self.assertTrue(links)
+        self.assertEqual(links[0].children, '2026-02-01')
+        self.assertEqual(links[0].href, '/game/plg/g2')
+        gl_buttons = [
+            node for node in _walk(view)
+            if isinstance(node, html.Button) and isinstance(node.id, dict) and node.id.get('type') == 'ts-gl-sort-th'
+        ]
+        self.assertTrue(any(btn.id.get('column') == 'Date' for btn in gl_buttons))
+        self.assertTrue(any(btn.id.get('column') == 'Opp' for btn in gl_buttons))
+        self.assertFalse(any(btn.id.get('column') == 'GP' for btn in gl_buttons))
+
+        with patch.object(team_stats_page, 'ctx') as fake, \
+                patch.object(team_stats_page, 'team_game_logs_payload', return_value=payload):
+            fake.triggered = [{'value': 1}]
+            fake.triggered_id = {'type': 'ts-gl-sort-th', 'card': 'team', 'column': 'PTS'}
+            nxt, sorted_view = team_stats_page.sort_team_game_logs_cards(
+                [1], None, {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR'},
+                'PLG', 's', 'REGULAR', 'all', 'all', 'all', 'all', 'aces',
+            )
+        self.assertEqual(nxt, {'column': 'PTS', 'direction': 'desc'})
+        sorted_links = [node for node in _walk(sorted_view) if isinstance(node, html.A)]
+        self.assertEqual(sorted_links[0].children, '2026-01-01')
+        self.assertIsNone(team_stats_page.clear_team_game_logs_sort(None, None, None, None, None))

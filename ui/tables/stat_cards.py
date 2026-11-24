@@ -43,7 +43,7 @@ def stat_header_label(name):
     return TAIL_LABEL.get(name, name)
 
 
-def _sort_control(label, column, card_id, sort_state):
+def _sort_control(label, column, card_id, sort_state, sort_type='ts-sort-th'):
     direction = None
     if isinstance(sort_state, dict) and sort_state.get('column') == column:
         if sort_state.get('direction') in ('asc', 'desc'):
@@ -53,14 +53,17 @@ def _sort_control(label, column, card_id, sort_state):
         class_name += ' is-' + direction
     return html.Button(
         [label, html.Span(className='ts-sort-mark')],
-        id={'type': 'ts-sort-th', 'card': card_id, 'column': column},
+        id={'type': sort_type, 'card': card_id, 'column': column},
         n_clicks=0,
         type='button',
         className=class_name,
     )
 
 
-def stat_th(label, kind, span=None, cols=None, edge=False, column=None, card_id=None, sort_state=None):
+def stat_th(
+    label, kind, span=None, cols=None, edge=False, column=None,
+    card_id=None, sort_state=None, sort_type='ts-sort-th',
+):
     table_props = {}
     if span:
         table_props['rowSpan'] = span
@@ -71,7 +74,7 @@ def stat_th(label, kind, span=None, cols=None, edge=False, column=None, card_id=
         props['tableProps'] = table_props
     content = label
     if column and card_id:
-        content = _sort_control(label, column, card_id, sort_state)
+        content = _sort_control(label, column, card_id, sort_state, sort_type=sort_type)
     return dmc.TableTh(content, **props)
 
 
@@ -95,7 +98,7 @@ def card_segments(card_id, columns, include_extra_tails=False):
         return [('single', (column,)) for column in columns]
     segments = []
     if card_id == 'team':
-        for name in ('Team', 'GP', 'Min'):
+        for name in ('Date', 'Team', 'Opp', 'GP', 'Min'):
             if name in present:
                 segments.append(('single', (name,)))
         for _title, members, _leaves in SHOT_GROUPS:
@@ -108,7 +111,7 @@ def card_segments(card_id, columns, include_extra_tails=False):
                 segments.append(('single', (column,)))
         return segments
     if card_id == 'key':
-        for name in ('Team', 'GP'):
+        for name in ('Date', 'Team', 'Opp', 'GP'):
             if name in present:
                 segments.append(('single', (name,)))
         for _name, pairs in KEY_STAT_GROUPS:
@@ -118,7 +121,7 @@ def card_segments(card_id, columns, include_extra_tails=False):
         if 'BP' in present:
             segments.append(('single', ('BP',)))
         return segments
-    for name in ('Team', 'GP', 'Pace'):
+    for name in ('Date', 'Team', 'Opp', 'GP', 'Pace'):
         if name in present:
             segments.append(('single', (name,)))
     factors = tuple(column for column in ('eFG%', 'TO%', 'ORB%', 'FT-R') if column in present)
@@ -131,38 +134,38 @@ def edge_columns(card_id, columns, include_extra_tails=False):
     return boundary_columns(card_segments(card_id, columns, include_extra_tails=include_extra_tails))
 
 
-def span_labels(columns, names, edges, card_id=None, sort_state=None):
+_LEAD_LABELS = {'Date': 'DATE', 'Team': 'TEAM', 'Opp': 'OPP', 'GP': 'GP'}
+
+
+def span_labels(columns, names, edges, card_id=None, sort_state=None, sort_type='ts-sort-th'):
     present = set(columns)
     nodes = []
     for name in names:
         if name not in present:
             continue
-        if name == 'Team':
-            label = 'TEAM'
-        elif name == 'GP':
-            label = 'GP'
-        else:
-            label = name.upper()
+        label = _LEAD_LABELS.get(name) or name.upper()
         nodes.append(stat_th(
             label, 'braves-th-span', span=2, edge=name in edges,
             column=name if card_id else None,
             card_id=card_id,
             sort_state=sort_state,
+            sort_type=sort_type,
         ))
     return nodes
 
 
-def card_header_rows(card_id, columns, include_extra_tails=False, sort_state=None, sortable=False):
+def card_header_rows(
+    card_id, columns, include_extra_tails=False, sort_state=None, sortable=False,
+    sort_type='ts-sort-th',
+):
     present = set(columns)
     edges = edge_columns(card_id, columns, include_extra_tails=include_extra_tails)
     sort_card = card_id if sortable else None
     if card_id == 'advanced':
         labels = []
         for column in columns:
-            if column == 'Team':
-                labels.append(('TEAM', column))
-            elif column == 'GP':
-                labels.append(('GP', column))
+            if column in _LEAD_LABELS:
+                labels.append((_LEAD_LABELS[column], column))
             else:
                 labels.append((column, column))
         return [dmc.TableTr([
@@ -171,6 +174,7 @@ def card_header_rows(card_id, columns, include_extra_tails=False, sort_state=Non
                 column=column if sort_card else None,
                 card_id=sort_card,
                 sort_state=sort_state,
+                sort_type=sort_type,
             )
             for label, column in labels
         ])]
@@ -178,7 +182,10 @@ def card_header_rows(card_id, columns, include_extra_tails=False, sort_state=Non
     top = []
     sub = []
     if card_id == 'team':
-        top.extend(span_labels(columns, ('Team', 'GP', 'Min'), edges, sort_card, sort_state))
+        top.extend(span_labels(
+            columns, ('Date', 'Team', 'Opp', 'GP', 'Min'), edges,
+            sort_card, sort_state, sort_type=sort_type,
+        ))
         for title, members, leaves in SHOT_GROUPS:
             if not any(column in present for column in members):
                 continue
@@ -191,6 +198,7 @@ def card_header_rows(card_id, columns, include_extra_tails=False, sort_state=Non
                     column=column if sort_card else None,
                     card_id=sort_card,
                     sort_state=sort_state,
+                    sort_type=sort_type,
                 )
                 for column, leaf in zip(members, leaves)
             )
@@ -205,9 +213,13 @@ def card_header_rows(card_id, columns, include_extra_tails=False, sort_state=Non
                     column=column if sort_card else None,
                     card_id=sort_card,
                     sort_state=sort_state,
+                    sort_type=sort_type,
                 ))
     elif card_id == 'key':
-        top.extend(span_labels(columns, ('Team', 'GP'), edges, sort_card, sort_state))
+        top.extend(span_labels(
+            columns, ('Date', 'Team', 'Opp', 'GP'), edges,
+            sort_card, sort_state, sort_type=sort_type,
+        ))
         for name, pairs in KEY_STAT_GROUPS:
             found = [(column, label) for column, label in pairs if column in present]
             if not found:
@@ -221,6 +233,7 @@ def card_header_rows(card_id, columns, include_extra_tails=False, sort_state=Non
                     column=column if sort_card else None,
                     card_id=sort_card,
                     sort_state=sort_state,
+                    sort_type=sort_type,
                 )
                 for column, label in found
             )
@@ -230,9 +243,13 @@ def card_header_rows(card_id, columns, include_extra_tails=False, sort_state=Non
                 column='BP' if sort_card else None,
                 card_id=sort_card,
                 sort_state=sort_state,
+                sort_type=sort_type,
             ))
     else:
-        top.extend(span_labels(columns, ('Team', 'GP', 'Pace'), edges, sort_card, sort_state))
+        top.extend(span_labels(
+            columns, ('Date', 'Team', 'Opp', 'GP', 'Pace'), edges,
+            sort_card, sort_state, sort_type=sort_type,
+        ))
         factors = [column for column in ('eFG%', 'TO%', 'ORB%', 'FT-R') if column in present]
         if factors:
             top.append(stat_th(
@@ -245,6 +262,7 @@ def card_header_rows(card_id, columns, include_extra_tails=False, sort_state=Non
                     column=factor if sort_card else None,
                     card_id=sort_card,
                     sort_state=sort_state,
+                    sort_type=sort_type,
                 )
                 for factor in factors
             )
@@ -413,15 +431,25 @@ def dmc_table_from_df(df, is_team_summary=True, title=None, away_name=None, home
 
 def team_label_cell(text, keep_vs=False):
     raw = '' if text is None else str(text)
-    name = raw[:-3] if keep_vs and raw.endswith(' vs') else raw
+    prefix = ''
+    suffix = ''
+    name = raw
+    if keep_vs and raw.endswith(' vs'):
+        name = raw[:-3]
+        suffix = ' vs'
+    elif not keep_vs:
+        for lead in ('vs ', '@ '):
+            if raw.startswith(lead):
+                prefix = lead
+                name = raw[len(lead):]
+                break
     first, second = team_name_lines(name)
     if not second:
         return raw
-    suffix = ' vs' if keep_vs else ''
     return html.Span(
         [
-            html.Span(name + suffix, className='ts-team-full'),
-            html.Span(first + suffix, className='ts-team-line1'),
+            html.Span(prefix + name + suffix, className='ts-team-full'),
+            html.Span(prefix + first + suffix, className='ts-team-line1'),
             html.Span(second, className='ts-team-line2'),
         ],
         className='ts-team-label is-split',
@@ -462,7 +490,9 @@ def team_stats_body_rows(card):
             if classes:
                 kwargs['className'] = ' '.join(classes)
             content = text
-            if column == 'Team':
+            if column == 'Date' and isinstance(cell, dict) and cell.get('href') and text:
+                content = html.A(text, href=cell['href'], className='ts-game-log-date-link')
+            elif column == 'Team':
                 content = team_label_cell(
                     text,
                     keep_vs=(
@@ -471,6 +501,8 @@ def team_stats_body_rows(card):
                         and text.endswith(' vs')
                     ),
                 )
+            elif column == 'Opp' and not opp:
+                content = team_label_cell(text)
             cells.append(dmc.TableTd(content, **kwargs))
         class_name = 'braves-clean-row braves-opp-row' if opp else 'braves-clean-row'
         if isinstance(record, dict) and record.get('summary'):
@@ -479,7 +511,7 @@ def team_stats_body_rows(card):
     return rows
 
 
-def team_stats_paper(card, sort_state=None):
+def team_stats_paper(card, sort_state=None, sort_type='ts-sort-th'):
     table = dmc.Table(
         [
             dmc.TableThead(card_header_rows(
@@ -487,6 +519,7 @@ def team_stats_paper(card, sort_state=None):
                 card.get('columns') or [],
                 sort_state=sort_state,
                 sortable=True,
+                sort_type=sort_type,
             )),
             dmc.TableTbody(team_stats_body_rows(card)),
         ],
@@ -516,19 +549,19 @@ def team_stats_paper(card, sort_state=None):
     )
 
 
-def team_stats_cards_view(cards, sort_state=None):
+def team_stats_cards_view(cards, sort_state=None, sort_type='ts-sort-th'):
     return dmc.Stack(
         [
             dmc.SimpleGrid(
                 cols={'base': 1, 'lg': 2},
                 spacing='12px',
                 children=[
-                    team_stats_paper(cards['pace'], sort_state),
-                    team_stats_paper(cards['advanced'], sort_state),
+                    team_stats_paper(cards['pace'], sort_state, sort_type=sort_type),
+                    team_stats_paper(cards['advanced'], sort_state, sort_type=sort_type),
                 ],
             ),
-            team_stats_paper(cards['key'], sort_state),
-            team_stats_paper(cards['team'], sort_state),
+            team_stats_paper(cards['key'], sort_state, sort_type=sort_type),
+            team_stats_paper(cards['team'], sort_state, sort_type=sort_type),
         ],
         gap='sm',
     )

@@ -170,8 +170,19 @@ button.ts-sort-hit.is-asc .ts-sort-mark {
     font-weight: 400;
 }
 
-#ts-body:not(.ts-show-opp) tr.braves-opp-row {
+#ts-body:not(.ts-show-opp) tr.braves-opp-row,
+#ts-game-logs:not(.ts-show-opp) tr.braves-opp-row {
     display: none;
+}
+
+.ts-game-log-date-link {
+    color: var(--brand);
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.ts-game-log-date-link:hover {
+    text-decoration: underline;
 }
 
 .ts-team-line1,

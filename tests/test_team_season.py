@@ -1013,3 +1013,181 @@ class TeamCardSortTests(unittest.TestCase):
         )
         self.assertTrue(ordered['team']['rows'][0].get('summary'))
         self.assertEqual(ordered['team']['opp_rows'][1]['PTS']['text'], '9.0')
+
+
+class TeamGameLogsAndPbpCacheTests(unittest.TestCase):
+    def setUp(self):
+        clear_frames()
+        clear_runtime_caches()
+
+    def tearDown(self):
+        clear_frames()
+        clear_runtime_caches()
+
+    def test_game_logs_single_game_rows_links_prefixes_sorting_and_slices(self):
+        from synergy_reporter.team_season import (
+            build_team_game_logs,
+            next_team_sort,
+            order_team_cards,
+        )
+
+        fixtures = [
+            _fixture(
+                'g1', 'REGULAR', 'CONFIRMED',
+                teamIdHome='aces', teamIdAway='bears',
+                startTimeLocal='2026-01-10T19:00:00',
+            ),
+            _fixture(
+                'g2', 'REGULAR', 'FINISHED',
+                teamIdHome='cubs', teamIdAway='aces',
+                startTimeLocal='2026-02-15T17:00:00',
+            ),
+        ]
+        id_table = {'aces': 'Aces', 'bears': 'Bears', 'cubs': 'Cubs'}
+        totals = pd.DataFrame([
+            _total('g1', 'aces', minutes='PT200M', points=88, pointsTwoMade=20, pointsTwoAttempted=40, assists=18, turnovers=10, pointsInThePaint=32, pointsFromBench=20),
+            _total('g1', 'bears', minutes='PT200M', points=79, pointsTwoMade=18, pointsTwoAttempted=38, assists=14, turnovers=14, pointsInThePaint=28, pointsFromBench=15),
+            _total('g2', 'aces', minutes='PT200M', points=96, pointsTwoMade=24, pointsTwoAttempted=42, assists=22, turnovers=8, pointsInThePaint=40, pointsFromBench=24),
+            _total('g2', 'cubs', minutes='PT200M', points=90, pointsTwoMade=22, pointsTwoAttempted=44, assists=16, turnovers=12, pointsInThePaint=36, pointsFromBench=18),
+        ])
+        periods = pd.DataFrame([
+            _period('g1', 'aces', 1, minutes='PT50M', points=22, pointsTwoMade=5, pointsTwoAttempted=10),
+            _period('g1', 'bears', 1, minutes='PT50M', points=18, pointsTwoMade=4, pointsTwoAttempted=9),
+            _period('g2', 'aces', 1, minutes='PT50M', points=26, pointsTwoMade=7, pointsTwoAttempted=11),
+            _period('g2', 'cubs', 1, minutes='PT50M', points=24, pointsTwoMade=6, pointsTwoAttempted=12),
+            _period('g2', 'aces', 11, minutes='PT25M', points=12, pointsTwoMade=3, pointsTwoAttempted=5),
+            _period('g2', 'cubs', 11, minutes='PT25M', points=6, pointsTwoMade=1, pointsTwoAttempted=4),
+        ])
+        pbp = {
+            'g1': pd.DataFrame([
+                {'periodId': 1, 'entityId': 'aces', 'eventType': '2pt', 'success': True, 'options': {'fastBreak': True}},
+                {'periodId': 1, 'entityId': 'bears', 'eventType': 'turnover', 'success': False, 'options': None},
+            ]),
+            'g2': pd.DataFrame([
+                {'periodId': 1, 'entityId': 'aces', 'eventType': '3pt', 'success': True, 'options': {'secondChance': True}},
+                {'periodId': 11, 'entityId': 'aces', 'eventType': '2pt', 'success': True, 'options': {'fromTurnover': True}},
+                {'periodId': 1, 'entityId': 'cubs', 'eventType': 'turnover', 'success': False, 'options': None},
+            ]),
+        }
+
+        all_teams = build_team_game_logs(
+            fixtures, totals, periods, pbp, id_table, 48, 'REGULAR', 'all', team='all',
+        )
+        self.assertTrue(all_teams['select_team'])
+        self.assertIsNone(all_teams['cards'])
+
+        built = build_team_game_logs(
+            fixtures, totals, periods, pbp, id_table, 48, 'REGULAR', 'all',
+            team='aces', league='PLG', org_id='org-gl',
+        )
+        self.assertFalse(built['select_team'])
+        self.assertFalse(built['empty'])
+        cards = built['cards']
+        self.assertEqual(cards['team']['columns'][:4], ['Date', 'Team', 'Opp', 'Min'])
+        self.assertNotIn('GP', cards['team']['columns'])
+        # Default order: newest game first (g2 on 2026-02-15 before g1 on 2026-01-10)
+        rows = cards['team']['rows']
+        opp_rows = cards['team']['opp_rows']
+        self.assertEqual([r['Date']['text'] for r in rows], ['2026-02-15', '2026-01-10'])
+        self.assertEqual([r['Date']['href'] for r in rows], ['/game/plg/g2', '/game/plg/g1'])
+        self.assertEqual([r['Team']['text'] for r in rows], ['Aces', 'Aces'])
+        self.assertEqual([r['Opp']['text'] for r in rows], ['@ Cubs', 'vs Bears'])
+        self.assertEqual([r['Min']['text'] for r in rows], ['200:00', '200:00'])
+        # Integer single-game counts (no decimal)
+        self.assertEqual([r['PTS']['text'] for r in rows], ['96', '88'])
+        self.assertEqual(cards['key']['rows'][0]['FBP2M']['text'], '0')
+        self.assertEqual(cards['key']['rows'][1]['FBP2M']['text'], '1')
+        # Opp rows
+        self.assertEqual([r['Date']['text'] for r in opp_rows], ['', ''])
+        self.assertEqual([r['Team']['text'] for r in opp_rows], ['Opp', 'Opp'])
+        self.assertEqual([r['Opp']['text'] for r in opp_rows], ['', ''])
+        self.assertEqual([r['Min']['text'] for r in opp_rows], ['', ''])
+        self.assertEqual([r['PTS']['text'] for r in opp_rows], ['90', '79'])
+        # Column-best coloring: Date, Team, Opp, Min uncolored; PTS team winner=96, opp_best=90; TO lower=8 team / 12 opp
+        self.assertFalse(rows[0]['Date']['winner'])
+        self.assertFalse(rows[0]['Opp']['winner'])
+        self.assertFalse(rows[0]['Min']['winner'])
+        self.assertTrue(rows[0]['PTS']['winner'])
+        self.assertFalse(rows[1]['PTS']['winner'])
+        self.assertTrue(opp_rows[0]['PTS']['opp_best'])
+        self.assertFalse(opp_rows[1]['PTS']['opp_best'])
+        self.assertTrue(rows[0]['TO']['winner'])
+        self.assertTrue(opp_rows[0]['TO']['opp_best'])
+
+        # Sort Date asc puts older game first and moves opp_rows along with it
+        date_desc = next_team_sort(None, 'Date')
+        self.assertEqual(date_desc, {'column': 'Date', 'direction': 'desc'})
+        date_asc = next_team_sort(date_desc, 'Date')
+        self.assertEqual(date_asc, {'column': 'Date', 'direction': 'asc'})
+        self.assertIsNone(next_team_sort(date_asc, 'Date'))
+        ordered_date = order_team_cards(cards, date_asc)
+        self.assertEqual([r['Date']['text'] for r in ordered_date['team']['rows']], ['2026-01-10', '2026-02-15'])
+        self.assertEqual([r['PTS']['text'] for r in ordered_date['team']['opp_rows']], ['79', '90'])
+
+        # Sort Opp asc puts '@ Cubs' before 'vs Bears'
+        opp_asc = next_team_sort(None, 'Opp')
+        self.assertEqual(opp_asc, {'column': 'Opp', 'direction': 'asc'})
+        ordered_opp = order_team_cards(cards, opp_asc)
+        self.assertEqual([r['Opp']['text'] for r in ordered_opp['team']['rows']], ['@ Cubs', 'vs Bears'])
+
+        # Overtime period filter keeps only OT game (g2)
+        ot_logs = build_team_game_logs(
+            fixtures, totals, periods, pbp, id_table, 48, 'REGULAR', '11',
+            team='aces', league='PLG', org_id='org-gl',
+        )
+        self.assertEqual([r['Date']['text'] for r in ot_logs['cards']['team']['rows']], ['2026-02-15'])
+        self.assertEqual(ot_logs['cards']['team']['rows'][0]['PTS']['text'], '12')
+        self.assertEqual(ot_logs['cards']['key']['rows'][0]['POT2M']['text'], '1')
+
+    def test_pbp_summary_cache_reuses_and_evicts_on_season_change(self):
+        from inbound.cache import frame_store
+        from synergy_reporter import team_season
+
+        fixtures = [
+            _fixture(
+                'g1', 'REGULAR', 'CONFIRMED',
+                teamIdHome='aces', teamIdAway='bears',
+                startTimeLocal='2026-01-10T19:00:00',
+            ),
+        ]
+        id_table = {'aces': 'Aces', 'bears': 'Bears'}
+        totals = pd.DataFrame([
+            _total('g1', 'aces', minutes='PT200M', points=80, pointsTwoMade=20, pointsTwoAttempted=40),
+            _total('g1', 'bears', minutes='PT200M', points=70, pointsTwoMade=18, pointsTwoAttempted=38),
+        ])
+        periods = pd.DataFrame([
+            _period('g1', 'aces', 1, minutes='PT50M', points=20),
+            _period('g1', 'bears', 1, minutes='PT50M', points=18),
+        ])
+        pbp_df = pd.DataFrame([
+            {'periodId': 1, 'entityId': 'aces', 'eventType': '2pt', 'success': True, 'options': {'fastBreak': True}},
+            {'periodId': 1, 'entityId': 'bears', 'eventType': 'turnover', 'success': False, 'options': None},
+        ])
+        pbp = {'g1': pbp_df}
+        frame_store.pin_season('org-cache', 's1', ['g1'])
+
+        with patch.object(team_season, 'possession_counts', wraps=team_season.possession_counts) as poss_spy, \
+                patch.object(team_season, '_flag_split_counts', wraps=team_season._flag_split_counts) as split_spy:
+            team_season.build_team_cards(
+                fixtures, totals, periods, pbp, id_table, 48, 'REGULAR', 'all',
+                team='all', org_id='org-cache',
+            )
+            self.assertEqual(poss_spy.call_count, 1)
+            self.assertEqual(split_spy.call_count, 1)
+            self.assertIsNotNone(frame_store.get_pbp_summary('org-cache', 'g1', id(pbp_df)))
+
+            # Game Logs and subsequent Box Score slices reuse the cached PBP summary without re-walking
+            team_season.build_team_game_logs(
+                fixtures, totals, periods, pbp, id_table, 48, 'REGULAR', 'all',
+                team='aces', league='PLG', org_id='org-cache',
+            )
+            team_season.build_team_cards(
+                fixtures, totals, periods, pbp, id_table, 48, 'REGULAR', 'all',
+                team='aces', org_id='org-cache',
+            )
+            self.assertEqual(poss_spy.call_count, 1)
+            self.assertEqual(split_spy.call_count, 1)
+
+        # Switching pinned season evicts g1's cached PBP summary
+        frame_store.pin_season('org-cache', 's2', ['other-game'])
+        self.assertIsNone(frame_store.get_pbp_summary('org-cache', 'g1', id(pbp_df)))

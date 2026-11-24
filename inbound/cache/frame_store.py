@@ -38,6 +38,7 @@ _facts = {}
 _fact_attempts = set()
 _summaries = {}
 _lineup_summaries = {}
+_pbp_summaries = {}
 _shirt_source = {}
 _STARTERS = _starters
 _SHIRTS = _shirts
@@ -45,6 +46,7 @@ _FACTS = _facts
 _FACT_ATTEMPTS = _fact_attempts
 _SUMMARIES = _summaries
 _LINEUP_SUMMARIES = _lineup_summaries
+_PBP_SUMMARIES = _pbp_summaries
 _SHIRT_SOURCE = _shirt_source
 
 
@@ -84,6 +86,7 @@ def clear():
         _fact_attempts.clear()
         _summaries.clear()
         _lineup_summaries.clear()
+        _pbp_summaries.clear()
         _shirt_source.clear()
     _singleflight.clear()
 
@@ -101,6 +104,7 @@ def clear_rotation_cache():
         _fact_attempts.clear()
         _summaries.clear()
         _lineup_summaries.clear()
+        _pbp_summaries.clear()
         _shirt_source.clear()
 
 
@@ -232,6 +236,8 @@ def _drop_released(organization_id, released):
                 _summaries.pop(skey, None)
             for skey in [k for k in _lineup_summaries if k[0] == org_str and k[1] == fid]:
                 _lineup_summaries.pop(skey, None)
+            for skey in [k for k in _pbp_summaries if k[0] == org_str and k[1] == fid]:
+                _pbp_summaries.pop(skey, None)
 
 
 def pin_open(organization_id, fixture_id, max_open=OPEN_PIN_LRU_LIMIT):
@@ -445,6 +451,16 @@ def get_lineup_summary(org_id, fixture_id, pbp_id):
 def set_lineup_summary(org_id, fixture_id, pbp_id, summary):
     with _lock:
         _lineup_summaries[(str(org_id), str(fixture_id), pbp_id)] = summary
+
+
+def get_pbp_summary(org_id, fixture_id, pbp_id):
+    with _lock:
+        return _pbp_summaries.get((str(org_id), str(fixture_id), pbp_id))
+
+
+def set_pbp_summary(org_id, fixture_id, pbp_id, summary):
+    with _lock:
+        _pbp_summaries[(str(org_id), str(fixture_id), pbp_id)] = summary
 
 
 def store_shirt(team_id, person_id, number, source):

@@ -83,6 +83,69 @@ def apply_patches():
             if callable(attr):
                 setattr(communicator.Communicator, name, staticmethod(_blocked))
 
+    from tests.e2e.fixtures import AWAY_ID, FINISHED_ID, FINISHED_PLAYOFF_ID, HOME_ID
+
+    def _stats_dict(pts, two_m, two_a, three_m, three_a, ftm, fta, ast, tov, mins='PT200M'):
+        return {
+            'minutes': mins,
+            'points': pts,
+            'pointsTwoMade': two_m,
+            'pointsTwoAttempted': two_a,
+            'pointsThreeMade': three_m,
+            'pointsThreeAttempted': three_a,
+            'freeThrowsMade': ftm,
+            'freeThrowsAttempted': fta,
+            'fieldGoalsMade': two_m + three_m,
+            'fieldGoalsAttempted': two_a + three_a,
+            'fieldGoalsEffectivePercentage': 100.0 * (two_m + 1.5 * three_m) / (two_a + three_a) if (two_a + three_a) else None,
+            'reboundsOffensive': 8,
+            'reboundsDefensive': 24,
+            'rebounds': 32,
+            'reboundsDefensiveAgainst': 20,
+            'assists': ast,
+            'turnovers': tov,
+            'steals': 6,
+            'blocks': 3,
+            'foulsTotal': 16,
+            'foulsDrawn': 15,
+            'pointsInThePaintMade': 16,
+            'pointsInThePaintAttempted': 28,
+            'pointsInThePaint': 32,
+            'pointsSecondChance': 10,
+            'pointsFastBreak': 12,
+            'pointsFromTurnover': 14,
+            'pointsFromBench': 22,
+        }
+
+    _plg_totals = [
+        {'fixtureId': FINISHED_ID, 'entityId': HOME_ID, 'statistics': _stats_dict(88, 24, 40, 8, 24, 16, 18, 20, 10)},
+        {'fixtureId': FINISHED_ID, 'entityId': AWAY_ID, 'statistics': _stats_dict(79, 20, 38, 7, 22, 18, 22, 15, 14)},
+        {'fixtureId': FINISHED_PLAYOFF_ID, 'entityId': HOME_ID, 'statistics': _stats_dict(90, 25, 42, 8, 22, 16, 20, 21, 9)},
+        {'fixtureId': FINISHED_PLAYOFF_ID, 'entityId': AWAY_ID, 'statistics': _stats_dict(85, 22, 40, 9, 24, 14, 18, 17, 12)},
+    ]
+    _plg_periods = [
+        {'fixtureId': FINISHED_ID, 'entityId': HOME_ID, 'periodId': 1, 'statistics': _stats_dict(24, 6, 10, 2, 6, 6, 6, 5, 2, 'PT50M')},
+        {'fixtureId': FINISHED_ID, 'entityId': AWAY_ID, 'periodId': 1, 'statistics': _stats_dict(18, 5, 10, 2, 5, 2, 4, 4, 3, 'PT50M')},
+        {'fixtureId': FINISHED_PLAYOFF_ID, 'entityId': HOME_ID, 'periodId': 1, 'statistics': _stats_dict(25, 7, 11, 2, 5, 5, 6, 6, 2, 'PT50M')},
+        {'fixtureId': FINISHED_PLAYOFF_ID, 'entityId': AWAY_ID, 'periodId': 1, 'statistics': _stats_dict(20, 6, 10, 2, 6, 2, 3, 4, 3, 'PT50M')},
+    ]
+    _pbp_stub = {
+        'data': [
+            {'periodId': 1, 'clock': 'PT09M30S', 'eventType': '2pt', 'entityId': HOME_ID, 'success': True, 'options': {'fastBreak': True}},
+            {'periodId': 1, 'clock': 'PT09M00S', 'eventType': 'turnover', 'entityId': AWAY_ID, 'success': False, 'options': None},
+        ],
+    }
+
+    communicator.Communicator.get_season_team_totals = staticmethod(
+        lambda org_id, _season_id: [] if str(org_id) == SYNERGY_EASL_ORGANIZATION_ID else list(_plg_totals)
+    )
+    communicator.Communicator.get_season_team_periods = staticmethod(
+        lambda org_id, _season_id: [] if str(org_id) == SYNERGY_EASL_ORGANIZATION_ID else list(_plg_periods)
+    )
+    communicator.Communicator.get_game_play_by_play_synergy = staticmethod(
+        lambda *_a, **_k: dict(_pbp_stub)
+    )
+
 
 def _prepare_auth(port):
     import tempfile
