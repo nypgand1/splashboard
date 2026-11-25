@@ -199,6 +199,40 @@ class AuthGateTests(unittest.TestCase):
                         pass
                 self.assertEqual(ctx.exception.code, 4503)
 
+                asset_resp = client.get('/assets/app.css')
+                self.assertEqual(asset_resp.status_code, 200)
+
+    def test_cross_site_post_rejected_with_403(self):
+        cookie = self._cookie_for({
+            'email': LOCKED_ADMIN,
+            'role': 'admin',
+            'issued_at': int(time.time()),
+        })
+        with TestClient(app.server, base_url=self.base_url, follow_redirects=False) as client:
+            client.cookies.set(COOKIE_NAME, cookie)
+            bad_origin = client.post(
+                '/_dash-update-component',
+                json={},
+                headers={'Origin': 'https://evil.example'},
+            )
+            self.assertEqual(bad_origin.status_code, 403)
+            self.assertEqual(bad_origin.json(), {'error': 'forbidden'})
+
+            bad_fetch = client.post(
+                '/logout',
+                headers={'Sec-Fetch-Site': 'cross-site'},
+            )
+            self.assertEqual(bad_fetch.status_code, 403)
+            self.assertEqual(bad_fetch.json(), {'error': 'forbidden'})
+
+            with self.assertRaises(WebSocketDisconnect) as ws_ctx:
+                with client.websocket_connect(
+                    '/_dash-ws-callback',
+                    headers={'Origin': 'https://evil.example'},
+                ):
+                    pass
+            self.assertEqual(ws_ctx.exception.code, 4403)
+
     def test_admin_page_layout_access_control(self):
         self.store.add_user(LOCKED_ADMIN, 'member@example.com', 'member')
         now = int(time.time())

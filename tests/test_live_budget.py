@@ -62,6 +62,14 @@ class LiveBudgetTests(unittest.TestCase):
         self.assertEqual(parse_retry_after('12'), 12.0)
         self.assertEqual(parse_retry_after('nope'), 60.0)
         self.assertEqual(parse_retry_after(-3), 60.0)
+        self.assertEqual(parse_retry_after('86400'), 300.0)
+        self.assertEqual(parse_retry_after('nan'), 60.0)
+
+    def test_in_hold_scopes_to_five_bundle_routes_only(self):
+        self.assertEqual(BUDGET.acquire('hold', 'a', False, 0, 0), 'fetch')
+        self.assertTrue(BUDGET.in_hold('hold', 'pbp'))
+        self.assertFalse(BUDGET.in_hold('hold', 'live'))
+        BUDGET.release('hold')
 
     def test_two_games_burst_then_take_turns(self):
         self.assertEqual(BUDGET.acquire('rot', 'b', False, 0, 0), 'fetch')
@@ -649,3 +657,92 @@ class LiveHttpBudgetTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LiveClockScopeTests(unittest.TestCase):
+    def setUp(self):
+        from synergy_inbounder import live_clock
+        self.live_clock = live_clock
+        live_clock.clear_live_clocks()
+
+    def tearDown(self):
+        self.live_clock.clear_live_clocks()
+
+    def test_other_season_records_do_not_wipe_live_clocks(self):
+        lc = self.live_clock
+        lc.remember('b1vqz', 'live-1', '2Q 3:41')
+        lc.remember('b1vqz', 'done-1', '4Q 0:10')
+        past_season = [{'fixtureId': 'old-1', 'status': 'CONFIRMED'}]
+        lc.forget_finished('b1vqz', past_season)
+        self.assertEqual(lc.recall('b1vqz', 'live-1'), '2Q 3:41')
+        lc.forget_finished('b1vqz', [
+            {'fixtureId': 'live-1', 'status': 'IN_PROGRESS'},
+            {'fixtureId': 'done-1', 'status': 'FINISHED'},
+        ])
+        self.assertEqual(lc.recall('b1vqz', 'live-1'), '2Q 3:41')
+        self.assertIsNone(lc.recall('b1vqz', 'done-1'))
+
+    def test_refresh_summaries_rotates_least_recently_attempted_first(self):
+        from unittest.mock import patch as _patch
+        from synergy_inbounder.communicator import Communicator, SynergyApiError
+        lc = self.live_clock
+        rows = [{'fixtureId': 'g1'}, {'fixtureId': 'g2'}, {'fixtureId': 'g3'}]
+        calls = []
+
+        def fake(org_id, fixture_id):
+            calls.append(fixture_id)
+            if len(calls) % 2 == 0:
+                raise SynergyApiError('live budget full')
+            return {}
+
+        with _patch.object(Communicator, 'get_fixture_live_summary', side_effect=fake):
+            lc.refresh_summaries('b1vqz', rows)
+            lc.refresh_summaries('b1vqz', rows)
+        self.assertEqual(calls, ['g1', 'g2', 'g2', 'g3'])
+
+    def test_refresh_summaries_four_games_does_not_starve_budget_rejected_tail(self):
+        from unittest.mock import patch as _patch
+        from synergy_inbounder.communicator import Communicator, SynergyApiError
+        lc = self.live_clock
+        rows = [{'fixtureId': fid} for fid in ('g1', 'g2', 'g3', 'g4')]
+        succeeded = []
+        budget_left = {'n': 2}
+
+        def fake(org_id, fixture_id):
+            if budget_left['n'] <= 0:
+                raise SynergyApiError('Live budget exhausted')
+            budget_left['n'] -= 1
+            succeeded.append(fixture_id)
+            return {}
+
+        with _patch.object(Communicator, 'get_fixture_live_summary', side_effect=fake):
+            # Tick 1 (t=0): g1, g2 succeed; g3 hits budget
+            lc.refresh_summaries('b1vqz', rows)
+            # Tick 2 (t=35, window still full): g3 hits budget, should not advance past g1/g2
+            lc.refresh_summaries('b1vqz', rows)
+            # Tick 3 (t=70, window reopens): g3 and g4 must run before g1/g2
+            budget_left['n'] = 2
+            lc.refresh_summaries('b1vqz', rows)
+        self.assertEqual(succeeded, ['g1', 'g2', 'g3', 'g4'])
+
+    def test_unplayed_cached_report_does_not_block_live_transition(self):
+        from unittest.mock import patch as _patch
+        from synergy_inbounder.runtime_cache import clear_runtime_caches, get_cached_report
+
+        clear_runtime_caches()
+        builds = []
+
+        class DummyReport:
+            def __init__(self, game_id, organization_id=None):
+                builds.append((game_id, status_box['status']))
+
+        status_box = {'status': 'SCHEDULED'}
+        try:
+            with _patch('synergy_reporter.post_game_report.PostGameReport', DummyReport), \
+                    _patch('synergy_inbounder.runtime_cache.lookup_game_status', side_effect=lambda *a, **k: status_box['status']):
+                get_cached_report('sched-1', 'org-sched')
+                status_box['status'] = 'IN_PROGRESS'
+                get_cached_report('sched-1', 'org-sched')
+            self.assertEqual(builds, [('sched-1', 'SCHEDULED'), ('sched-1', 'IN_PROGRESS')])
+        finally:
+            clear_runtime_caches()

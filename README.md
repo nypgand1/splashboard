@@ -1,6 +1,6 @@
 # Splashboard
 
-A game dashboard for Taipei Fubon Braves. It reads Sportradar DataCore / Synergy basketball REST for PLG (`b1vqz`) and EASL (`b1e0z`), lists the selected league and season on Home, and shows Box Score, Rotation, Shot Chart, Lineup Stats, Matchups, Play-By-Play, and Report on the Game page.
+A game dashboard for Taipei Fubon Braves. It reads Sportradar DataCore / Synergy basketball REST API for PLG (`b1vqz`) and EASL (`b1e0z`), lists the selected league and season on Home (`/`), aggregates season statistics on Team Stats (`/team-stats`), shows Box Score, Rotation, Shot Chart, Lineup Stats, Matchups, Play-By-Play, and Report on the Game page (`/game/<league>/<game_id>`), and manages access on Admin (`/admin`).
 
 ## Requirements
 
@@ -10,7 +10,7 @@ A game dashboard for Taipei Fubon Braves. It reads Sportradar DataCore / Synergy
 ```bash
 python3 -m pip install -r requirements.txt
 cp .env.example .env
-# fill the four SYNERGY_PLG_* and SYNERGY_EASL_* credential variables
+# fill SYNERGY_PLG_* / SYNERGY_EASL_* credentials (and GOOGLE_CLIENT_* for local OAuth sign-in)
 ```
 
 ## Local run
@@ -19,11 +19,11 @@ cp .env.example .env
 uvicorn app:server --host 127.0.0.1 --port 8050 --workers 1
 ```
 
-Open `http://localhost:8050` (not `127.0.0.1`; Google keeps the OAuth state cookie on one host). The live budget is process-local, so the process stays at one worker. Fly uses the same pin in `Procfile`. Sign-in is Google. Without `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` the process still starts, and `POST /login` answers that sign-in is unavailable.
+Open `http://localhost:8050` (not `127.0.0.1`; browsers do not share the OAuth state cookie across `127.0.0.1` and `localhost`). The live budget is process-local, so the process stays at one worker. Fly uses the same pin in `Procfile`. Authentication uses Google OIDC. Without `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` the process still starts, and `POST /login` answers that sign-in is unavailable. Only the permanent admin email (`linweihao.tw@gmail.com`) is seeded by default; for local sign-in with another Google account, add it to `AUTH_BOOTSTRAP_ADMINS` in `.env`.
 
 ## Tests
 
-Tests do not call live Synergy. A clean clone only needs `requirements.txt`; `.env` is optional.
+Tests do not call live Synergy. Running tests on a clean clone requires only installing `requirements.txt`; `.env` is optional.
 
 Unit suite (every change):
 
@@ -31,14 +31,14 @@ Unit suite (every change):
 python3 -m unittest discover -s tests -v
 ```
 
-Browser smoke (before commit, or when UI work is done). First machine also needs Chromium:
+Browser smoke (before commit, or when UI work is done). First-time setup requires installing Chromium once:
 
 ```bash
 python3 -m playwright install chromium
 python3 -m pytest tests/e2e -q
 ```
 
-Smoke drives a local app with fixtures. It does not call live Synergy. `tests/e2e` covers Home, Game, and Report (first-paint, delete page, notes, PDF, sticky).
+Smoke drives a local app with fixtures. It does not call live Synergy. `tests/e2e` covers Home, Team Stats, Game, Auth, and Report (first-paint, delete page, reorder, notes, PDF, sticky). When Report PDF or font code changes, also run the PDF text-extraction check: `python3 -m pytest tests/e2e -q -m pdf_text -o addopts='-q --tb=short'`.
 
 ## Environment variables
 
@@ -48,35 +48,40 @@ Smoke drives a local app with fixtures. It does not call live Synergy. `tests/e2
 | `SYNERGY_PLG_CREDENTIAL_SECRET` | PLG credential secret for the token endpoint |
 | `SYNERGY_EASL_CREDENTIAL_ID` | EASL credential id for the token endpoint |
 | `SYNERGY_EASL_CREDENTIAL_SECRET` | EASL credential secret for the token endpoint |
-| `PORT` | listen port locally or on Fly (Fly default 8080) |
-| `SESSION_SECRET` | signs `splashboard_session`; required on Fly |
+| `PORT` | Listen port locally or on Fly (Fly default 8080) |
+| `SESSION_SECRET` | Signs `splashboard_session`; required on Fly |
 | `GOOGLE_CLIENT_ID` | Google OAuth client id |
 | `GOOGLE_CLIENT_SECRET` | Google OAuth client secret |
-| `AUTH_BOOTSTRAP_ADMINS` | comma-separated extra permanent admins |
+| `AUTH_BOOTSTRAP_ADMINS` | Comma-separated extra permanent admins |
 | `PUBLIC_BASE_URL` | `http://localhost:8050` locally, `https://splashboard.fly.dev` on Fly |
-| `AUTH_DB_PATH` | optional sqlite path; default off Fly is `.auth/auth.db` |
+| `AUTH_DB_PATH` | Optional SQLite path; default off Fly is `.auth/auth.db` (must be `/data/auth.db` on Fly) |
+| `SPLASHBOARD_E2E` | Set by the Playwright harness to omit `dcc.Loading` wrappers around Game panes during browser tests |
 
-Hosts, organization ids, and both season tables live in `synergy_inbounder/settings.py`. They are tracked. Do **not** put credentials in `fly.toml` `[env]`.
+Hosts, organization ids, and both season tables live in `synergy_inbounder/settings.py`. They are committed in git. Do **not** put credentials in `fly.toml` `[env]`.
 
-Locally, use a gitignored `.env` (`python-dotenv` loads it when settings is imported). On Fly, use `fly secrets`.
+Locally, use a gitignored `.env` (`python-dotenv` loads it when `synergy_inbounder/settings.py` is imported). On Fly, use `fly secrets`.
 
 ## Deploy
 
 ```bash
-fly secrets set SYNERGY_PLG_CREDENTIAL_ID='...' SYNERGY_PLG_CREDENTIAL_SECRET='...' SYNERGY_EASL_CREDENTIAL_ID='...' SYNERGY_EASL_CREDENTIAL_SECRET='...' -a splashboard
+fly secrets set \
+  SYNERGY_PLG_CREDENTIAL_ID='...' SYNERGY_PLG_CREDENTIAL_SECRET='...' \
+  SYNERGY_EASL_CREDENTIAL_ID='...' SYNERGY_EASL_CREDENTIAL_SECRET='...' \
+  SESSION_SECRET='...' GOOGLE_CLIENT_ID='...' GOOGLE_CLIENT_SECRET='...' \
+  -a splashboard
 fly deploy
 ```
 
-Set secrets before the first deploy that no longer bakes credentials into the image. Later `fly deploy` runs keep the existing secrets.
+Set secrets before the first deploy. Subsequent `fly deploy` runs preserve existing secrets. On Fly, the `splashboard_auth` 1 GB volume must be mounted at `/data` (resolving `AUTH_DB_PATH` to `/data/auth.db`) and `fly.toml` uses `strategy = "immediate"` because the volume attaches to a single machine (see [Authentication](docs/spec.md#authentication)).
 
-Dash links each file in `assets/` with `?m=` set to a content hash (`asset_url.py`), not the file mtime. The Paketo buildpack freezes mtimes at 1980-01-01, so a mtime query never changes and a phone keeps the previous CSS and JS. The Report font fetch reads that same hash from `#report-font-url`. The name stored inside the PDF stays `NotoSansTC-Regular.ttf`.
+Dash links each file in `assets/` with `?m=` set to a content hash (`asset_url.py`), not the file mtime. The Paketo buildpack freezes mtimes at 1980-01-01, so an mtime query never changes and a mobile browser would keep previous CSS and JS.
 
 ## Architecture
 
-- `inbound/`: Synergy HTTP wave, repository (`inbound/repository.py`), and 3-module cache (`inbound/cache/catalog_cache.py`, `inbound/cache/frame_store.py`, `inbound/cache/live_cache.py`) with shared `SingleflightGroup` coalescing (`inbound/cache/singleflight.py`). `synergy_inbounder/` re-exports compatible entrypoints.
-- `domain/`: Pure basketball calculation and domain rules (`clocks.py`, `periods.py`, `rates.py`, `ids.py`, `schedule_filters.py`, `shot_zones.py`). `synergy_reporter/` orchestrates post-game reports, rotation timelines, and season aggregations over `domain/`.
-- `ui/`: Design tokens (`ui/tokens.py`), shared DMC components (`ui/components.py`), shared 4-card DMC and AG-Grid table builders (`ui/tables/stat_cards.py`, `ui/tables/ag_grid.py`), Plotly/SVG chart renderers (`ui/charts/rotation_fig.py`, `ui/charts/shot_svg.py`), and Game tab controllers (`ui/game_tabs/`).
+- `inbound/` & `synergy_inbounder/`: Synergy HTTP client, parallel wave runner, repository facades (`inbound/repository.py`), priority publisher (`synergy_inbounder/publisher.py`), and 3-module cache (`inbound/cache/catalog_cache.py`, `inbound/cache/frame_store.py`, `inbound/cache/live_cache.py`) with `SingleflightGroup` (`inbound/cache/singleflight.py`).
+- `domain/`: Pure basketball calculation and domain rules (`clocks.py`, `periods.py`, `rates.py`, `ids.py`, `lineups.py`, `schedule_filters.py`, `shot_zones.py`). `synergy_reporter/` orchestrates post-game reports, rotation timelines, and season aggregations over `domain/`.
+- `ui/`: Design tokens (`ui/tokens.py`), shared DMC components (`ui/components.py`), shared 4-card DMC and AG Grid table builders (`ui/tables/stat_cards.py`, `ui/tables/ag_grid.py`), Plotly/SVG chart renderers (`ui/charts/rotation_fig.py`, `ui/charts/shot_svg.py`), and Game tab controllers (`ui/game_tabs/`).
 - `pages/`: Dash `use_pages` route entrypoints (`pages/home.py`, `pages/game.py`, `pages/team_stats.py`, `pages/admin.py`).
-- `auth/`: login policy, sqlite allowlist, Google OIDC, and the ASGI gate. It does not import `domain/`, `inbound/`, `synergy_inbounder/`, `synergy_reporter/`, or `pages/`.
+- `auth/`: Login policy, SQLite allowlist, Google OIDC, and the ASGI gate. It does not import `domain/`, `inbound/`, `synergy_inbounder/`, `synergy_reporter/`, or `pages/`.
 
-Product behavior: `docs/spec.md`. Synergy contract: `docs/synergy.md`. Agent entry: `AGENTS.md`.
+Documentation map: [Product spec](docs/spec.md) · [Synergy contract](docs/synergy.md) · [Domain glossary](CONTEXT.md) · [Agent entry](AGENTS.md).

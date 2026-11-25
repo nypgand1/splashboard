@@ -1245,3 +1245,322 @@ def test_report_imports_csv_and_play_type_tables(page, e2e_server, tmp_path):
     assert '"type": "csv_table"' in stored or '"type":"csv_table"' in stored
     assert 'playtype' in stored
     assert '1.00' in stored
+
+
+def test_report_note_half_width_and_base_height_auto_resize(page, e2e_server):
+    _open_report(page, e2e_server)
+    initial = page.evaluate(
+        '''() => {
+            const paper = document.getElementById('report-paper-page-1');
+            const noteEl = paper.querySelector('[data-text-block]');
+            const noteItem = noteEl.closest('.grid-stack-item');
+            const rotItem = paper.querySelector('.grid-stack-item[data-block-type="rotation"]');
+            const attr = (el, k) => parseInt(el.getAttribute(k) || '0', 10);
+            return {
+                w: attr(noteItem, 'gs-w') || attr(noteItem, 'data-w'),
+                h: attr(noteItem, 'gs-h') || attr(noteItem, 'data-h'),
+                baseH: attr(noteItem, 'data-base-h'),
+                rotY: attr(rotItem, 'gs-y') || attr(rotItem, 'data-y'),
+            };
+        }'''
+    )
+    assert initial == {'w': 6, 'h': 18, 'baseH': 18, 'rotY': 18}
+
+    note = page.locator('#report-paper-page-1 [data-text-block]').first
+    note.click()
+    page.keyboard.type('Single line keeps baseH')
+    after_one = page.evaluate(
+        '''() => {
+            const noteItem = document.querySelector('#report-paper-page-1 [data-text-block]')
+                .closest('.grid-stack-item');
+            return parseInt(noteItem.getAttribute('gs-h') || '0', 10);
+        }'''
+    )
+    assert after_one == 18
+
+    grown = page.evaluate(
+        '''() => {
+            const paper = document.getElementById('report-paper-page-1');
+            const noteEl = paper.querySelector('[data-text-block]');
+            const noteItem = noteEl.closest('.grid-stack-item');
+            const rotItem = paper.querySelector('.grid-stack-item[data-block-type="rotation"]');
+            noteEl.innerHTML = Array.from({ length: 22 }, (_, i) => '<p>Line ' + (i + 1) + '</p>').join('');
+            noteEl.dispatchEvent(new Event('input', { bubbles: true }));
+            return {
+                h: parseInt(noteItem.getAttribute('gs-h') || '0', 10),
+                baseH: parseInt(noteItem.getAttribute('data-base-h') || '0', 10),
+                rotY: parseInt(rotItem.getAttribute('gs-y') || '0', 10),
+            };
+        }'''
+    )
+    assert grown['baseH'] == 18
+    assert grown['h'] > 18
+    assert grown['rotY'] >= grown['h']
+
+    shrunk = page.evaluate(
+        '''() => {
+            const paper = document.getElementById('report-paper-page-1');
+            const noteEl = paper.querySelector('[data-text-block]');
+            const noteItem = noteEl.closest('.grid-stack-item');
+            const rotItem = paper.querySelector('.grid-stack-item[data-block-type="rotation"]');
+            noteEl.innerHTML = '<p>Back to one line</p>';
+            noteEl.dispatchEvent(new Event('input', { bubbles: true }));
+            return {
+                h: parseInt(noteItem.getAttribute('gs-h') || '0', 10),
+                baseH: parseInt(noteItem.getAttribute('data-base-h') || '0', 10),
+                rotY: parseInt(rotItem.getAttribute('gs-y') || '0', 10),
+            };
+        }'''
+    )
+    assert shrunk == {'h': 18, 'baseH': 18, 'rotY': 18}
+
+    page.locator('#report-add-page').click()
+    page.wait_for_function(
+        'document.querySelectorAll("#report-papers .report-paper").length === 5',
+        timeout=15000,
+    )
+    page.locator('#report-page-list .report-page-btn[data-page-index="4"]').click()
+    page.wait_for_function(
+        '''() => {
+            const btn = document.querySelector('#report-page-list .report-page-btn[data-page-index="4"]');
+            const paper = document.querySelector('#report-papers .report-paper:last-child');
+            return !!(btn && btn.classList.contains('is-active') && paper && paper.getAttribute('data-hydrated') === '1');
+        }''',
+        timeout=15000,
+    )
+    page.locator('#report-add-text').click()
+    page.wait_for_function(
+        'document.querySelectorAll("#report-papers .report-paper:last-child [data-text-block]").length === 1',
+        timeout=15000,
+    )
+    added = page.evaluate(
+        '''() => {
+            const paper = document.querySelector('#report-papers .report-paper:last-child');
+            const noteItem = paper.querySelector('[data-text-block]').closest('.grid-stack-item');
+            return {
+                w: parseInt(noteItem.getAttribute('gs-w') || noteItem.getAttribute('data-w') || '0', 10),
+                h: parseInt(noteItem.getAttribute('gs-h') || noteItem.getAttribute('data-h') || '0', 10),
+                baseH: parseInt(noteItem.getAttribute('data-base-h') || '0', 10),
+            };
+        }'''
+    )
+    assert added == {'w': 6, 'h': 4, 'baseH': 4}
+
+
+def test_report_unified_hover_handles_and_title_alignment(page, e2e_server):
+    _open_report(page, e2e_server)
+    table_item = page.locator('#report-paper-page-1 .grid-stack-item[data-block-type="builtin_table"]').first
+    note_item = page.locator('#report-paper-page-1 .grid-stack-item[data-block-type="text"]').first
+
+    idle = page.evaluate(
+        '''() => {
+            const tbl = document.querySelector('#report-paper-page-1 .grid-stack-item[data-block-type="builtin_table"]');
+            const note = document.querySelector('#report-paper-page-1 .grid-stack-item[data-block-type="text"]');
+            const card = tbl.querySelector('.report-block-card');
+            const handle = tbl.querySelector('.grid-stack-item-handle');
+            const remove = tbl.querySelector('.report-block-remove');
+            const row = tbl.querySelector('.report-block-title-row');
+            const title = tbl.querySelector('.report-block-title');
+            const cr = card.getBoundingClientRect();
+            const hr = handle.getBoundingClientRect();
+            const rr = remove.getBoundingClientRect();
+            return {
+                tblHandleOp: getComputedStyle(handle).opacity,
+                tblRemoveOp: getComputedStyle(remove).opacity,
+                noteHandleOp: getComputedStyle(note.querySelector('.grid-stack-item-handle')).opacity,
+                noteRemoveOp: getComputedStyle(note.querySelector('.report-block-remove')).opacity,
+                titleOffset: title.getBoundingClientRect().left - row.getBoundingClientRect().left,
+                handleDx: (hr.left + hr.width / 2) - cr.left,
+                handleDy: (hr.top + hr.height / 2) - cr.top,
+                removeDx: (rr.left + rr.width / 2) - cr.right,
+                removeDy: (rr.top + rr.height / 2) - cr.top,
+            };
+        }'''
+    )
+    assert idle['tblHandleOp'] == '0'
+    assert idle['tblRemoveOp'] == '0'
+    assert idle['noteHandleOp'] == '0'
+    assert idle['noteRemoveOp'] == '0'
+    assert idle['titleOffset'] <= 5
+    assert abs(idle['handleDx']) <= 2
+    assert abs(idle['handleDy']) <= 2
+    assert abs(idle['removeDx']) <= 2
+    assert abs(idle['removeDy']) <= 2
+
+    table_item.hover()
+    page.wait_for_function(
+        '''() => getComputedStyle(
+            document.querySelector('#report-paper-page-1 .grid-stack-item[data-block-type="builtin_table"] .grid-stack-item-handle')
+        ).opacity === '1' ''',
+        timeout=5000,
+    )
+    assert table_item.locator('.report-block-remove').evaluate('el => getComputedStyle(el).opacity') == '1'
+
+    note_item.hover()
+    page.wait_for_function(
+        '''() => getComputedStyle(
+            document.querySelector('#report-paper-page-1 .grid-stack-item[data-block-type="text"] .grid-stack-item-handle')
+        ).opacity === '1' ''',
+        timeout=5000,
+    )
+    assert note_item.locator('.report-block-remove').evaluate('el => getComputedStyle(el).opacity') == '1'
+
+
+def test_report_page_list_drag_reorders_pages_and_papers(page, e2e_server):
+    _open_report(page, e2e_server)
+    _hydrate_report_page(page, 1)
+    _hydrate_report_page(page, 2)
+    _hydrate_report_page(page, 3)
+    before_ids = page.evaluate(
+        '() => [...document.querySelectorAll("#report-papers .report-paper")].map(el => el.id)'
+    )
+    assert before_ids == [
+        'report-paper-page-1',
+        'report-paper-page-2',
+        'report-paper-page-3',
+        'report-paper-page-4',
+    ]
+
+    btn_four = page.locator('#report-page-list .report-page-btn[data-page-index="3"]')
+    btn_three = page.locator('#report-page-list .report-page-btn[data-page-index="2"]')
+    btn_four.drag_to(btn_three)
+
+    page.wait_for_function(
+        '''() => {
+            const papers = [...document.querySelectorAll('#report-papers .report-paper')];
+            return papers[2] && papers[2].id === 'report-paper-page-4';
+        }''',
+        timeout=10000,
+    )
+    step1 = page.evaluate(
+        '''() => {
+            const papers = [...document.querySelectorAll('#report-papers .report-paper')];
+            return {
+                ids: papers.map(el => el.id),
+                minHeights: papers.map(p => Math.min(
+                    ...[...p.querySelectorAll('.grid-stack-item')].map(it => it.getBoundingClientRect().height)
+                )),
+            };
+        }'''
+    )
+    assert step1['ids'] == [
+        'report-paper-page-1',
+        'report-paper-page-2',
+        'report-paper-page-4',
+        'report-paper-page-3',
+    ]
+    assert all(h > 40 for h in step1['minHeights']), step1
+
+    btn_last = page.locator('#report-page-list .report-page-btn[data-page-index="3"]')
+    btn_one = page.locator('#report-page-list .report-page-btn[data-page-index="0"]')
+    btn_last.drag_to(btn_one)
+
+    page.wait_for_function(
+        '''() => {
+            const first = document.querySelector('#report-papers .report-paper');
+            return first && first.id === 'report-paper-page-3';
+        }''',
+        timeout=10000,
+    )
+    after = page.evaluate(
+        '''() => {
+            const papers = [...document.querySelectorAll('#report-papers .report-paper')];
+            const btns = [...document.querySelectorAll('#report-page-list .report-page-btn[data-page-index]')];
+            const labels = btns.map(b => (b.textContent || '').trim());
+            const active = btns.findIndex(b => b.classList.contains('is-active'));
+            const gameId = (document.getElementById('report-game-id').textContent || '').trim();
+            const stored = JSON.parse(localStorage.getItem('splashboard.report.layout.' + gameId) || '{}');
+            return {
+                papers: papers.map(el => el.id),
+                labels: labels,
+                active: active,
+                storedPages: (stored.pages || []).map(p => p.id),
+                firstText: papers[0].innerText || '',
+                minHeights: papers.map(p => Math.min(
+                    ...[...p.querySelectorAll('.grid-stack-item')].map(it => it.getBoundingClientRect().height)
+                )),
+            };
+        }'''
+    )
+    assert after['papers'] == [
+        'report-paper-page-3',
+        'report-paper-page-1',
+        'report-paper-page-2',
+        'report-paper-page-4',
+    ]
+    assert after['labels'] == ['1', '2', '3', '4']
+    assert after['active'] == 0
+    assert after['storedPages'] == ['page-3', 'page-1', 'page-2', 'page-4']
+    assert 'Player Stats' in after['firstText']
+    assert all(h > 40 for h in after['minHeights']), after
+
+
+def test_report_sanitizes_note_html_and_image_src(page, e2e_server):
+    _open_report(page, e2e_server)
+    res = page.evaluate(
+        '''() => {
+            const R = window.splashboardReport;
+            const dirty = '<p><b>OK</b><script>window.__xss=1</script><img src=x onerror="window.__xss=2"><span style="color:#e74c3c;background-image:url(javascript:alert(1))" onclick="window.__xss=3">Red</span><iframe src="https://evil.test"></iframe></p>';
+            const cleaned = R.sanitizeNoteHtml(dirty);
+            return {
+                cleaned: cleaned,
+                xss: window.__xss || null,
+                safePng: R.isSafeImageDataUrl('data:image/png;base64,iVBORw0KGgo='),
+                badSvg: R.isSafeImageDataUrl('data:image/svg+xml;base64,PHN2Zz4='),
+                badJs: R.isSafeImageDataUrl('javascript:alert(1)'),
+            };
+        }'''
+    )
+    assert res['xss'] is None
+    assert '<script' not in res['cleaned'].lower()
+    assert '<iframe' not in res['cleaned'].lower()
+    assert 'onerror' not in res['cleaned'].lower()
+    assert 'onclick' not in res['cleaned'].lower()
+    assert 'javascript:' not in res['cleaned'].lower()
+    assert '<b>OK</b>' in res['cleaned']
+    assert 'color: #e74c3c' in res['cleaned']
+    assert res['safePng'] is True
+    assert res['badSvg'] is False
+    assert res['badJs'] is False
+
+    # Verify live paste into a note block sanitizes BEFORE DOM insertion (no onerror execution)
+    note = page.locator('#report-papers [data-text-block]').first
+    note.wait_for(state='attached', timeout=20000)
+    note.click()
+    paste_res = page.evaluate(
+        '''() => {
+            window.__pasteXss = null;
+            const el = document.querySelector('#report-papers [data-text-block]');
+            el.focus();
+            const dt = new DataTransfer();
+            dt.setData('text/html', '<b>Safe</b><img src=x onerror="window.__pasteXss=1"><script>window.__pasteXss=2</script>');
+            const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+            el.dispatchEvent(ev);
+            return {
+                prevented: ev.defaultPrevented,
+                html: el.innerHTML,
+                xss: window.__pasteXss,
+            };
+        }'''
+    )
+    assert paste_res['prevented'] is True
+    assert paste_res['xss'] is None
+    assert 'onerror' not in paste_res['html'].lower()
+    assert '<script' not in paste_res['html'].lower()
+    assert 'Safe' in paste_res['html']
+
+    # Verify overflowing paste is rejected and restores pre-paste HTML
+    overflow_res = page.evaluate(
+        '''() => {
+            const el = document.querySelector('#report-papers [data-text-block]');
+            el.focus();
+            const before = el.innerHTML;
+            const huge = '<p>' + 'Overflow line '.repeat(80) + '</p>';
+            const dt = new DataTransfer();
+            dt.setData('text/html', huge.repeat(12));
+            const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+            el.dispatchEvent(ev);
+            return { before: before, after: el.innerHTML };
+        }'''
+    )
+    assert overflow_res['after'] == overflow_res['before']

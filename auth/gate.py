@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """Pure ASGI gate. Public paths are an allowlist. Everything else needs a session."""
+import asyncio
 import json
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
+from auth.config import load_config
 from auth.current import Principal, reset, set_principal
 from auth.policy import normalize_email, session_expired
 from auth.store import StoreUnavailable, get_store
@@ -14,6 +16,14 @@ _PUBLIC_EXACT = frozenset({
     '/logout',
     '/_favicon.ico',
 })
+
+_STATIC_PUBLIC_EXACT = frozenset({
+    '/auth/callback',
+    '/logout',
+    '/_favicon.ico',
+})
+
+_SAFE_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
 
 
 def is_public_path(path):
@@ -28,6 +38,55 @@ def is_public_path(path):
         return True
     if path.startswith('/_dash-component-suites/'):
         return True
+    return False
+
+
+def _is_static_public(path):
+    if not is_public_path(path):
+        return False
+    return path in _STATIC_PUBLIC_EXACT or path.startswith('/assets/') or path.startswith('/_dash-component-suites/')
+
+
+def _header(scope, name):
+    target = name.lower().encode('latin-1')
+    for key, value in scope.get('headers') or ():
+        if key.lower() == target:
+            return value.decode('latin-1').strip()
+    return ''
+
+
+def _origin_of(url):
+    parts = urlsplit(url or '')
+    if not parts.scheme or not parts.netloc:
+        return ''
+    return f'{parts.scheme.lower()}://{parts.netloc.lower()}'
+
+
+def _is_cross_site_mutation(scope, method):
+    if method in _SAFE_METHODS:
+        return False
+    sec_fetch_site = _header(scope, 'sec-fetch-site').lower()
+    if sec_fetch_site and sec_fetch_site not in ('same-origin', 'none'):
+        return True
+    origin = _header(scope, 'origin')
+    if origin:
+        norm = _origin_of(origin)
+        if not norm:
+            return True
+        allowed = set()
+        cfg_origin = _origin_of(load_config().public_base_url)
+        if cfg_origin:
+            allowed.add(cfg_origin)
+        host = _header(scope, 'host').lower()
+        scheme = str(scope.get('scheme') or 'http').lower()
+        if scheme == 'ws':
+            scheme = 'http'
+        elif scheme == 'wss':
+            scheme = 'https'
+        if host:
+            allowed.add(f'{scheme}://{host}')
+        if norm not in allowed:
+            return True
     return False
 
 
@@ -74,11 +133,21 @@ class AuthGate:
     async def _http(self, scope, receive, send):
         path = scope.get('path') or '/'
         method = str(scope.get('method') or 'GET').upper()
+        if _is_cross_site_mutation(scope, method):
+            await _json(send, 403, {'error': 'forbidden'})
+            return
+        if _is_static_public(path):
+            token = set_principal(None)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                reset(token)
+            return
         session = scope.get('session')
         principal = None
         unavailable = False
         try:
-            principal = self._lookup(session)
+            principal = await asyncio.to_thread(self._lookup, session)
         except StoreUnavailable:
             unavailable = True
             principal = None
@@ -101,11 +170,14 @@ class AuthGate:
             reset(token)
 
     async def _websocket(self, scope, receive, send):
+        if _is_cross_site_mutation(scope, 'POST'):
+            await _close_websocket(receive, send, 4403)
+            return
         session = scope.get('session')
         principal = None
         unavailable = False
         try:
-            principal = self._lookup(session)
+            principal = await asyncio.to_thread(self._lookup, session)
         except StoreUnavailable:
             unavailable = True
         if unavailable or principal is None:

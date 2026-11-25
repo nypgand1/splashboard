@@ -292,3 +292,47 @@ class UnknownLeagueTests(unittest.TestCase):
         self.assertEqual(payload['_ui'], 'error')
         self.assertEqual(payload['message'], ERROR_GAME)
         self.assertEqual(payload['game_id'], 'gid')
+
+    def test_read_game_drawer_unknown_league_emits_error_stores_without_api(self):
+        import json
+
+        from pages import game as game_page
+        from ui_kit import ERROR_GAME
+
+        with patch.object(game_page, 'note_game') as note_mock:
+            out = game_page.read_game_drawer(
+                0, 'gid-bad', 'unknown-league', None, None, None, None, None, None, 2000,
+            )
+        note_mock.assert_not_called()
+        for store_raw in out[:6]:
+            payload = json.loads(store_raw)
+            self.assertEqual(payload['_ui'], 'error')
+            self.assertEqual(payload['message'], ERROR_GAME)
+            self.assertEqual(payload['game_id'], 'gid-bad')
+
+    def test_invalid_fixture_id_rejected_before_outbound_call(self):
+        from pages import game as game_page
+        from synergy_inbounder.communicator import Communicator, SynergyApiError
+
+        with patch.object(Communicator, 'get_synergy') as get_mock:
+            for bad in ('../other', 'abc?x=1', 'id#frag', 'a b', ''):
+                with self.assertRaises(SynergyApiError):
+                    Communicator.get_game_play_by_play_synergy('b1vqz', bad, live=False)
+                with self.assertRaises(SynergyApiError):
+                    Communicator.get_fixture_live_summary('b1vqz', bad)
+                with self.assertRaises(SynergyApiError):
+                    Communicator.get_season_game_list('b1vqz', bad)
+                with self.assertRaises(SynergyApiError):
+                    Communicator.get_season_team_totals('b1vqz', bad)
+        get_mock.assert_not_called()
+
+        with patch.object(game_page, '_open_report') as open_mock, \
+                patch.object(game_page, '_info_dict') as info_mock:
+            out = game_page.update_pane_lineup(4, 'tab-lineup', '{}', 'gid-1', False, 'bad-league', None)
+            out_bad_id = game_page.update_pane_lineup(4, 'tab-lineup', '{}', '../inject', False, 'plg', None)
+            game_page._paint_info({'_ui': 'error'}, 'gid-1', 'plg')
+            game_page._paint_info({}, '../inject', 'plg')
+        open_mock.assert_not_called()
+        info_mock.assert_not_called()
+        self.assertTrue(out)
+        self.assertTrue(out_bad_id)

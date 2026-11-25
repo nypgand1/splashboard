@@ -149,14 +149,20 @@ def _triggered_id():
 
 
 def _scope_values(scope, filters):
+    from synergy_inbounder.communicator import is_valid_fixture_id
     if isinstance(scope, dict) and scope.get('league') and scope.get('season_id'):
-        return scope['league'], scope['season_id']
+        league = scope['league'] if scope['league'] in (LEAGUE_PLG, LEAGUE_EASL) else LEAGUE_PLG
+        season_id = scope['season_id'] if is_valid_fixture_id(scope['season_id']) else default_season_id(league)
+        return league, season_id
     filters = filters if isinstance(filters, dict) else {}
     league = filters.get('league') or LEAGUE_PLG
     if league not in (LEAGUE_PLG, LEAGUE_EASL):
         league = LEAGUE_PLG
     seasons = filters.get('seasons') if isinstance(filters.get('seasons'), dict) else {}
-    return league, seasons.get(league) or default_season_id(league)
+    raw_season = seasons.get(league)
+    if not is_valid_fixture_id(raw_season):
+        raw_season = default_season_id(league)
+    return league, raw_season
 
 
 def _season_map(filters):

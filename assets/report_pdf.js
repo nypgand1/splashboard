@@ -477,9 +477,16 @@
                         var sColor = currentStyle.color;
                         var sBg = currentStyle.bgColor;
                         var sBold = currentStyle.bold || tag === 'b' || tag === 'strong';
+                        if (!sBold && node.style && node.style.fontWeight) {
+                            var fw = String(node.style.fontWeight).trim().toLowerCase();
+                            var fwNum = parseInt(fw, 10);
+                            if (fw === 'bold' || fw === 'bolder' || (!isNaN(fwNum) && fwNum >= 600)) {
+                                sBold = true;
+                            }
+                        }
                         var sItalic = currentStyle.italic || tag === 'i' || tag === 'em';
                         var sUnderline = currentStyle.underline || tag === 'u';
-                        var sStrike = currentStyle.strikethrough || tag === 's' || tag === 'strike';
+                        var sStrike = currentStyle.strikethrough || tag === 's' || tag === 'strike' || tag === 'del';
 
                         var nodeColor = null;
                         if (tag === 'font' && node.getAttribute('color')) {
@@ -503,8 +510,12 @@
                             sBg = nodeBg;
                         }
 
-                        if (node.style && node.style.textDecoration && node.style.textDecoration.indexOf('underline') !== -1) sUnderline = true;
-                        if (node.style && node.style.textDecoration && node.style.textDecoration.indexOf('line-through') !== -1) sStrike = true;
+                        var deco = '';
+                        if (node.style) {
+                            deco = String(node.style.textDecoration || '') + ' ' + String(node.style.textDecorationLine || '');
+                        }
+                        if (deco.indexOf('underline') !== -1) sUnderline = true;
+                        if (deco.indexOf('line-through') !== -1) sStrike = true;
 
                         var nextStyle = {
                             color: sColor,

@@ -327,42 +327,49 @@
 }
 
 #report-papers .grid-stack-item-content {
-    overflow: hidden !important;
+    overflow: visible !important;
 }
 
 .report-block-card {
     background: #fff;
     border: 1px solid #e2e8f0;
-    overflow: hidden;
+    overflow: visible;
 }
 
-.grid-stack-item-handle {
+.grid-stack-item-handle,
+.report-block-title-row .grid-stack-item-handle {
     position: absolute;
-    top: 2px;
-    left: 4px;
-    z-index: 2;
+    top: 0;
+    left: 0;
+    transform: translate(-50%, -50%);
+    z-index: 10;
+    width: 20px;
+    height: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: move;
-    font-size: 12px;
-    color: #94a3b8;
-    padding: 2px 4px;
+    font-size: 10px;
+    color: #475569;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 999px;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
+    padding: 0;
     user-select: none;
     line-height: 1;
+    opacity: 0;
+    transition: opacity 0.15s ease, background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .report-block-title-row {
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 2px 22px 0 4px;
+    padding: 2px 4px 0 4px;
     min-height: 22px;
     flex-shrink: 0;
-}
-
-.report-block-title-row .grid-stack-item-handle {
-    position: static;
-    flex: 0 0 auto;
-    top: auto;
-    left: auto;
+    overflow: hidden;
 }
 
 .report-block-card-table .report-block-body {
@@ -371,15 +378,39 @@
 
 .report-block-remove {
     position: absolute;
-    top: 2px;
-    right: 4px;
-    z-index: 2;
-    border: none;
-    background: transparent;
-    color: #94a3b8;
+    top: 0;
+    right: 0;
+    transform: translate(50%, -50%);
+    z-index: 10;
+    width: 20px;
+    height: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid #cbd5e1;
+    border-radius: 999px;
+    background: #ffffff;
+    color: #475569;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
     cursor: pointer;
-    font-size: 16px;
+    font-size: 13px;
     line-height: 1;
+    padding: 0;
+    opacity: 0;
+    transition: opacity 0.15s ease, background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.grid-stack-item:hover .grid-stack-item-handle,
+.grid-stack-item:hover .report-block-remove,
+.grid-stack-item.ui-draggable-dragging .grid-stack-item-handle {
+    opacity: 1;
+}
+
+.grid-stack-item-handle:hover,
+.report-block-remove:hover {
+    background: #e0f2fe;
+    border-color: #00b4d8;
+    color: #0077b6;
 }
 
 .grid-stack-item-content.report-block-card {
@@ -640,7 +671,7 @@
 .report-text-block ul,
 .report-text-block ol {
     padding-left: 20px;
-    margin: 2px 0;
+    margin: 0;
 }
 
 .report-text-block ul {
@@ -670,11 +701,12 @@
 }
 
 .report-text-block li {
-    margin: 1px 0;
+    margin: 0;
 }
 
-.report-text-block p {
-    margin: 0 0 4px 0;
+.report-text-block p,
+.report-text-block div {
+    margin: 0;
 }
 
 .report-image-block {
@@ -756,6 +788,28 @@
     background: linear-gradient(135deg, #0077b6, #00b4d8);
     border-color: #e63946;
     color: #ffffff;
+}
+
+.report-page-btn[data-page-index],
+.report-page-list .mantine-Button-root[data-page-index] {
+    user-select: none;
+    cursor: grab;
+}
+
+.report-page-btn.is-dragging,
+.report-page-list .mantine-Button-root.is-dragging {
+    opacity: 0.55;
+    cursor: grabbing;
+}
+
+.report-page-btn.is-drop-before,
+.report-page-list .mantine-Button-root.is-drop-before {
+    box-shadow: 0 -2px 0 0 #0077b6;
+}
+
+.report-page-btn.is-drop-after,
+.report-page-list .mantine-Button-root.is-drop-after {
+    box-shadow: 0 2px 0 0 #0077b6;
 }
 
 @media (max-width: 1279px) {

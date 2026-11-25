@@ -59,6 +59,7 @@ from synergy_reporter.team_season import (
     order_team_cards,
     rotation_games,
     schedule_chrome,
+    team_game_logs_payload,
     team_stats_payload,
 )
 from domain.schedule_filters import (
@@ -131,6 +132,10 @@ def _view(payload, sort=None):
     if payload.get('empty') or not payload.get('cards'):
         return empty_state(payload.get('message') or '', payload.get('next_step') or '')
     return _cards_view(order_team_cards(payload['cards'], sort), sort)
+
+
+def _game_logs_pane():
+    return html.Div(id='ts-game-logs', style={'display': 'none'})
 
 
 def _rotation_pane():
@@ -323,6 +328,7 @@ def layout():
             dcc.Store(id='ts-sizer-sync'),
             dcc.Store(id='ts-show-opp-memory'),
             dcc.Store(id='ts-sort', data=None, storage_type='memory'),
+            dcc.Store(id='ts-game-logs-sort', data=None, storage_type='memory'),
             dcc.Store(id='ts-opponent-width', data=[OPPONENT_ALL_LABEL]),
             dcc.Store(
                 id='ts-applied',
@@ -352,6 +358,11 @@ def layout():
                         'Box Score',
                         value='tab-bs',
                         leftSection=icon('tabler:table', width=14),
+                    ),
+                    dmc.TabsTab(
+                        'Game Logs',
+                        value='tab-game-logs',
+                        leftSection=icon('tabler:calendar-stats', width=14),
                     ),
                     dmc.TabsTab(
                         'Rotation',
@@ -462,6 +473,7 @@ def layout():
                 w='100%',
             ),
             html.Div(_loading_body(), id='ts-body'),
+            _game_logs_pane(),
             _rotation_pane(),
             _shot_pane(),
             _lineup_pane(),
@@ -484,6 +496,16 @@ clientside_callback(
     }
     """,
     Output('ts-body', 'className'),
+    Input('ts-show-opp', 'checked'),
+)
+
+clientside_callback(
+    """
+    function(checked) {
+        return checked ? 'ts-show-opp' : '';
+    }
+    """,
+    Output('ts-game-logs', 'className'),
     Input('ts-show-opp', 'checked'),
 )
 
@@ -635,6 +657,86 @@ clientside_callback(
 
 clientside_callback(
     """
+    function(intent, team) {
+        var skip = window.dash_clientside.no_update;
+        if (!intent || intent.nonce == null) {
+            return skip;
+        }
+        if (intent.skeleton || (team && team !== 'all')) {
+            return __LOADING_BODY__;
+        }
+        return __ROTATION_PICK__;
+    }
+    """.replace('__LOADING_BODY__', _LOADING_BODY).replace('__ROTATION_PICK__', _ROTATION_PICK),
+    Output('ts-game-logs', 'children', allow_duplicate=True),
+    Input('ts-intent', 'data'),
+    State('ts-team', 'value'),
+    prevent_initial_call=True,
+)
+
+
+clientside_callback(
+    """
+    function(team, opponent, stadium, site, painted) {
+        var current = painted || {};
+        function same(left, right) {
+            var a = left == null ? null : left;
+            var b = right == null ? null : right;
+            return a == b;
+        }
+        var skip = window.dash_clientside.no_update;
+        if (
+            same(team, current.team)
+            && same(opponent, current.opponent)
+            && same(stadium, current.stadium)
+            && same(site, current.site)
+        ) {
+            return skip;
+        }
+        if (team === 'all' || team == null) {
+            return __ROTATION_PICK__;
+        }
+        return __LOADING_BODY__;
+    }
+    """.replace('__LOADING_BODY__', _LOADING_BODY).replace('__ROTATION_PICK__', _ROTATION_PICK),
+    Output('ts-game-logs', 'children', allow_duplicate=True),
+    Input('ts-team', 'value'),
+    Input('ts-opponent', 'value'),
+    Input('ts-stadium', 'value'),
+    Input('ts-site', 'value'),
+    State('ts-slice', 'data'),
+    prevent_initial_call=True,
+)
+
+
+clientside_callback(
+    """
+    function(period, painted, team) {
+        var current = painted || {};
+        var next = period == null || period === '' ? 'all' : period;
+        var prev = current.period == null || current.period === '' ? null : current.period;
+        if (prev == null && next == 'all') {
+            return window.dash_clientside.no_update;
+        }
+        if (prev != null && next == prev) {
+            return window.dash_clientside.no_update;
+        }
+        if (team === 'all' || team == null) {
+            return __ROTATION_PICK__;
+        }
+        return __LOADING_BODY__;
+    }
+    """.replace('__LOADING_BODY__', _LOADING_BODY).replace('__ROTATION_PICK__', _ROTATION_PICK),
+    Output('ts-game-logs', 'children', allow_duplicate=True),
+    Input('ts-period', 'value'),
+    State('ts-slice', 'data'),
+    State('ts-team', 'value'),
+    prevent_initial_call=True,
+)
+
+
+clientside_callback(
+    """
     function() {
         var api = window.dash_clientside && window.dash_clientside.filter_pack;
         if (api && api.sync) {
@@ -677,15 +779,17 @@ clientside_callback(
     """
     function(tab) {
         var hidden = {display: 'none'};
-        if (tab === 'tab-rotation') return [hidden, hidden, null, hidden, null, hidden, hidden];
-        if (tab === 'tab-shot-chart') return [hidden, hidden, hidden, null, hidden, hidden, hidden];
-        if (tab === 'tab-lineup') return [hidden, hidden, hidden, hidden, hidden, null, hidden];
-        if (tab === 'tab-matchups') return [hidden, hidden, hidden, hidden, hidden, hidden, null];
-        return [null, null, hidden, hidden, null, hidden, hidden];
+        if (tab === 'tab-game-logs') return [null, hidden, null, hidden, hidden, null, hidden, hidden];
+        if (tab === 'tab-rotation') return [hidden, hidden, hidden, null, hidden, null, hidden, hidden];
+        if (tab === 'tab-shot-chart') return [hidden, hidden, hidden, hidden, null, hidden, hidden, hidden];
+        if (tab === 'tab-lineup') return [hidden, hidden, hidden, hidden, hidden, hidden, null, hidden];
+        if (tab === 'tab-matchups') return [hidden, hidden, hidden, hidden, hidden, hidden, hidden, null];
+        return [null, null, hidden, hidden, hidden, null, hidden, hidden];
     }
     """,
     Output('ts-period-bar', 'style'),
     Output('ts-body', 'style'),
+    Output('ts-game-logs', 'style'),
     Output('ts-rotation', 'style'),
     Output('ts-shot', 'style'),
     Output('ts-show-opp', 'style'),
@@ -1199,8 +1303,9 @@ def read_team_stats_drawer(
 ):
     """Note the season watch and paint a payload the publisher already built."""
     hold = (no_update,) * (len(_view_outputs()) + 1)
+    from synergy_inbounder.communicator import is_valid_fixture_id
     org = organization_for_league(str(league or '').strip().upper())
-    if org is None or not season_id:
+    if org is None or not season_id or not is_valid_fixture_id(season_id):
         return hold
     view = _season_view(
         league, season_id, game_type, period, opponent, stadium, site, team,
@@ -1218,27 +1323,32 @@ def read_team_stats_drawer(
     ) + (generation,)
 
 
-@callback(
-    Output('ts-show-opp', 'checked'),
-    Output('ts-show-opp', 'disabled'),
-    Output('ts-show-opp-memory', 'data'),
-    Input('ts-team', 'value'),
-    State('ts-show-opp', 'checked'),
-    State('ts-show-opp', 'disabled'),
-    State('ts-show-opp-memory', 'data'),
-    prevent_initial_call=True,
-)
-def lock_show_opp(team, checked, disabled, memory):
-    """A single team forces Show Opp on and restores the All Teams choice."""
-    single = bool(team) and team != TEAM_ALL
+def lock_show_opp(team, checked, disabled, memory, tab='tab-bs'):
+    """Box Score single team forces Show Opp on; Game Logs keeps it unlocked."""
+    single = (tab != 'tab-game-logs') and bool(team) and team != TEAM_ALL
     if single:
         if disabled:
             return no_update, no_update, no_update
         return True, True, bool(checked)
     restored = False if memory is None else bool(memory)
-    if bool(checked) == restored and not disabled:
+    if not disabled:
         return no_update, no_update, no_update
     return restored, False, no_update
+
+
+@callback(
+    Output('ts-show-opp', 'checked'),
+    Output('ts-show-opp', 'disabled'),
+    Output('ts-show-opp-memory', 'data'),
+    Input('ts-team', 'value'),
+    Input('ts-tabs', 'value'),
+    State('ts-show-opp', 'checked'),
+    State('ts-show-opp', 'disabled'),
+    State('ts-show-opp-memory', 'data'),
+    prevent_initial_call=True,
+)
+def sync_show_opp_lock(team, tab, checked, disabled, memory):
+    return lock_show_opp(team, checked, disabled, memory, tab=tab)
 
 
 def _rotation_caption(aggregate):
@@ -1526,3 +1636,133 @@ def render_team_matchups(
     if not records:
         return empty_state(EMPTY_MATCHUPS, EMPTY_TEAM_STATS_NEXT)
     return team_matchup_grid(records)
+
+
+def _game_logs_view(payload, sort=None):
+    if not payload or not payload.get('ok'):
+        return error_alert((payload or {}).get('message') or ERROR_GAME)
+    if payload.get('select_team'):
+        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT)
+    if payload.get('empty') or not payload.get('cards'):
+        return empty_state(
+            payload.get('message') or EMPTY_TEAM_STATS,
+            payload.get('next_step') or EMPTY_TEAM_STATS_NEXT,
+        )
+    return _cards_view(
+        order_team_cards(payload['cards'], sort),
+        sort,
+        sort_type='ts-gl-sort-th',
+    )
+
+
+@callback(
+    Output('ts-game-logs', 'children'),
+    Input('ts-tabs', 'value'),
+    Input('ts-applied', 'data'),
+    Input('ts-team', 'value'),
+    Input('ts-opponent', 'value'),
+    Input('ts-stadium', 'value'),
+    Input('ts-site', 'value'),
+    Input('ts-period', 'value'),
+    Input('ts-seen', 'data'),
+    State('ts-league', 'value'),
+    State('ts-season', 'value'),
+    State('ts-game-type', 'value'),
+    State('ts-intent', 'data'),
+    State('ts-game-logs-sort', 'data'),
+    prevent_initial_call=True,
+)
+def render_team_game_logs(
+    tab, applied, team, opponent, stadium, site, period, _seen,
+    league, season_id, game_type, intent=None, sort=None,
+):
+    if tab != 'tab-game-logs':
+        raise PreventUpdate
+    applied = applied if isinstance(applied, dict) else {}
+    if _scope_pending(intent, applied):
+        return _loading_body()
+    if applied.get('ok') is False:
+        return error_alert(ERROR_GAME)
+    league = applied.get('league') or league or 'PLG'
+    if applied.get('season') is not None:
+        season_id = applied.get('season')
+    if applied.get('game_type') is not None:
+        game_type = applied.get('game_type')
+    if not team or team == TEAM_ALL:
+        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT)
+    triggered = _triggered_id()
+    active_sort = sort if triggered in ('ts-tabs', 'ts-period', 'ts-seen') else None
+    try:
+        payload = team_game_logs_payload(
+            league,
+            season_id=season_id,
+            game_type=game_type,
+            period=period or 'all',
+            opponent=opponent,
+            stadium=stadium,
+            site=site,
+            team=team,
+        )
+    except Exception:
+        log_unexpected.exception('team game logs page load failed')
+        return error_alert(ERROR_GAME)
+    return _game_logs_view(payload, active_sort)
+
+
+@callback(
+    Output('ts-game-logs-sort', 'data', allow_duplicate=True),
+    Input('ts-intent', 'data'),
+    Input('ts-team', 'value'),
+    Input('ts-opponent', 'value'),
+    Input('ts-stadium', 'value'),
+    Input('ts-site', 'value'),
+    prevent_initial_call=True,
+)
+def clear_team_game_logs_sort(_intent, _team, _opponent, _stadium, _site):
+    return None
+
+
+@callback(
+    Output('ts-game-logs-sort', 'data', allow_duplicate=True),
+    Output('ts-game-logs', 'children', allow_duplicate=True),
+    Input({'type': 'ts-gl-sort-th', 'card': ALL, 'column': ALL}, 'n_clicks'),
+    State('ts-game-logs-sort', 'data'),
+    State('ts-applied', 'data'),
+    State('ts-league', 'value'),
+    State('ts-season', 'value'),
+    State('ts-game-type', 'value'),
+    State('ts-period', 'value'),
+    State('ts-opponent', 'value'),
+    State('ts-stadium', 'value'),
+    State('ts-site', 'value'),
+    State('ts-team', 'value'),
+    prevent_initial_call=True,
+)
+def sort_team_game_logs_cards(
+    _clicks, sort, applied, league, season_id, game_type,
+    period, opponent, stadium, site, team,
+):
+    triggered = ctx.triggered or []
+    if not triggered or not triggered[0].get('value'):
+        raise PreventUpdate
+    ident = ctx.triggered_id
+    if not isinstance(ident, dict) or not ident.get('column'):
+        raise PreventUpdate
+    applied = applied if isinstance(applied, dict) else {}
+    league = applied.get('league') or league or 'PLG'
+    if applied.get('season') is not None:
+        season_id = applied.get('season')
+    if applied.get('game_type') is not None:
+        game_type = applied.get('game_type')
+    nxt = next_team_sort(sort, ident.get('column'))
+    payload = team_game_logs_payload(
+        league,
+        season_id=season_id,
+        game_type=game_type,
+        period=period or 'all',
+        opponent=opponent,
+        stadium=stadium,
+        site=site,
+        team=team,
+    )
+    return nxt, _game_logs_view(payload, nxt)

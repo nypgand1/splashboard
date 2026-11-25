@@ -7,18 +7,18 @@ from requests.adapters import HTTPAdapter
 
 from synergy_inbounder.communicator import _cache_hits, _force_expire, _force_refresh, _wave_local
 
+MAX_WAVE_WORKERS = 12
+
 
 def run_wave(calls):
-    """Run callables together. The pool size equals the number of calls.
-
-    Worker threads share one Session so urllib3 does not cap the wave at 10.
-    """
+    """Run callables together with a shared Session capped at ``MAX_WAVE_WORKERS``."""
     jobs = list(calls or [])
     if not jobs:
         return []
     size = len(jobs)
+    workers = min(size, MAX_WAVE_WORKERS)
     session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=size, pool_maxsize=size)
+    adapter = HTTPAdapter(pool_connections=workers, pool_maxsize=workers)
     session.mount('https://', adapter)
     session.mount('http://', adapter)
     box = _cache_hits.get()
@@ -41,7 +41,7 @@ def run_wave(calls):
     try:
         if size == 1:
             return [_invoke(jobs[0])]
-        with ThreadPoolExecutor(max_workers=size) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(_invoke, call) for call in jobs]
             return [future.result() for future in futures]
     finally:

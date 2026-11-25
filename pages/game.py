@@ -8,7 +8,9 @@ import dash_mantine_components as dmc
 import dash_ag_grid as dag
 import pandas as pd
 
-from synergy_inbounder.communicator import LiveBudgetWait, SynergyAuthError
+from auth.config import load_config
+from auth.current import get as current_principal
+from synergy_inbounder.communicator import LiveBudgetWait, SynergyAuthError, is_valid_fixture_id
 from synergy_inbounder.logs import auth as log_auth
 from synergy_inbounder.logs import data as log_data
 from synergy_inbounder.logs import payload as log_payload
@@ -458,7 +460,7 @@ def _paint_info(match_info, game_id, league):
         and info.get('home_team_id') and info.get('away_team_id')
         and info.get('organization_id')
     )
-    if ready or not game_id:
+    if ready or not game_id or info.get('_ui') == 'error' or not is_valid_fixture_id(game_id):
         return info
     org = info.get('organization_id') or _organization(league)
     if not org:
@@ -787,6 +789,29 @@ def set_interval_disabled(match_info_store):
     return True
 
 
+def _auth_storage_active():
+    cfg = load_config()
+    return bool(cfg.fly or cfg.db_path)
+
+
+def _viewer_role():
+    """Role of the request principal. ``AuthGate`` re-reads it from SQLite per request.
+
+    With auth storage configured (Fly or ``AUTH_DB_PATH``) a missing principal
+    fails closed. Only the storage-less local run treats it as ``admin``.
+    """
+    user = current_principal()
+    if user is None:
+        return None if _auth_storage_active() else 'admin'
+    return getattr(user, 'role', None)
+
+
+def _report_allowed(match_info_store):
+    if _viewer_role() != 'admin':
+        return False
+    return is_finished_status(safe_loads(match_info_store).get('status'))
+
+
 @callback(
     Output('report-tab', 'style'),
     Output('tabs', 'value'),
@@ -795,7 +820,7 @@ def set_interval_disabled(match_info_store):
 )
 def toggle_report_tab(match_info_store, active_tab):
     info = safe_loads(match_info_store)
-    visible = report_tab_is_visible(info.get('status'))
+    visible = report_tab_is_visible(info.get('status'), role=_viewer_role())
     style = {} if visible else {'display': 'none'}
     if (not visible) and active_tab == 'tab-report':
         return style, 'tab-bs'
@@ -827,7 +852,7 @@ def _finish_outputs(game_id, org, report, info):
 
 def publish_finished_snapshot(n, game_id, league='plg', _sentinel='finished', *, _status=None):
     hold = (no_update, no_update, no_update, no_update, no_update, no_update)
-    if not game_id:
+    if not game_id or not is_valid_fixture_id(game_id):
         return hold
     org = _organization(league)
     if org is None:
@@ -1143,8 +1168,11 @@ def read_game_drawer(n, game_id, league, bs, pbp, lineup, matchup, rotation, inf
     if not game_id:
         return hold + (no_update,)
     org = _organization(league)
-    if org is None:
-        return hold + (no_update,)
+    if org is None or not is_valid_fixture_id(game_id):
+        err = _error_store(game_id=game_id)
+        vals = (bs, pbp, lineup, matchup, rotation, info)
+        out = tuple(no_update if cur == err else err for cur in vals)
+        return out + (_reader_interval(interval, False),)
     note_game(org, game_id, league)
     snap = peek_game(org, game_id)
     pending = game_pending(org, game_id)
@@ -1591,8 +1619,11 @@ def update_pane_lineup(lineup_size='5', active_tab='tab-lineup', lineup_store=No
         return render_lineup_children(lineup_store, size_int, show_opp=show_opp, match_info=info)
     lineup_dict = lineup_tables_for_size(lineup_store, size_int)
     if not lineup_dict and game_id:
+        org = _organization(league)
+        if org is None or not is_valid_fixture_id(game_id):
+            return [_error_view({'_ui': 'error', 'message': ERROR_GAME})]
         try:
-            report = _open_report(game_id, _organization(league))
+            report = _open_report(game_id, org)
             sized = report.get_all_lineup_stats_json_dict(sizes=(size_int,))
             custom_dict = sized.get(str(size_int)) if isinstance(sized, dict) else None
             if custom_dict:
@@ -1650,7 +1681,7 @@ def update_pane_report(
     match_info_store=None,
     game_id=None,
 ):
-    if active_tab != 'tab-report':
+    if active_tab != 'tab-report' or not _report_allowed(match_info_store):
         return no_update
     if str(pane_ready or '') in ('1', 'true', 'True'):
         return no_update
@@ -1674,6 +1705,8 @@ def update_pane_report(
     prevent_initial_call=True,
 )
 def sync_report_page_shells(cmd, match_info_store):
+    if not _report_allowed(match_info_store):
+        return no_update, no_update
     return apply_page_cmd(cmd, safe_loads(match_info_store))
 
 

@@ -240,6 +240,52 @@ class TokenTests(unittest.TestCase):
 
         self.assertEqual(len(posts), 2)
 
+    def test_http_calls_pass_explicit_timeouts_and_org_locks_are_independent(self):
+        from synergy_inbounder.communicator import (
+            LIVE_HTTP_TIMEOUT,
+            OFFICIAL_HTTP_TIMEOUT,
+            TOKEN_HTTP_TIMEOUT,
+            _token_lock_for,
+        )
+        from synergy_inbounder.settings import (
+            SYNERGY_EASL_ORGANIZATION_ID,
+            SYNERGY_ORGANIZATION_ID,
+        )
+
+        self.assertIsNot(
+            _token_lock_for(SYNERGY_ORGANIZATION_ID),
+            _token_lock_for(SYNERGY_EASL_ORGANIZATION_ID),
+        )
+        post_timeouts = []
+        get_timeouts = []
+
+        def fake_post(url, json=None, **kwargs):
+            post_timeouts.append(kwargs.get('timeout'))
+            return FakeResponse(200, {'data': {'token': 'tok', 'expiresIn': 3600}})
+
+        def fake_get(url, params=None, **kwargs):
+            get_timeouts.append((url, kwargs.get('timeout')))
+            return FakeResponse(200, {'data': []})
+
+        with patch.dict('os.environ', {
+            'SYNERGY_PLG_CREDENTIAL_ID': 'plg-id',
+            'SYNERGY_PLG_CREDENTIAL_SECRET': 'plg-secret',
+        }), patch('synergy_inbounder.communicator.requests.post', side_effect=fake_post), \
+                patch('synergy_inbounder.communicator.requests.get', side_effect=fake_get):
+            Communicator.get_synergy('https://example.test/o/org/fixtures/g/playbyplay')
+            Communicator.get_synergy('https://example.test/o/org/fixtures/g/playbyplay/live', cached=False)
+
+        self.assertEqual(post_timeouts, [TOKEN_HTTP_TIMEOUT])
+        self.assertEqual(get_timeouts[0][1], OFFICIAL_HTTP_TIMEOUT)
+        self.assertEqual(get_timeouts[1][1], LIVE_HTTP_TIMEOUT)
+
+    def test_token_endpoint_401_raises_synergy_auth_error(self):
+        from synergy_inbounder.communicator import SynergyAuthError
+
+        with patch.object(Communicator, 'post_synergy_for_token', return_value=FakeResponse(401, {})):
+            with self.assertRaises(SynergyAuthError):
+                Communicator.get_synergy('https://example.test/stats')
+
 
 class LiveRouteTests(unittest.TestCase):
     def setUp(self):

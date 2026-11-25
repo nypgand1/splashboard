@@ -38,6 +38,8 @@ _facts = {}
 _fact_attempts = set()
 _summaries = {}
 _lineup_summaries = {}
+_pbp_summaries = {}
+_released_frames = set()
 _shirt_source = {}
 _STARTERS = _starters
 _SHIRTS = _shirts
@@ -45,6 +47,7 @@ _FACTS = _facts
 _FACT_ATTEMPTS = _fact_attempts
 _SUMMARIES = _summaries
 _LINEUP_SUMMARIES = _lineup_summaries
+_PBP_SUMMARIES = _pbp_summaries
 _SHIRT_SOURCE = _shirt_source
 
 
@@ -84,6 +87,8 @@ def clear():
         _fact_attempts.clear()
         _summaries.clear()
         _lineup_summaries.clear()
+        _pbp_summaries.clear()
+        _released_frames.clear()
         _shirt_source.clear()
     _singleflight.clear()
 
@@ -101,7 +106,34 @@ def clear_rotation_cache():
         _fact_attempts.clear()
         _summaries.clear()
         _lineup_summaries.clear()
+        _pbp_summaries.clear()
+        _released_frames.clear()
         _shirt_source.clear()
+
+
+def _purge_summaries_locked(organization_id, fixture_id):
+    """Drop every summary keyed on this fixture's play-by-play frame identity.
+
+    Summaries are keyed by ``id(playbyplay_df)``. Purging them whenever that
+    frame is replaced or cleared keeps a reused object id from matching a
+    stale entry and keeps orphaned summaries from accumulating.
+    """
+    org_str = str(organization_id)
+    fid = str(fixture_id)
+    for cache in (_summaries, _lineup_summaries, _pbp_summaries):
+        for skey in [k for k in cache if k[0] == org_str and k[1] == fid]:
+            cache.pop(skey, None)
+
+
+def _summary_matches_frame_locked(org_id, fixture_id, pbp_id):
+    frame = _frames.get(_key(org_id, fixture_id))
+    if frame is None:
+        frame = _frames.get(_key(str(org_id), fixture_id))
+    if frame is None:
+        return (str(org_id), str(fixture_id)) not in _released_frames
+    if frame.playbyplay_df is None:
+        return False
+    return id(frame.playbyplay_df) == pbp_id
 
 
 def peek(organization_id, fixture_id):
@@ -119,6 +151,7 @@ def invalidate_piece(organization_id, fixture_id, piece):
         frame.times.pop(piece, None)
         if piece == 'playbyplay_df':
             frame.pbp_failed = False
+            _purge_summaries_locked(organization_id, fixture_id)
 
 
 def mark_stale(organization_id, fixture_id):
@@ -137,6 +170,7 @@ def mark_stale(organization_id, fixture_id):
         frame.roster = None
         frame.times.clear()
         frame.pbp_failed = False
+        _purge_summaries_locked(organization_id, fixture_id)
 
 
 def piece_fresh(frame, piece, now=None):
@@ -165,6 +199,7 @@ def store(organization_id, fixture_id, status=None, playbyplay_df=None, team_df=
     now = time.monotonic()
     with _lock:
         key = _key(organization_id, fixture_id)
+        _released_frames.discard((str(organization_id), str(fixture_id)))
         frame = _frames.get(key)
         if frame is None:
             frame = FixtureFrame(organization_id, fixture_id)
@@ -174,11 +209,15 @@ def store(organization_id, fixture_id, status=None, playbyplay_df=None, team_df=
             if incoming == 'CONFIRMED' or not frame.status:
                 frame.status = incoming
         if playbyplay_df is not None:
+            if frame.playbyplay_df is not playbyplay_df:
+                _purge_summaries_locked(organization_id, fixture_id)
             frame.playbyplay_df = playbyplay_df
             frame.pbp_failed = False
             if 'playbyplay_df' in touched:
                 frame.times['playbyplay_df'] = now
         if pbp_failed:
+            if frame.playbyplay_df is not None:
+                _purge_summaries_locked(organization_id, fixture_id)
             frame.pbp_failed = True
             frame.playbyplay_df = None
             if 'playbyplay_df' in touched:
@@ -224,14 +263,12 @@ def _drop_released(organization_id, released):
         fid = str(fixture_id)
         if fid not in pinned:
             _frames.pop(_key(organization_id, fid), None)
+            _released_frames.add((org_str, fid))
             fkey = _fact_key(organization_id, fid)
             _starters.pop(fkey, None)
             _facts.pop(fkey, None)
             _fact_attempts.discard(fkey)
-            for skey in [k for k in _summaries if k[0] == org_str and k[1] == fid]:
-                _summaries.pop(skey, None)
-            for skey in [k for k in _lineup_summaries if k[0] == org_str and k[1] == fid]:
-                _lineup_summaries.pop(skey, None)
+            _purge_summaries_locked(org_str, fid)
 
 
 def pin_open(organization_id, fixture_id, max_open=OPEN_PIN_LRU_LIMIT):
@@ -434,6 +471,8 @@ def get_rotation_summary(org_id, fixture_id, pbp_id):
 
 def set_rotation_summary(org_id, fixture_id, pbp_id, summary):
     with _lock:
+        if not _summary_matches_frame_locked(org_id, fixture_id, pbp_id):
+            return
         _summaries[(str(org_id), str(fixture_id), pbp_id)] = summary
 
 
@@ -444,7 +483,21 @@ def get_lineup_summary(org_id, fixture_id, pbp_id):
 
 def set_lineup_summary(org_id, fixture_id, pbp_id, summary):
     with _lock:
+        if not _summary_matches_frame_locked(org_id, fixture_id, pbp_id):
+            return
         _lineup_summaries[(str(org_id), str(fixture_id), pbp_id)] = summary
+
+
+def get_pbp_summary(org_id, fixture_id, pbp_id):
+    with _lock:
+        return _pbp_summaries.get((str(org_id), str(fixture_id), pbp_id))
+
+
+def set_pbp_summary(org_id, fixture_id, pbp_id, summary):
+    with _lock:
+        if not _summary_matches_frame_locked(org_id, fixture_id, pbp_id):
+            return
+        _pbp_summaries[(str(org_id), str(fixture_id), pbp_id)] = summary
 
 
 def store_shirt(team_id, person_id, number, source):
@@ -466,6 +519,8 @@ def open_pinned_keys():
 
 def put_frame(organization_id, fixture_id, frame, pin=None):
     with _lock:
+        _released_frames.discard((str(organization_id), str(fixture_id)))
+        _purge_summaries_locked(organization_id, fixture_id)
         _frames[_key(organization_id, fixture_id)] = frame
     if pin == 'open':
         pin_open(organization_id, fixture_id)
