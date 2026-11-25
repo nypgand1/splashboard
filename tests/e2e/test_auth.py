@@ -93,3 +93,43 @@ def test_logout_posts_and_lands_on_login(page, e2e_server):
 
     page.wait_for_url('**/login*', timeout=10000)
     page.get_by_role('button', name='Continue with Google').wait_for(state='visible', timeout=10000)
+
+
+def test_member_hides_report_tab_on_desktop(context, page, e2e_server):
+    import time
+    from auth.cookie import COOKIE_NAME, sign_session
+    from tests.e2e.auth_env import E2E_SESSION_SECRET
+    from tests.e2e.fixtures import FINISHED_ID
+
+    member_email = 'member-report@example.com'
+    page.goto(e2e_server + '/admin', wait_until='domcontentloaded')
+    page.locator('#admin-email').wait_for(state='visible', timeout=15000)
+    page.locator('#admin-email').fill(member_email)
+    page.locator('#admin-add').click()
+    page.wait_for_function(
+        f"() => (document.getElementById('admin-roster')?.innerText || '').includes('{member_email}')",
+        timeout=10000,
+    )
+
+    context.clear_cookies()
+    token = sign_session(
+        {
+            'email': member_email,
+            'role': 'member',
+            'issued_at': int(time.time()),
+        },
+        E2E_SESSION_SECRET,
+    )
+    context.add_cookies([{
+        'name': COOKIE_NAME,
+        'value': token,
+        'url': e2e_server,
+        'httpOnly': True,
+        'sameSite': 'Lax',
+    }])
+
+    page.set_viewport_size({'width': 1400, 'height': 900})
+    page.goto(e2e_server + f'/game/plg/{FINISHED_ID}', wait_until='domcontentloaded')
+    page.locator('#pane-bs table').first.wait_for(state='attached', timeout=20000)
+    page.wait_for_timeout(600)
+    assert page.locator('#report-tab').is_visible() is False

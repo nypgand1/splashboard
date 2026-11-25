@@ -315,6 +315,8 @@ def render_grid_item(block, bs_dict, lineup_store_data, match_info, item_id=None
         'data-block-type': block.get('type'),
         'data-table-key': block.get('table_key') or '',
     }
+    if block.get('type') == 'text':
+        kwargs['data-base-h'] = str(max(2, int(block.get('h', 4) or 4)))
     class_name = "grid-stack-item"
     if hidden:
         kwargs['hidden'] = True
@@ -383,6 +385,7 @@ def page_list_buttons(page_count, active=0):
             variant="default",
             size="compact-md",
             radius="sm",
+            buttonProps={'draggable': True},
             **{'data-page-index': str(index)},
         ))
     buttons.append(dmc.ActionIcon(

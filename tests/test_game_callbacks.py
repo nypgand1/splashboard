@@ -107,6 +107,8 @@ class HiddenTabTests(unittest.TestCase):
         )
 
     def test_report_tab_hidden_for_live_and_shown_when_finished(self):
+        from auth.current import Principal, reset, set_principal
+
         live_style, live_tab = game_page.toggle_report_tab(
             json.dumps({'status': 'IN_PROGRESS'}),
             'tab-bs',
@@ -133,6 +135,25 @@ class HiddenTabTests(unittest.TestCase):
             'tab-bs',
         )
         self.assertEqual(scheduled_style, {'display': 'none'})
+
+        token = set_principal(Principal('member@example.com', 'member', 1))
+        try:
+            member_style, member_tab = game_page.toggle_report_tab(
+                json.dumps({'status': 'FINISHED'}),
+                'tab-report',
+            )
+            self.assertEqual(member_style, {'display': 'none'})
+            self.assertEqual(member_tab, 'tab-bs')
+            self.assertIs(
+                game_page.update_pane_report('tab-report', '', '{}', '{}', '{}', 'g1'),
+                no_update,
+            )
+            self.assertEqual(
+                game_page.sync_report_page_shells({'op': 'add', 'ids': ['page-1', 'page-2']}, '{}'),
+                (no_update, no_update),
+            )
+        finally:
+            reset(token)
 
 
 def _callback_specs(output_id):

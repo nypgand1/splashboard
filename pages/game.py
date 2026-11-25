@@ -8,6 +8,7 @@ import dash_mantine_components as dmc
 import dash_ag_grid as dag
 import pandas as pd
 
+from auth.current import get as current_principal
 from synergy_inbounder.communicator import LiveBudgetWait, SynergyAuthError
 from synergy_inbounder.logs import auth as log_auth
 from synergy_inbounder.logs import data as log_data
@@ -787,6 +788,13 @@ def set_interval_disabled(match_info_store):
     return True
 
 
+def _viewer_role():
+    user = current_principal()
+    if user is None:
+        return 'admin'
+    return getattr(user, 'role', None)
+
+
 @callback(
     Output('report-tab', 'style'),
     Output('tabs', 'value'),
@@ -795,7 +803,7 @@ def set_interval_disabled(match_info_store):
 )
 def toggle_report_tab(match_info_store, active_tab):
     info = safe_loads(match_info_store)
-    visible = report_tab_is_visible(info.get('status'))
+    visible = report_tab_is_visible(info.get('status'), role=_viewer_role())
     style = {} if visible else {'display': 'none'}
     if (not visible) and active_tab == 'tab-report':
         return style, 'tab-bs'
@@ -1650,7 +1658,7 @@ def update_pane_report(
     match_info_store=None,
     game_id=None,
 ):
-    if active_tab != 'tab-report':
+    if active_tab != 'tab-report' or _viewer_role() != 'admin':
         return no_update
     if str(pane_ready or '') in ('1', 'true', 'True'):
         return no_update
@@ -1674,6 +1682,8 @@ def update_pane_report(
     prevent_initial_call=True,
 )
 def sync_report_page_shells(cmd, match_info_store):
+    if _viewer_role() != 'admin':
+        return no_update, no_update
     return apply_page_cmd(cmd, safe_loads(match_info_store))
 
 

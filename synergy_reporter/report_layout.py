@@ -36,13 +36,18 @@ IMAGE_MAX_BYTES = 1_000_000
 ALLOWED_IMAGE_MIMES = frozenset({'image/jpeg', 'image/png', 'image/webp'})
 PDF_FILENAME_FALLBACK = 'splashboard-report.pdf'
 REPORT_TAB_STATUSES = frozenset({'FINISHED', 'CONFIRMED'})
+REPORT_TAB_ROLES = frozenset({'admin'})
 REPORT_DESKTOP_MIN_PX = 1280
+NOTES_DEFAULT_W = GRID_COLUMNS // 2
 
 
-def report_tab_is_visible(status):
-    if status is None:
+def report_tab_is_visible(status, role='admin'):
+    if status is None or role is None:
         return False
-    return str(status).strip() in REPORT_TAB_STATUSES
+    return (
+        str(status).strip() in REPORT_TAB_STATUSES
+        and str(role).strip() in REPORT_TAB_ROLES
+    )
 
 ALLOWED_TABLE_KEYS = (
     'score_group',
@@ -269,14 +274,18 @@ def chrome_spec():
         'page_delete': 'paper_corner',
         'page_delete_icon': 'tabler:x',
         'page_list_has_delete': False,
+        'page_list_reorder': 'drag',
         'min_pages': 1,
         'default_pages': 4,
         'toolbar_align': 'paper',
-        'drag_handle': 'title_left',
+        'drag_handle': 'overlay',
         'note_drag_handle': 'overlay',
+        'handle_visibility': 'hover',
         'page_number': False,
+        'notes_default_w': NOTES_DEFAULT_W,
         'notes_default_h': 4,
         'notes_min_h': 2,
+        'notes_base_h': 'preserve_initial_or_manual',
         'notes_resize': 'content',
         'notes_preserve_w': True,
         'notes_editor': 'execCommand',
@@ -360,6 +369,7 @@ def paint_spec():
         'hidden_table_templates': False,
         'lineup_rows': 'paint_all',
         'report_tab': 'finished_and_desktop',
+        'report_tab_roles': ('admin',),
         'desktop_min_px': REPORT_DESKTOP_MIN_PX,
         'player_stats_sort': '+/-_desc',
         'new_page_blocks': (),
