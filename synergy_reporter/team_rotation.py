@@ -14,7 +14,17 @@ from inbound.cache.frame_store import (
     _SHIRT_SOURCE,
     _STARTERS,
     _SUMMARIES,
+    absorb_fixture_facts,
     clear_rotation_cache,
+    get_fixture_facts,
+    get_fixture_starters,
+    get_rotation_summary,
+    get_team_shirts,
+    is_fact_attempted,
+    remember_team_shirts,
+    set_fixture_starters,
+    set_rotation_summary,
+    snapshot_all_shirts,
     store_shirt as _store_shirt,
 )
 from inbound.repository import (
@@ -111,13 +121,7 @@ def _on_court(frame, starters, home, away, selected):
 
 
 def _remember_shirts(team_id, roster):
-    for row in roster or []:
-        if str(row.get('entityId')) != str(team_id) or not row.get('personId'):
-            continue
-        number = row.get('shirtNumber')
-        if number in (None, ''):
-            continue
-        _SHIRTS.setdefault(str(team_id), {})[str(row['personId'])] = number
+    remember_team_shirts(team_id, roster)
 
 
 def prepare_game(org_id, game, fetch_starters=None, fetch_roster=None, selected_id=None):
@@ -129,8 +133,7 @@ def prepare_game(org_id, game, fetch_starters=None, fetch_roster=None, selected_
         return None
     selected = selected_id or home
     fixture_id = str(game.get('fixture_id'))
-    key = (org_id, fixture_id)
-    cached = _STARTERS.get(key)
+    cached = get_fixture_starters(org_id, fixture_id)
     starters = None
     frame = None
     if cached:
@@ -157,10 +160,10 @@ def prepare_game(org_id, game, fetch_starters=None, fetch_roster=None, selected_
             if seconds <= 0:
                 return None
             starters = official
-        _STARTERS[key] = starters
+        set_fixture_starters(org_id, fixture_id, starters)
     if fetch_roster is not None:
         for team in (home, away):
-            if _SHIRTS.get(str(team)):
+            if get_team_shirts(team):
                 continue
             try:
                 roster = fetch_roster(org_id, fixture_id, game.get('status'))
@@ -436,23 +439,7 @@ def _absorb_facts(org_id, fixture_id, roster_payload, stats_rows):
     roster_rows = list(roster_rows or [])
     stats_rows = list(stats_rows or [])
     merged = Parser._merge_roster(roster_rows, stats_rows)
-    _FACTS[_fact_key(org_id, fixture_id)] = merged
-    roster_people = set()
-    for row in roster_rows:
-        person_id = row.get('personId')
-        team_id = row.get('entityId')
-        number = row.get('shirtNumber')
-        if number in (None, '') or not person_id or not team_id:
-            continue
-        roster_people.add((str(team_id), str(person_id)))
-        _store_shirt(team_id, person_id, number, 'roster')
-    for row in merged:
-        team_id = row.get('entityId')
-        person_id = row.get('personId')
-        if (str(team_id), str(person_id)) in roster_people:
-            continue
-        _store_shirt(team_id, person_id, row.get('shirtNumber'), 'stats')
-    _FACT_ATTEMPTS.add(_fact_key(org_id, fixture_id))
+    absorb_fixture_facts(org_id, fixture_id, roster_rows, stats_rows, merged)
 
 
 def _ensure_summary(org_id, game, selected):
@@ -461,8 +448,9 @@ def _ensure_summary(org_id, game, selected):
     away = game.get('away')
     if pbp is None or getattr(pbp, 'empty', True) or not home or not away:
         return None
-    key = (str(org_id), str(game.get('fixture_id')), id(pbp))
-    current = _SUMMARIES.get(key)
+    fixture_id = game.get('fixture_id')
+    pbp_id = id(pbp)
+    current = get_rotation_summary(org_id, fixture_id, pbp_id)
     selected = str(selected)
 
     def usable(payload):
@@ -472,7 +460,7 @@ def _ensure_summary(org_id, game, selected):
         return current
     if current and current.get('official_tried'):
         return None
-    facts = _FACTS.get(_fact_key(org_id, game.get('fixture_id'))) or []
+    facts = get_fixture_facts(org_id, fixture_id) or []
     if current is None:
         seeded = {}
         for team in (home, away):
@@ -486,20 +474,20 @@ def _ensure_summary(org_id, game, selected):
                 'starters': seeded,
                 'official_tried': False,
             }
-            _SUMMARIES[key] = saved
-            _STARTERS[_fact_key(org_id, game.get('fixture_id'))] = seeded
+            set_rotation_summary(org_id, fixture_id, pbp_id, saved)
+            set_fixture_starters(org_id, fixture_id, seeded)
             return saved
         current = {'payload': payload, 'starters': seeded, 'official_tried': False}
     official = Parser.starter_dict_from_rows(facts) if facts else {}
     if not official:
         current['official_tried'] = True
-        _SUMMARIES[key] = current
+        set_rotation_summary(org_id, fixture_id, pbp_id, current)
         return None
     payload = _walk_payload(pbp, official, home, away)
     saved = {'payload': payload, 'starters': official, 'official_tried': True}
-    _SUMMARIES[key] = saved
+    set_rotation_summary(org_id, fixture_id, pbp_id, saved)
     if usable(payload):
-        _STARTERS[_fact_key(org_id, game.get('fixture_id'))] = official
+        set_fixture_starters(org_id, fixture_id, official)
         return saved
     return None
 
@@ -516,7 +504,7 @@ def load_fixture_facts(source, fetch_roster=None, fetch_player_rows=None):
         game for game in games
         if game.get('pbp') is not None
         and not getattr(game.get('pbp'), 'empty', True)
-        and _fact_key(org_id, game.get('fixture_id')) not in _FACT_ATTEMPTS
+        and not is_fact_attempted(org_id, game.get('fixture_id'))
     ]
 
     def _one(game):
@@ -562,7 +550,7 @@ def season_aggregate(source, fetch_starters=None, fetch_roster=None, fetch_playe
             'away': game.get('away'),
             'summary': summary,
         })
-    shirts = {team: dict(people) for team, people in _SHIRTS.items()}
+    shirts = snapshot_all_shirts()
     return aggregate_games(
         prepared,
         selected,

@@ -155,6 +155,53 @@ class HiddenTabTests(unittest.TestCase):
         finally:
             reset(token)
 
+    def test_report_callbacks_fail_closed_without_principal_when_auth_active(self):
+        from unittest.mock import patch as _patch
+        finished = json.dumps({'status': 'FINISHED'})
+        with _patch.object(game_page, '_auth_storage_active', return_value=True), \
+                _patch.object(game_page, 'render_report_children') as render:
+            self.assertIsNone(game_page._viewer_role())
+            self.assertIs(
+                game_page.update_pane_report('tab-report', '', '{}', '{}', finished, 'g1'),
+                no_update,
+            )
+            self.assertEqual(
+                game_page.sync_report_page_shells({'op': 'add', 'ids': ['page-1']}, finished),
+                (no_update, no_update),
+            )
+            render.assert_not_called()
+
+    def test_report_callbacks_require_finished_status_for_admin(self):
+        from unittest.mock import patch as _patch
+        from auth.current import Principal, reset, set_principal
+
+        token = set_principal(Principal('admin@example.com', 'admin', 1))
+        try:
+            with _patch.object(game_page, 'render_report_children', return_value=['ok']) as render, \
+                    _patch.object(game_page, 'apply_page_cmd', return_value=('papers', 'list')) as apply:
+                live = json.dumps({'status': 'IN_PROGRESS'})
+                self.assertIs(
+                    game_page.update_pane_report('tab-report', '', '{}', '{}', live, 'g1'),
+                    no_update,
+                )
+                self.assertEqual(
+                    game_page.sync_report_page_shells({'op': 'add', 'ids': ['page-1']}, live),
+                    (no_update, no_update),
+                )
+                render.assert_not_called()
+                apply.assert_not_called()
+                done = json.dumps({'status': 'CONFIRMED'})
+                self.assertEqual(
+                    game_page.update_pane_report('tab-report', '', '{}', '{}', done, 'g1'),
+                    ['ok'],
+                )
+                self.assertEqual(
+                    game_page.sync_report_page_shells({'op': 'add', 'ids': ['page-1']}, done),
+                    ('papers', 'list'),
+                )
+        finally:
+            reset(token)
+
 
 def _callback_specs(output_id):
     from dash._callback import GLOBAL_CALLBACK_LIST

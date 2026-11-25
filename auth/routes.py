@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Login, Google callback, and logout. The Dash app does not own this flow."""
+import asyncio
 import time
 from urllib.parse import urlsplit
 
@@ -79,21 +80,22 @@ def mount(app):
         if email is None:
             return _html(login_html.message(login_html.INCOMPLETE), 400)
         try:
-            role = get_store().role_for(email)
+            role = await asyncio.to_thread(get_store().role_for, email)
         except StoreUnavailable:
             return _html(login_html.message(login_html.UNAVAILABLE), 503)
         if role is None:
             try:
-                get_store().record_login(email, 'denied')
+                await asyncio.to_thread(get_store().record_login, email, 'denied')
             except StoreUnavailable:
                 return _html(login_html.message(login_html.UNAVAILABLE), 503)
             return _html(login_html.message(login_html.NOT_ON_LIST), 403)
+        nxt = validate_next(request.session.pop('next', None))
+        request.session.clear()
         request.session['email'] = email
         request.session['role'] = role
         request.session['issued_at'] = int(time.time())
-        nxt = validate_next(request.session.pop('next', None))
         try:
-            get_store().record_login(email, 'ok')
+            await asyncio.to_thread(get_store().record_login, email, 'ok')
         except StoreUnavailable:
             request.session.clear()
             return _html(login_html.message(login_html.UNAVAILABLE), 503)

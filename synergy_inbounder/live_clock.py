@@ -2,21 +2,26 @@
 """In-progress period clock for the schedule and the game banner."""
 import json
 import threading
+import time
 
 import pandas as pd
 
 from domain.clocks import clock_to_seconds
 from domain.ids import same_id
 from domain.periods import period_label
+from inbound.cache.singleflight import SingleflightGroup
 from synergy_reporter.rotation import _parse_scores
 
 _LOCK = threading.Lock()
 _CLOCKS = {}
+_LAST_ATTEMPT = {}
+_SUMMARY_FLIGHT = SingleflightGroup()
 
 
 def clear_live_clocks():
     with _LOCK:
         _CLOCKS.clear()
+        _LAST_ATTEMPT.clear()
 
 
 def format_period_clock(period_id, clock):
@@ -149,19 +154,35 @@ def remember(org_id, fixture_id, label):
 
 
 def forget_finished(org_id, records):
+    """Drop clocks only for fixtures these records list with a non-live status.
+
+    A fixture absent from ``records`` (another season, another filter) keeps its
+    clock, so one viewer cannot wipe clocks another viewer still needs.
+    """
     if not org_id:
         return
-    live_ids = set()
+    ended = set()
     for row in records or []:
-        if str(row.get('status') or '').strip() != 'IN_PROGRESS':
-            continue
         fixture_id = row.get('fixtureId')
-        if fixture_id:
-            live_ids.add(str(fixture_id))
+        if not fixture_id:
+            continue
+        if str(row.get('status') or '').strip() != 'IN_PROGRESS':
+            ended.add(str(fixture_id))
     org = str(org_id)
     with _LOCK:
-        for key in [key for key in _CLOCKS if key[0] == org and key[1] not in live_ids]:
-            _CLOCKS.pop(key, None)
+        for fixture_id in ended:
+            _CLOCKS.pop((org, fixture_id), None)
+            _LAST_ATTEMPT.pop((org, fixture_id), None)
+
+
+def _least_recent_first(org, candidates):
+    with _LOCK:
+        stamps = {
+            index: _LAST_ATTEMPT.get((org, str(row.get('fixtureId') or '')), -1.0)
+            for index, row in enumerate(candidates)
+        }
+    order = sorted(range(len(candidates)), key=lambda index: (stamps[index], index))
+    return [candidates[index] for index in order]
 
 
 def refresh_summaries(org_id, candidates):
@@ -173,23 +194,33 @@ def refresh_summaries(org_id, candidates):
 
     if not org_id:
         return
-    for row in candidates or []:
+    org = str(org_id)
+    for row in _least_recent_first(org, list(candidates or [])):
         fixture_id = str(row.get('fixtureId') or '')
         if not fixture_id:
             continue
         try:
-            payload = Communicator.get_fixture_live_summary(org_id, fixture_id)
+            payload = _SUMMARY_FLIGHT.do(
+                (str(org_id), fixture_id),
+                lambda: Communicator.get_fixture_live_summary(org_id, fixture_id),
+            )
         except SynergyAuthError:
             return
         except SynergyApiError as exc:
             text = str(exc).lower()
             if 'budget' in text or '429' in text:
                 return
+            with _LOCK:
+                _LAST_ATTEMPT[(org, fixture_id)] = time.monotonic()
             continue
         except Exception as exc:
             from synergy_inbounder.logs import data as log_data
             log_data.debug('live summary unavailable fixture=%s: %s', fixture_id, exc)
+            with _LOCK:
+                _LAST_ATTEMPT[(org, fixture_id)] = time.monotonic()
             continue
+        with _LOCK:
+            _LAST_ATTEMPT[(org, fixture_id)] = time.monotonic()
         label = label_from_summary(payload)
         if label:
             remember(org_id, fixture_id, label)

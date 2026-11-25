@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 import contextvars
+import re
 import threading
 import time
+import urllib.parse
 
 import requests
 import requests_cache
@@ -25,6 +27,29 @@ from synergy_inbounder.settings import SYNERGY_TOKEN_URL, \
         get_synergy_credentials
 
 TOKEN_EXPIRY_SKEW_SECONDS = 60
+TOKEN_HTTP_TIMEOUT = (5, 15)
+LIVE_HTTP_TIMEOUT = (5, 15)
+OFFICIAL_HTTP_TIMEOUT = (5, 30)
+_SAFE_FIXTURE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+
+
+def is_valid_fixture_id(game_id):
+    raw = str(game_id or '').strip()
+    return bool(_SAFE_FIXTURE_ID_RE.match(raw))
+
+
+def validate_fixture_id(game_id):
+    raw = str(game_id or '').strip()
+    if not _SAFE_FIXTURE_ID_RE.match(raw):
+        raise SynergyApiError('Invalid fixture id')
+    return urllib.parse.quote(raw, safe='')
+
+
+def validate_season_id(season_id):
+    raw = str(season_id or '').strip()
+    if not _SAFE_FIXTURE_ID_RE.match(raw):
+        raise SynergyApiError('Invalid season id')
+    return urllib.parse.quote(raw, safe='')
 
 def _catalog_ttl(org_id):
     return {
@@ -47,9 +72,11 @@ requests_cache.install_cache(
         timeout=30.0,
 )
 
-_token_lock = threading.Lock()
+_token_locks_guard = threading.Lock()
+_org_token_locks = {}
 _token_slots = {}
 _active_org = None
+_token_local = threading.local()
 _wave_local = threading.local()
 _cache_hits = contextvars.ContextVar('synergy_cache_hits', default=None)
 _force_expire = contextvars.ContextVar('synergy_force_expire', default=None)
@@ -101,6 +128,15 @@ def _empty_slot():
     return {'bearer': None, 'generation': 0, 'expires_at': 0.0}
 
 
+def _token_lock_for(org_id):
+    with _token_locks_guard:
+        lock = _org_token_locks.get(org_id)
+        if lock is None:
+            lock = threading.Lock()
+            _org_token_locks[org_id] = lock
+        return lock
+
+
 def _token_slot(org_id):
     slot = _token_slots.get(org_id)
     if slot is None:
@@ -139,7 +175,7 @@ def drop_cached_live_urls(game_id):
         urls = []
         for url in cache.urls():
             path = (url or '').split('?', 1)[0]
-            if not path.endswith('/live'):
+            if not path.endswith('/live') or path.endswith('/summary/live'):
                 continue
             start = path.find(marker)
             if start < 0:
@@ -172,10 +208,14 @@ def payload_from_response(response, url=''):
 
 class Communicator:
     @staticmethod
-    def get(url, params=None, headers=dict(), cached=True, expire_after=None, force_refresh=False, **kwargs):
+    def get(url, params=None, headers=None, cached=True, expire_after=None, force_refresh=False, **kwargs):
         session = getattr(_wave_local, 'session', None)
         getter = session.get if session is not None else requests.get
         request_kwargs = dict(kwargs)
+        if headers:
+            request_kwargs['headers'] = headers
+        if 'timeout' not in request_kwargs:
+            request_kwargs['timeout'] = LIVE_HTTP_TIMEOUT if live_route(url) else OFFICIAL_HTTP_TIMEOUT
         if cached and expire_after is not None:
             request_kwargs['expire_after'] = expire_after
         if cached and force_refresh:
@@ -183,17 +223,21 @@ class Communicator:
         if cached:
             r = getter(url, params, **request_kwargs)
         else:
+            uncached_kwargs = dict(kwargs)
+            if headers:
+                uncached_kwargs['headers'] = headers
+            if 'timeout' not in uncached_kwargs:
+                uncached_kwargs['timeout'] = LIVE_HTTP_TIMEOUT if live_route(url) else OFFICIAL_HTTP_TIMEOUT
             with requests_cache.disabled():
-                r = getter(url, params, **kwargs)
+                r = getter(url, params, **uncached_kwargs)
         _note_cache_hit(r)
         LOGGER.info('{r} GET {url}'.format(r=r, url=url))
         return r
 
     @staticmethod
-    def post_synergy_for_token():
-        global _active_org
+    def post_synergy_for_token(org_id=None):
         url = SYNERGY_TOKEN_URL
-        org_id = _active_org or SYNERGY_ORGANIZATION_ID
+        org_id = org_id or getattr(_token_local, 'org_id', None) or _active_org or SYNERGY_ORGANIZATION_ID
         credential_id, credential_secret = get_synergy_credentials(org_id)
         r = requests.post(url, json={
                 'credentialId': credential_id,
@@ -201,7 +245,8 @@ class Communicator:
                 'sport': 'basketball',
                 'organization': {'id': [org_id]},
                 'scopes': ['read:organization', 'read:organization_live']
-            }
+            },
+            timeout=TOKEN_HTTP_TIMEOUT,
         )
         LOGGER.info('{r} POST {url}'.format(r=r, url=url))
         return r
@@ -212,7 +257,7 @@ class Communicator:
 
     @staticmethod
     def _current_token(org_id):
-        with _token_lock:
+        with _token_lock_for(org_id):
             slot = _token_slot(org_id)
             if Communicator._token_is_fresh(slot):
                 return slot['bearer'], slot['generation']
@@ -236,27 +281,41 @@ class Communicator:
     @staticmethod
     def _refresh_token(org_id, seen_generation=None):
         global _active_org
-        with _token_lock:
+        with _token_lock_for(org_id):
             slot = _token_slot(org_id)
             if seen_generation is None and Communicator._token_is_fresh(slot):
                 return slot['bearer'], slot['generation']
             if seen_generation is not None and slot['generation'] != seen_generation:
                 return slot['bearer'], slot['generation']
+            _token_local.org_id = org_id
             _active_org = org_id
-            r = Communicator.post_synergy_for_token()
-            payload = r.json() or {}
-            token = payload.get('data', {}).get('token')
+            try:
+                r = Communicator.post_synergy_for_token()
+            finally:
+                _token_local.org_id = None
+            status = getattr(r, 'status_code', requests.codes.ok)
+            if status in (requests.codes.unauthorized, requests.codes.forbidden):
+                raise SynergyAuthError('Synergy token {status}'.format(status=status))
+            if status != requests.codes.ok:
+                raise SynergyApiError('Synergy token {status}'.format(status=status))
+            try:
+                payload = r.json() or {}
+            except ValueError as exc:
+                raise SynergyApiError('Synergy token returned non-JSON') from exc
+            data = payload.get('data') if isinstance(payload, dict) else None
+            token = data.get('token') if isinstance(data, dict) else None
             if not token:
-                raise RuntimeError('Synergy token refresh returned no token')
-            Communicator._set_token(org_id, token, payload.get('data', {}).get('expiresIn'))
+                raise SynergyApiError('Synergy token refresh returned no token')
+            Communicator._set_token(org_id, token, data.get('expiresIn'))
             slot = _token_slot(org_id)
             return slot['bearer'], slot['generation']
 
     @staticmethod
     def reset_token_state():
         global _active_org
-        with _token_lock:
+        with _token_locks_guard:
             _token_slots.clear()
+            _org_token_locks.clear()
             _active_org = None
 
     @staticmethod
@@ -272,7 +331,9 @@ class Communicator:
         return response
 
     @staticmethod
-    def get_synergy(url, params=dict(), headers=dict(), organization_id=None, cached=True, expire_after=None, **kwargs):
+    def get_synergy(url, params=None, headers=None, organization_id=None, cached=True, expire_after=None, **kwargs):
+        params = {} if params is None else params
+        headers = {} if headers is None else headers
         org_id = organization_id or SYNERGY_ORGANIZATION_ID
         token, generation = Communicator._current_token(org_id)
         if not token:
@@ -282,7 +343,7 @@ class Communicator:
             expire_after = forced_expire
         force_refresh = bool(_force_refresh.get())
         route = live_route(url)
-        if route and not BUDGET.in_hold(org_id):
+        if route and not BUDGET.in_hold(org_id, route):
             if not BUDGET.try_spend(org_id, route):
                 raise SynergyApiError('Live budget exhausted for {url}'.format(url=url))
         r = Communicator.get(
@@ -313,7 +374,8 @@ class Communicator:
 
     @staticmethod
     def get_season_game_list(org_id, season_id):
-        url = SYNERGY_SEASON_GAME_LIST_URL.format(organizationId=org_id, seasonId=season_id)
+        safe_season = validate_season_id(season_id)
+        url = SYNERGY_SEASON_GAME_LIST_URL.format(organizationId=org_id, seasonId=safe_season)
         params = {'limit': 1000, 'sortBy': 'startTimeUTC'}
         r = Communicator.get_synergy(url, params=params, organization_id=org_id)
         return payload_from_response(r, url=url)
@@ -347,18 +409,21 @@ class Communicator:
 
     @staticmethod
     def get_season_team_totals(org_id, season_id):
-        url = SYNERGY_SEASON_TEAM_TOTALS_URL.format(organizationId=org_id, seasonId=season_id)
+        safe_season = validate_season_id(season_id)
+        url = SYNERGY_SEASON_TEAM_TOTALS_URL.format(organizationId=org_id, seasonId=safe_season)
         return Communicator._paged_rows(org_id, url)
 
     @staticmethod
     def get_season_team_periods(org_id, season_id):
-        url = SYNERGY_SEASON_TEAM_PERIODS_URL.format(organizationId=org_id, seasonId=season_id)
+        safe_season = validate_season_id(season_id)
+        url = SYNERGY_SEASON_TEAM_PERIODS_URL.format(organizationId=org_id, seasonId=safe_season)
         return Communicator._paged_rows(org_id, url)
 
     @staticmethod
     def get_game_team_stats_synergy(org_id, game_id, live=True, fixture_status=None):
+        safe_id = validate_fixture_id(game_id)
         url = Communicator._stats_url(SYNERGY_TEAM_STATS_URL, SYNERGY_TEAM_STATS_LIVE_URL, live)
-        url = url.format(organizationId=org_id, fixtureId=game_id)
+        url = url.format(organizationId=org_id, fixtureId=safe_id)
         r = Communicator.get_synergy(
             url, organization_id=org_id,
             expire_after=fixture_body_expire(fixture_status, live),
@@ -367,8 +432,9 @@ class Communicator:
 
     @staticmethod
     def get_game_team_stats_periods_synergy(org_id, game_id, live=True, fixture_status=None):
+        safe_id = validate_fixture_id(game_id)
         url = Communicator._stats_url(SYNERGY_TEAM_STATS_PERIODS_URL, SYNERGY_TEAM_STATS_PERIODS_LIVE_URL, live)
-        url = url.format(organizationId=org_id, fixtureId=game_id)
+        url = url.format(organizationId=org_id, fixtureId=safe_id)
         r = Communicator.get_synergy(
             url, organization_id=org_id,
             expire_after=fixture_body_expire(fixture_status, live),
@@ -377,8 +443,9 @@ class Communicator:
 
     @staticmethod
     def get_game_player_stats_synergy(org_id, game_id, live=True, fixture_status=None):
+        safe_id = validate_fixture_id(game_id)
         url = Communicator._stats_url(SYNERGY_PLAYER_STATS_URL, SYNERGY_PLAYER_STATS_LIVE_URL, live)
-        url = url.format(organizationId=org_id, fixtureId=game_id)
+        url = url.format(organizationId=org_id, fixtureId=safe_id)
         params = {'limit': 1000, 'isPlayer': 'true'}
         r = Communicator.get_synergy(
             url, params=params, organization_id=org_id,
@@ -388,12 +455,13 @@ class Communicator:
 
     @staticmethod
     def get_game_player_stats_periods_synergy(org_id, game_id, live=True, fixture_status=None):
+        safe_id = validate_fixture_id(game_id)
         url = Communicator._stats_url(
             SYNERGY_PLAYER_STATS_PERIODS_URL,
             SYNERGY_PLAYER_STATS_PERIODS_LIVE_URL,
             live,
         )
-        url = url.format(organizationId=org_id, fixtureId=game_id)
+        url = url.format(organizationId=org_id, fixtureId=safe_id)
         params = {'limit': 1000}
         r = Communicator.get_synergy(
             url, params=params, organization_id=org_id,
@@ -403,8 +471,9 @@ class Communicator:
 
     @staticmethod
     def get_game_play_by_play_synergy(org_id, game_id, period_id=None, live=True, fixture_status=None):
+        safe_id = validate_fixture_id(game_id)
         url = Communicator._stats_url(SYNERGY_PLAY_BY_PLAY_URL, SYNERGY_PLAY_BY_PLAY_LIVE_URL, live)
-        url = url.format(organizationId=org_id, fixtureId=game_id)
+        url = url.format(organizationId=org_id, fixtureId=safe_id)
         params = {'limit': 2000}
         if period_id:
             params['periodId'] = period_id
@@ -416,15 +485,17 @@ class Communicator:
 
     @staticmethod
     def get_fixture_live_summary(org_id, game_id):
+        safe_id = validate_fixture_id(game_id)
         url = SYNERGY_FIXTURE_LIVE_SUMMARY_URL.format(
-            organizationId=org_id, fixtureId=game_id,
+            organizationId=org_id, fixtureId=safe_id,
         )
         r = Communicator.get_synergy(url, organization_id=org_id)
         return payload_from_response(r, url=url)
 
     @staticmethod
     def get_fixture_roster_synergy(org_id, game_id, fixture_status=None):
-        url = SYNERGY_FIXTURE_ROSTER_URL.format(organizationId=org_id, fixtureId=game_id)
+        safe_id = validate_fixture_id(game_id)
+        url = SYNERGY_FIXTURE_ROSTER_URL.format(organizationId=org_id, fixtureId=safe_id)
         params = {'limit': 1000}
         r = Communicator.get_synergy(
             url, params=params, organization_id=org_id,

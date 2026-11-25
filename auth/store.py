@@ -2,6 +2,7 @@
 """Sqlite allowlist, admin audit, and login log. One connection per call."""
 import os
 import sqlite3
+import threading
 import time
 
 from auth.config import load_config, local_db_path
@@ -32,6 +33,8 @@ _SCHEMA = (
         result TEXT NOT NULL CHECK (result IN ('ok', 'denied'))
     )
     ''',
+    'CREATE INDEX IF NOT EXISTS idx_admin_changes_at_id ON admin_changes (at DESC, id DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_login_events_at_id ON login_events (at DESC, id DESC)',
 )
 
 _store = None
@@ -46,44 +49,48 @@ class Store:
         self.path = path
         self.bootstrap = frozenset(bootstrap or ())
         self._ready = False
+        self._init_lock = threading.Lock()
 
     def init(self):
         if self._ready:
             return
-        parent = os.path.dirname(self.path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        conn = self._open()
-        try:
-            conn.execute('PRAGMA journal_mode=WAL')
-            conn.execute('PRAGMA synchronous=NORMAL')
-            for statement in _SCHEMA:
-                conn.execute(statement)
-            conn.execute('BEGIN IMMEDIATE')
-            now = int(time.time())
-            for email in sorted(self.bootstrap):
-                # Fly image SQLite is 3.22.0 and rejects INSERT ... ON CONFLICT.
-                conn.execute(
-                    '''
-                    INSERT OR IGNORE INTO users (email, role, created_at)
-                    VALUES (?, 'admin', ?)
-                    ''',
-                    (email, now),
-                )
-                conn.execute(
-                    "UPDATE users SET role = 'admin' WHERE email = ?",
-                    (email,),
-                )
-            conn.execute('COMMIT')
-        except sqlite3.Error as exc:
+        with self._init_lock:
+            if self._ready:
+                return
+            parent = os.path.dirname(self.path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            conn = self._open()
             try:
-                conn.execute('ROLLBACK')
-            except sqlite3.Error:
-                pass
-            raise StoreUnavailable from exc
-        finally:
-            conn.close()
-        self._ready = True
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute('PRAGMA synchronous=NORMAL')
+                for statement in _SCHEMA:
+                    conn.execute(statement)
+                conn.execute('BEGIN IMMEDIATE')
+                now = int(time.time())
+                for email in sorted(self.bootstrap):
+                    # Fly image SQLite is 3.22.0 and rejects INSERT ... ON CONFLICT.
+                    conn.execute(
+                        '''
+                        INSERT OR IGNORE INTO users (email, role, created_at)
+                        VALUES (?, 'admin', ?)
+                        ''',
+                        (email, now),
+                    )
+                    conn.execute(
+                        "UPDATE users SET role = 'admin' WHERE email = ?",
+                        (email,),
+                    )
+                conn.execute('COMMIT')
+            except sqlite3.Error as exc:
+                try:
+                    conn.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                raise StoreUnavailable from exc
+            finally:
+                conn.close()
+            self._ready = True
 
     def _open(self):
         try:

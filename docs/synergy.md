@@ -1,31 +1,34 @@
 # Synergy / DataCore contract
 
-Product behavior is in `docs/spec.md`. This file covers the external API and how we call it.
+Product behavior is in [docs/spec.md](spec.md). Related docs: [Domain Glossary](../CONTEXT.md) · [Setup & Deploy](../README.md) · [Agent Entry](../AGENTS.md). This file covers the external API, authentication tokens, HTTP/process caching, rate limits, and background scheduling.
 
 ## Hosts
 
 - Token: `https://token.connect.sportradar.com/v1/oauth2/rest/token`
 - REST: `https://api.dc.connect.sportradar.com/v1/basketball/...`
 - Do not use `api.dc.prod.cloud.atriumsports.com` (HTTP 500 `AuthorizerConfigurationException`).
+- Explicit `(connect, read)` HTTP timeouts apply to every outbound call: `(5, 15)` seconds for token and `/live` routes, and `(5, 30)` seconds for official routes.
+
+## Organizations and seasons
 
 Organization ids and both season tables live in `synergy_inbounder/settings.py`.
 
-- PLG is `b1vqz`. `SYNERGY_SEASON_ID` is the `2026-27` season. Home can select the other regular seasons in that table. Game status lookup searches the PLG default season first, then the rest of that table.
-- EASL is `b1e0z`. `EASL_SEASON_ID` is the `2026-27` season. The menu is the four regular seasons in that table, newest first. Champions Week 2023 is not in the menu. Home does not call a seasons catalog. Game status lookup searches the EASL default season first, then the rest of that table.
+- PLG is `b1vqz`. `SYNERGY_SEASON_ID` is the `2026-27` season. Game status lookup searches the PLG default season first, then the rest of that table.
+- EASL is `b1e0z`. `EASL_SEASON_ID` is the `2026-27` season. Champions Week 2023 is excluded from the regular-season table. Home does not call a seasons catalog. Game status lookup searches the EASL default season first, then the rest of that table.
 - There is no cross-organization fallback.
 
 ## Token
 
 - POST JSON: `credentialId`, `credentialSecret`, `sport=basketball`, `organization.id` as a one-id list of the organization being requested, scopes `read:organization` and `read:organization_live`.
-- Each organization keeps its own bearer. A refresh for one organization does not replace the other.
-- Success envelope has `data.token`. If `data.expiresIn` (seconds) is present, refresh 60 seconds before expiry.
-- Both 401 and 403 trigger one refresh-and-retry.
-- Concurrent first hits and concurrent 401/403 refresh once per organization (process-local lock).
-- PLG credentials are `SYNERGY_PLG_CREDENTIAL_ID` and `SYNERGY_PLG_CREDENTIAL_SECRET`. EASL credentials are `SYNERGY_EASL_CREDENTIAL_ID` and `SYNERGY_EASL_CREDENTIAL_SECRET`. There is no fallback to `SYNERGY_CREDENTIAL_ID` or `SYNERGY_CREDENTIAL_SECRET`. A missing pair fails only that organization. They are not in git and not baked into the image.
+- Each organization keeps its own bearer token and its own process-local refresh lock. A refresh or stall for one organization does not replace or block the other.
+- Success envelope has `data.token`. If `data.expiresIn` (seconds) is present, refresh 60 seconds before expiry. A 401 or 403 response from the token endpoint raises `SynergyAuthError` (failing closed rather than serving stale caches); other non-200, non-JSON, or missing-token responses raise `SynergyApiError`.
+- Both 401 and 403 on data endpoints trigger one refresh-and-retry.
+- Concurrent first hits and concurrent 401/403 refresh once per organization.
+- PLG credentials are `SYNERGY_PLG_CREDENTIAL_ID` and `SYNERGY_PLG_CREDENTIAL_SECRET`. EASL credentials are `SYNERGY_EASL_CREDENTIAL_ID` and `SYNERGY_EASL_CREDENTIAL_SECRET`. There is no fallback to `SYNERGY_CREDENTIAL_ID` or `SYNERGY_CREDENTIAL_SECRET`. A missing pair raises `MissingSynergyCredentials` before sending a token POST (failing only that organization; empty strings are never posted). They are not in git and not baked into the image.
 
 ## Official vs live
 
-Finished-game detection is in `docs/spec.md`. `Parser.parse_game_bundle` uses one `live` flag:
+Finished-game detection is in [Fixture status buckets](spec.md#fixture-status-buckets). Every fixture-scoped and season-scoped URL validates `fixtureId` / `seasonId` against `^[A-Za-z0-9_-]{1,64}$` (URL-encoded, raising `SynergyApiError` on invalid input before sending an outbound request). `Parser.parse_game_bundle` uses one `live` flag:
 
 | Resource | Finished | Live |
 |---|---|---|
@@ -35,26 +38,18 @@ Finished-game detection is in `docs/spec.md`. `Parser.parse_game_bundle` uses on
 | player stats | `.../statistics/for/person/in/fixtures/{id}` | same + `/live` |
 | player period stats | `.../periods` (`limit=1000`; no `isPlayer`) | same + `/live` |
 | fixture roster | always official `.../roster` | same |
-| org persons / entities / venues | always official, HTTP cache 2 hours | same |
-| season fixtures | always official, process cache 30 seconds, and that process cache is the only season cache | same |
+| org persons / entities / venues | always official | same |
+| season fixtures | always official | same |
 | fixture live summary | — | `.../fixtures/{fixtureId}/summary/live` |
 
-Official live routes are marked **2 requests per minute** per route. PLG and EASL are separate budgets. One live bundle is one generation of the five `/live` routes. `summary/live` is not in that bundle. `live_route` names it `live`, so it has its own 2-per-minute counter and `acquire()` does not reserve it. A 429 on it still pauses every live route for that organization.
+Documented `/live` routes enforce a **2 requests per minute** rate limit per route. PLG and EASL have separate budgets. One live bundle is one generation of the five `LIVE_ROUTES`: `playbyplay/live`, team stats `/live`, team period stats `/live`, player stats `/live`, and player period stats `/live`. `summary/live` is not in that bundle: `live_route()` classifies it as `live`, so it has its own 2-per-minute counter, `acquire()` does not reserve it, `in_hold(org, route)` does not exempt it while a Game live bundle is in flight, and `drop_cached_live_urls` leaves `summary/live` intact. A 429 on `summary/live` still pauses every live route for that organization.
 
-Home calls `summary/live` only for `IN_PROGRESS` fixtures visible under the league, Show, and Game Type on screen, earliest `startTimeLocal` first. It reads `status.periodId` and `clock.main`. It ignores `clock.running`. It does not call `acquire()`. When the local window is full, the rest of that list is not sent. The game banner does not call this route. It uses the play-by-play already loaded for that game.
-
-## Player minutes log
-
-`Parser.parse_game_bundle` writes `synergy.live.minutes` at INFO. The prefix is `player-minutes`. The box score display is unchanged. A live bundle is logged. An official bundle for that same organization and fixture is logged only after this process has already logged a live bundle for it. Other official games stay quiet. A repeat snapshot with the same gap counts and the same gap rows writes nothing.
-
-`missing` counts totals rows whose `statistics` object has no `minutes` key, or whose value is null or a blank string. `missing_with_counts` also requires a non-zero counting stat. A row line records `starter`, `participated`, `minutes`, `present` (`missing`, `null`, or `blank`), and `points`. `period=all` is the totals row. A period row uses its `periodId`. When a totals row has no `minutes` key, one `keys=` line lists the sorted statistics names for that route, once. A later duration for a logged gap writes `filled`. A failed player-totals payload writes `failed=1` and no row lines.
-
-The official follow-up lives in this process only. A restart or a Fly sleep before the official refetch drops it. Grep `player-minutes` in that process's stdout.
+Home calls `summary/live` only for `IN_PROGRESS` fixtures visible under the active league, Show, Game Type, and Team filters, ordered least-recently-attempted first (breaking ties by earliest `startTimeLocal`) and coalesced per `(org_id, fixture_id)` via `SingleflightGroup` so three or more simultaneous live games rotate instead of starving later ones; budget- or 429-rejected attempts do not advance a fixture's attempt timestamp. It reads `status.periodId` and `clock.main`, ignores `clock.running`, and does not call `acquire()`. A remembered clock is dropped only when the rows being rendered list that fixture with a non-`IN_PROGRESS` status; fixtures absent from those rows (another season or filter) keep their clocks. When the local window is full, the rest of that list is not sent. The game banner does not call this route; it uses the play-by-play already loaded for that game.
 
 ## Response envelope
 
 - Success: JSON has `data`.
-- HTTP 5xx, or 200 without `data`: treat as an error. UI shows the English failure copy. Callbacks must not raise unhandled.
+- HTTP 5xx, or 200 without `data`: treat as an error. Callbacks must not raise unhandled; UI renders the page's English error copy defined in [Scope](spec.md#scope) (`Failed to load this view. Please try again later.` on Game/Team Stats; `Failed to load games. Please try again later.` on Home).
 - `payload_from_response` is the entry point for that rule.
 
 ## Roster and jersey
@@ -68,20 +63,53 @@ The official follow-up lives in this process only. A restart or a Fly sleep befo
 - Regulation: 1–4.
 - Official OT: 11, 12, …
 - Legacy data may use 5 as the first OT. The display layer reads both as `OT`.
-- Team and person period statistics have no `pace` or `possessions` field. Pace possessions are counted from play-by-play in API `data` order (see `docs/spec.md`). A missing play-by-play falls back to `FGA + 0.4*FTA + TO − ORB`.
+- Team and person period statistics have no `pace` or `possessions` field. Pace possessions are counted from play-by-play in API `data` order (see [Box Score period slices](spec.md#box-score-period-slices)). A missing play-by-play falls back to `FGA + 0.4*FTA + TO − ORB`.
 - Person `/periods` and `/periods/live` reject query `isPlayer` with HTTP 400. Person totals still accept `isPlayer=true`.
 
-## Rate limits and cache
+## Rate limits, caching, and scheduler
 
-Two HTTP lifetimes, plus the process memos. Short is 30 seconds: the five `/live` routes, the live report memo, the season fixture list, season team totals, season team period lists, roster, and official per-fixture bodies while the game is only `FINISHED`. Long is 2 hours: persons, entities, venues, the id table, and official per-fixture bodies (`playbyplay`, team totals, team periods, player stats, roster) once an unwatched game is `CONFIRMED`. A watched Game page refetches those official bodies about every two minutes, and so does a Team Stats cycle when it reaches that fixture. The refetch forces a new HTTP entry with a 30-second lifetime. The season fixture list uses that 30-second HTTP cache and the 30-second process cache. Token lifetime stays Synergy `expiresIn` (refresh 60 seconds early). Unwatched finished full-report memos and pre-assembled Game drawers (`_report_cache` and `publisher._game_snaps`) are bounded by a 12-game per-organization LRU (`REPORT_CACHE_LIMIT = 12`, aligned with `OPEN_PIN_LRU_LIMIT = 8` plus `HOME_PIN_LRU_LIMIT = 4`); evicting an unpinned, unwatched finished report drops its full report and drawer snapshot while preserving lightweight `FixtureFrame` and rotation/lineup summaries for the active pinned season. A watched game drops that memo when the official body hash changes. Parsed fixture frames (play-by-play, team totals, team periods) and fixture facts (roster bibs, starters, rotation/lineup summaries) are a separate store shared by Game and Team Stats (`Parser.parse_game_bundle` absorbs fixture facts directly into `frame_store`). `CONFIRMED` frames are not rebuilt while pinned, unless that watched refetch cleared the pieces first. `FINISHED` frames may be rebuilt after 30 seconds. A Fly wake is a cold process: watches, the drawer, and memos are empty until a page is open, and no season sweep starts on its own. The same machine's `synergy_communicator_cache` file may still be there. Do not add a volume.
+### Cache layers and TTLs
 
-- Live PBP `requests_cache` TTL = 30 seconds (key `*/playbyplay/live`). The other four `/live` routes use the same 30-second default.
-- Live `PostGameReport` process cache = 30 seconds. The five routes are written and expire together. A failed round does not update the memo. Partial HTTP hits for that fixture are dropped so the next rebuild does not mix a newer play-by-play with older stats. After the game is finished, an unwatched process does not rebuild it. A watched Game page rebuilds it when the official fingerprint changes.
-- HTTP callbacks do not build that report and do not wait on an in-flight fetch. They note a watch (Game: organization plus `game_id`; Team Stats: organization plus `season_id`) or queue a background prefetch, and read the drawer. There are no ad-hoc background threads; `publisher.py` is the single priority scheduler: P0 watched live games (about every 35 seconds), P1 watched Team Stats steps and watched official games (about every two minutes), P2 Home hotspot finished Game Drawer pre-assembly (phase 1 builds the 6 stores into `_game_snaps`; phase 2 warms 4/3/2-player lineups), and P3 cross-page Team Stats incremental season warmup (season bundle totals + periods, then play-by-play in batches of 4, then fixture facts and rotation/lineup summaries in batches of 4). A watch drops after 70 seconds without a note. The same key does not start a second job while one is running.
-- Season fixture process cache = 30 seconds, with singleflight. The id table uses the same singleflight and the 2-hour lifetime. A failure is not stored. If a previous entry exists, it is served and marked delayed, except 401/403, which still fail.
-- Home and Game poll every 35 seconds. One watched live game fetches about every 35 seconds. Two or more games watched within 70 seconds share one origin bundle per organization every 35 seconds, round-robin, so each game updates about every 70 seconds. A game leaves the rotation after 70 seconds with no poll.
-- The first open of two games may both fetch immediately. That uses the minute's 2 calls. No live origin follows until 60 seconds after that burst. That quiet stretch is the schedule, not a failure. A game that has already reserved a bundle does not jump the rotation. After that reserve it waits for its turn and the 35-second slot, including when the build stored no snapshot.
-- Each organization allows 2 origin calls per live route per rolling 60 seconds. Reserving a bundle takes one call on all five routes before `PostGameReport` runs. `summary/live` is outside that reserve. A live route does not retry a 5xx. A non-live 5xx may retry once. A 401 retries once after token refresh when that route still has room. A cache hit does not count.
-- 429 pauses that organization's live calls until `Retry-After`, or 60 seconds when the header is missing or invalid. The page keeps the last success when one exists.
-- Concurrent lookups for the same organization and `game_id` build the report once (singleflight). Sibling callbacks in the same tick do not start a second bundle. The memo key is that pair. Season and id-table misses share one fetch each.
-- The budget, the singleflight, the memos, the watches, and the drawer are process-local. Startup is one worker (`--workers 1`). A second process is outside this guarantee. A Fly `auto_stop` wake is a cold cache. Official non-live 429 responses are not written into `LiveBudget`. The Team Stats cycle stays a rotation of four `CONFIRMED` games, plus every not-yet-confirmed finish, so it does not walk the whole season on every tick.
+Process-local caches live in RAM; HTTP response caching (`requests_cache`) uses an ephemeral local SQLite file (`synergy_communicator_cache.sqlite`) on container disk (no Fly volume). A Fly `auto_stop` wake starts a cold process (empty memos, drawer, watches, and live budget); treat container-disk cache files as ephemeral and do not rely on them surviving a Fly stop/start. Parallel HTTP waves (`run_wave`) share one `Session` capped at `MAX_WAVE_WORKERS = 12` workers and pooled connections.
+
+| Resource | Layer(s) | TTL / Retention | Invalidation & Notes |
+|---|---|---|---|
+| Five `/live` routes (`*/playbyplay/live`, etc.) & `summary/live` | HTTP (`requests_cache`) | 30s | Partial hits on the 5 bundle routes dropped on bundle failure (`summary/live` left intact) so rebuilds never mix generations |
+| Live `PostGameReport` memo | Process RAM | 30s | Five routes written and expire together; failed round keeps prior memo |
+| Season fixture list | HTTP (`requests_cache`) + Process RAM | 30s (both) | Process cache uses singleflight; failures not stored; stale served as delayed except 401/403 |
+| Season team totals & team periods | HTTP (`requests_cache`) + Process RAM (`frame_store._bundles`) | 30s | Refetched by watched Team Stats steps (at most once per 2 min) |
+| Org persons / entities / venues & id table | HTTP (`requests_cache`) + Process RAM | 2h | Singleflight on id table; failures not stored |
+| Official per-fixture bodies (`FINISHED`) | HTTP (`requests_cache`) | 30s | Refetched ~2 min while watched |
+| Official per-fixture bodies (`CONFIRMED`) | HTTP (`requests_cache`) | 2h (unwatched) / 30s (forced refetch) | Both Team Stats `refresh_watched_pbp` and watched Game refetch under `force_body_refresh` first and replace stored frames only on success (preserving valid `CONFIRMED` frames on fetch error; watched Game clears parsed pieces + memo on hash change) |
+| Unwatched finished reports & Game drawers (`_report_cache`, `_game_snaps`) | Process RAM | 12-game per-org LRU (`REPORT_CACHE_LIMIT = 12`) | Aligned with `OPEN_PIN_LRU_LIMIT = 8` + `HOME_PIN_LRU_LIMIT = 4`; eviction preserves pinned season frames/summaries; watched game drops memo when official body hash changes |
+| `FixtureFrame` & fixture facts (`frame_store`) | Process RAM (shared Game + Team Stats) | Pinned (`CONFIRMED` stays fresh; `FINISHED` rebuildable after 30s) | `Parser.parse_game_bundle` absorbs facts directly into `frame_store`; league/season change evicts unpinned entries |
+| Bearer token | Process RAM | Synergy `expiresIn` minus 60s | Per-org lock; 401/403 triggers one refresh-and-retry |
+
+### Rate-limit budget
+
+- Each organization allows **2 origin calls per live route per rolling 60 seconds**. Reserving a bundle takes one call on all five `LIVE_ROUTES` before `PostGameReport` runs. `summary/live` is outside that reserve.
+- A cache hit does not count against the budget. A live route does not retry a 5xx. A non-live 5xx may retry once. A 401/403 retries once after token refresh when that route still has room.
+- HTTP `429` pauses that organization's live calls until `Retry-After` (capped at 300 seconds), or 60 seconds when the header is missing, non-finite, or invalid. Official non-live 429 responses are not written into `LiveBudget`. The UI keeps the last success when one exists.
+- Home, Game, and Team Stats poll every 35 seconds. One watched live game fetches about every 35 seconds. Two or more games watched within 70 seconds share one origin bundle per organization every 35 seconds, round-robin (`~35s × N`, e.g., ~70s for 2 games, ~105s for 3). A game leaves the rotation after 70 seconds without a poll.
+- Two newly opened games may both fetch immediately, spending the minute's 2 calls; no live origin request follows until 60 seconds later (expected schedule, not failure). A game that has already reserved a bundle waits for its turn and 35-second slot even when the build stored no snapshot.
+- Concurrent lookups for the same organization and `game_id` build once (singleflight). The budget, singleflight, memos, watches, and drawer are process-local. Running more than one worker invalidates these guarantees; keep `--workers 1`.
+
+### Background publisher queues
+
+Game and Team Stats polling callbacks (`read_game_drawer`, `read_team_stats_drawer`) do not build reports and do not wait on in-flight fetches; they note a watch (Game: org + `game_id`; Team Stats: org + `season_id`) and read the process drawer. Home's async callback (`serve_home_game_list`) fetches the season schedule and visible `summary/live` clocks in `asyncio.to_thread` and queues P2/P3 prefetch. Synchronous on-demand exceptions are cold Team Stats scope/tab loads (see [Team Stats](spec.md#team-stats)) and Game Lineup sizes 4/3/2 (see [Lineup Stats](spec.md#lineup-stats)). There are no ad-hoc background threads; `publisher.py` is the single priority scheduler:
+
+- **P0**: Watched live games (~35s cadence).
+- **P1**: Watched Team Stats steps (rotating 4 `CONFIRMED` games + every unconfirmed `FINISHED` game, at most once per 2 min) and watched official games (~2 min cadence).
+- **P2**: Home hotspot finished Game Drawer pre-assembly (`pin_home` 4-slot LRU per org): phase 1 builds all 6 stores into `_game_snaps`; phase 2 warms 4/3/2-player lineups.
+- **P3**: Cross-page Team Stats incremental season warmup, enqueued by both Home (initial/league/season) and Team Stats (`team_stats_payload` on scope/game-type loads): season bundle totals + periods, then play-by-play in batches of 4, then fixture facts and rotation/lineup summaries in batches of 4.
+
+A watch drops after 70 seconds without a note. The same key does not start a second job while one is running.
+
+## Diagnostics: player minutes log
+
+`Parser.parse_game_bundle` writes `synergy.live.minutes` at INFO with prefix `player-minutes`. Box Score display is unchanged. A live bundle is logged. An official bundle for that same organization and fixture is logged only after this process has already logged a live bundle for it; other official games stay quiet. A repeat snapshot with identical gap counts and gap rows writes nothing.
+
+- `missing` counts totals rows whose `statistics` object has no `minutes` key, or whose value is null or blank. `missing_with_counts` also requires a non-zero counting stat.
+- Row lines record `starter`, `participated`, `minutes`, `present` (`missing`, `null`, or `blank`), and `points`. `period=all` is the totals row; period rows use `periodId`.
+- When a totals row lacks `minutes`, one `keys=` line lists sorted statistics names for that route once. A later duration for a logged gap writes `filled`. A failed player-totals payload writes `failed=1` and no row lines.
+- Official follow-up tracking lives in this process only; a restart or Fly sleep drops it. Grep `player-minutes` in process stdout.

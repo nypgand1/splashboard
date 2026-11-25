@@ -1288,7 +1288,7 @@ def _remember_report_pbp(org_id, row):
     return True
 
 
-def _download_pbp(org_id, row):
+def _download_pbp(org_id, row, preserve_existing=False):
     fixture_id = str(row.get('fixtureId'))
     status = row.get('status')
 
@@ -1302,6 +1302,10 @@ def _download_pbp(org_id, row):
             )
         except Exception:
             log_unexpected.exception('team stats play-by-play failed fixture=%s', fixture_id)
+            if preserve_existing:
+                existing = frame_store.peek(org_id, fixture_id)
+                if existing is not None and existing.playbyplay_df is not None:
+                    return
             frame_store.store(
                 org_id, fixture_id, status=status,
                 pbp_failed=True, touch=('playbyplay_df',),
@@ -1327,6 +1331,22 @@ def _pbp_pending(org_id, rows):
             continue
         pending.append(row)
     return pending
+
+
+def _pbp_missing(org_id, rows):
+    """Rows whose play-by-play is absent from memory (ignoring FINISHED TTL)."""
+    missing = []
+    for row in rows or []:
+        fixture_id = str(row.get('fixtureId') or '').strip()
+        if not fixture_id:
+            continue
+        frame = frame_store.peek(org_id, fixture_id)
+        if frame is not None and (frame.playbyplay_df is not None or frame.pbp_failed):
+            continue
+        if _remember_report_pbp(org_id, row):
+            continue
+        missing.append(row)
+    return missing
 
 
 def _ensure_pbp(org_id, rows):
@@ -1644,6 +1664,10 @@ def team_stats_payload(
                 _cache_hits.reset(token)
             if any(not hit for hit in box):
                 bundle['stamp'] = taipei_now_label()
+        else:
+            missing = _pbp_missing(org_id, included)
+            if missing:
+                run_wave([lambda row=row: _download_pbp(org_id, row) for row in missing])
         built = build_team_cards(
             schedule,
             bundle['totals'],
@@ -1910,15 +1934,18 @@ def season_content_fingerprint(org_id, bundle):
 
 
 def refresh_watched_pbp(org_id, row):
-    """Refetch one official play-by-play, including a pinned CONFIRMED frame."""
+    """Refetch one official play-by-play, including a pinned CONFIRMED frame.
+
+    Stages the new payload under ``force_body_refresh`` and replaces the stored
+    frame only on success, preserving any existing valid play-by-play on error.
+    """
     fixture_id = str((row or {}).get('fixtureId') or '').strip()
     if not fixture_id:
         return
-    frame_store.invalidate_piece(org_id, fixture_id, 'playbyplay_df')
     from synergy_inbounder.communicator import force_body_refresh
     from synergy_inbounder.live_budget import SHORT_CACHE_SECONDS
     with force_body_refresh(SHORT_CACHE_SECONDS):
-        _download_pbp(org_id, row)
+        _download_pbp(org_id, row, preserve_existing=True)
 
 
 def _watched_payload(view, season_id):

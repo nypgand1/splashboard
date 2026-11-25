@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Process-local live-route budget. One process, one machine."""
+import math
 import threading
 import time
 
@@ -11,6 +12,7 @@ LIVE_ROUTE_WINDOW_SECONDS = 60
 LIVE_SLOT_SECONDS = 35
 WATCH_SECONDS = 70
 RETRY_AFTER_DEFAULT_SECONDS = 60
+RETRY_AFTER_MAX_SECONDS = 300.0
 
 LIVE_ROUTES = (
     'team',
@@ -43,9 +45,9 @@ def parse_retry_after(value):
         seconds = float(value)
     except (TypeError, ValueError):
         return RETRY_AFTER_DEFAULT_SECONDS
-    if seconds < 0:
+    if not math.isfinite(seconds) or seconds < 0:
         return RETRY_AFTER_DEFAULT_SECONDS
-    return seconds
+    return min(seconds, RETRY_AFTER_MAX_SECONDS)
 
 
 class LiveBudget:
@@ -86,7 +88,9 @@ class LiveBudget:
                 self._last_fetch.setdefault(org, {})[game_id] = now
             return action
 
-    def in_hold(self, org):
+    def in_hold(self, org, route=None):
+        if route is not None and route not in LIVE_ROUTES:
+            return False
         with self._lock:
             return self._holds.get(org, 0) > 0
 

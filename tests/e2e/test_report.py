@@ -1493,3 +1493,74 @@ def test_report_page_list_drag_reorders_pages_and_papers(page, e2e_server):
     assert after['storedPages'] == ['page-3', 'page-1', 'page-2', 'page-4']
     assert 'Player Stats' in after['firstText']
     assert all(h > 40 for h in after['minHeights']), after
+
+
+def test_report_sanitizes_note_html_and_image_src(page, e2e_server):
+    _open_report(page, e2e_server)
+    res = page.evaluate(
+        '''() => {
+            const R = window.splashboardReport;
+            const dirty = '<p><b>OK</b><script>window.__xss=1</script><img src=x onerror="window.__xss=2"><span style="color:#e74c3c;background-image:url(javascript:alert(1))" onclick="window.__xss=3">Red</span><iframe src="https://evil.test"></iframe></p>';
+            const cleaned = R.sanitizeNoteHtml(dirty);
+            return {
+                cleaned: cleaned,
+                xss: window.__xss || null,
+                safePng: R.isSafeImageDataUrl('data:image/png;base64,iVBORw0KGgo='),
+                badSvg: R.isSafeImageDataUrl('data:image/svg+xml;base64,PHN2Zz4='),
+                badJs: R.isSafeImageDataUrl('javascript:alert(1)'),
+            };
+        }'''
+    )
+    assert res['xss'] is None
+    assert '<script' not in res['cleaned'].lower()
+    assert '<iframe' not in res['cleaned'].lower()
+    assert 'onerror' not in res['cleaned'].lower()
+    assert 'onclick' not in res['cleaned'].lower()
+    assert 'javascript:' not in res['cleaned'].lower()
+    assert '<b>OK</b>' in res['cleaned']
+    assert 'color: #e74c3c' in res['cleaned']
+    assert res['safePng'] is True
+    assert res['badSvg'] is False
+    assert res['badJs'] is False
+
+    # Verify live paste into a note block sanitizes BEFORE DOM insertion (no onerror execution)
+    note = page.locator('#report-papers [data-text-block]').first
+    note.wait_for(state='attached', timeout=20000)
+    note.click()
+    paste_res = page.evaluate(
+        '''() => {
+            window.__pasteXss = null;
+            const el = document.querySelector('#report-papers [data-text-block]');
+            el.focus();
+            const dt = new DataTransfer();
+            dt.setData('text/html', '<b>Safe</b><img src=x onerror="window.__pasteXss=1"><script>window.__pasteXss=2</script>');
+            const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+            el.dispatchEvent(ev);
+            return {
+                prevented: ev.defaultPrevented,
+                html: el.innerHTML,
+                xss: window.__pasteXss,
+            };
+        }'''
+    )
+    assert paste_res['prevented'] is True
+    assert paste_res['xss'] is None
+    assert 'onerror' not in paste_res['html'].lower()
+    assert '<script' not in paste_res['html'].lower()
+    assert 'Safe' in paste_res['html']
+
+    # Verify overflowing paste is rejected and restores pre-paste HTML
+    overflow_res = page.evaluate(
+        '''() => {
+            const el = document.querySelector('#report-papers [data-text-block]');
+            el.focus();
+            const before = el.innerHTML;
+            const huge = '<p>' + 'Overflow line '.repeat(80) + '</p>';
+            const dt = new DataTransfer();
+            dt.setData('text/html', huge.repeat(12));
+            const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+            el.dispatchEvent(ev);
+            return { before: before, after: el.innerHTML };
+        }'''
+    )
+    assert overflow_res['after'] == overflow_res['before']

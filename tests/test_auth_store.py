@@ -85,6 +85,48 @@ class AuthStoreTests(unittest.TestCase):
         with self.assertRaises(StoreUnavailable):
             bad_store.role_for(LOCKED_ADMIN)
 
+    def test_fly_prepare_storage_rejects_non_data_auth_db_path(self):
+        from unittest.mock import patch
+        from auth import config as auth_config
+
+        prev_cfg = auth_config._config
+        auth_config._config = None
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    'FLY_APP_NAME': 'splashboard',
+                    'SESSION_SECRET': 'prod-secret-value',
+                    'AUTH_DB_PATH': '/tmp/wrong-auth.db',
+                },
+                clear=False,
+            ), patch('os.path.ismount', return_value=True):
+                with self.assertRaises(SystemExit):
+                    auth_config.prepare_storage()
+        finally:
+            auth_config._config = prev_cfg
+
+    def test_concurrent_init_is_thread_safe(self):
+        import threading
+
+        path = os.path.join(self._tmp.name, 'concurrent.db')
+        store = Store(path, {LOCKED_ADMIN})
+        errors = []
+
+        def worker():
+            try:
+                store.init()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(store.role_for(LOCKED_ADMIN), 'admin')
+
 
 if __name__ == '__main__':
     unittest.main()

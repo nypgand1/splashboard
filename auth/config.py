@@ -76,6 +76,8 @@ def prepare_storage():
     if cfg.fly:
         if not os.path.ismount('/data'):
             raise SystemExit('Refusing to start: /data is not mounted')
+        if os.path.realpath(cfg.db_path or '') != os.path.realpath('/data/auth.db'):
+            raise SystemExit('Refusing to start: AUTH_DB_PATH must be /data/auth.db on Fly')
         if cfg.session_secret == DEV_SESSION_SECRET:
             raise SystemExit('Refusing to start: SESSION_SECRET is required')
         from auth.store import get_store

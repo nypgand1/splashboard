@@ -1303,8 +1303,9 @@ def read_team_stats_drawer(
 ):
     """Note the season watch and paint a payload the publisher already built."""
     hold = (no_update,) * (len(_view_outputs()) + 1)
+    from synergy_inbounder.communicator import is_valid_fixture_id
     org = organization_for_league(str(league or '').strip().upper())
-    if org is None or not season_id:
+    if org is None or not season_id or not is_valid_fixture_id(season_id):
         return hold
     view = _season_view(
         league, season_id, game_type, period, opponent, stadium, site, team,

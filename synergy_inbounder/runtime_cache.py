@@ -268,9 +268,9 @@ def get_cached_report(game_id, organization_id=None, pin=None):
 
     with _report_lock:
         entry = _report_cache.get(key)
-        if entry and not is_live_play_status(entry.get('status')):
+        if entry and is_finished_status(entry.get('status')):
             _report_cache.move_to_end(key)
-    if entry and not is_live_play_status(entry.get('status')):
+    if entry and is_finished_status(entry.get('status')):
         BUDGET.forget(org, str(game_id))
         return entry['report']
 
@@ -304,14 +304,14 @@ def get_cached_report(game_id, organization_id=None, pin=None):
     if not is_builder:
         return fut.result()
     try:
-        return _build_report(key, game_id, org, now, live=True, future=fut)
+        return _build_report(key, game_id, org, now, live=True, future=fut, observed_status=status)
     finally:
         BUDGET.release(org)
         with _report_lock:
             _report_inflight.pop(key, None)
 
 
-def _build_report(key, game_id, org, now, live, future=None):
+def _build_report(key, game_id, org, now, live, future=None, observed_status=None):
     from synergy_inbounder.communicator import SynergyAuthError
     from synergy_reporter.post_game_report import PostGameReport
     created_here = future is None
@@ -329,10 +329,15 @@ def _build_report(key, game_id, org, now, live, future=None):
     try:
         report = PostGameReport(game_id, org)
         status = lookup_game_status(game_id, org)
+        if live and is_finished_status(status) and observed_status is not None:
+            status = observed_status
         with _report_lock:
-            _store_report(key, report, status, time.monotonic())
-            stored = _report_cache[key]['report']
-        if not is_live_play_status(status):
+            if live or is_finished_status(status):
+                _store_report(key, report, status, time.monotonic())
+                stored = _report_cache[key]['report']
+            else:
+                stored = report
+        if not live and is_finished_status(status):
             _evict_finished_reports(org)
         future.set_result(stored)
         return stored

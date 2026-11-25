@@ -789,6 +789,17 @@ class WaveTests(unittest.TestCase):
 
         self.assertEqual(run_wave([_grab, _grab, _grab]), [3, 3, 3])
 
+    def test_pool_size_caps_at_max_wave_workers(self):
+        from synergy_inbounder.communicator import _wave_local
+        from synergy_inbounder.http_wave import MAX_WAVE_WORKERS
+
+        def _grab():
+            adapter = _wave_local.session.get_adapter('https://example.com')
+            return adapter._pool_maxsize
+
+        calls = [_grab for _ in range(MAX_WAVE_WORKERS + 5)]
+        self.assertEqual(run_wave(calls), [MAX_WAVE_WORKERS] * len(calls))
+
     def test_confirmed_body_gets_the_long_ttl(self):
         from synergy_inbounder.communicator import fixture_body_expire
         self.assertEqual(fixture_body_expire('CONFIRMED', False), LONG_CACHE_SECONDS)
@@ -1191,3 +1202,63 @@ class TeamGameLogsAndPbpCacheTests(unittest.TestCase):
         # Switching pinned season evicts g1's cached PBP summary
         frame_store.pin_season('org-cache', 's2', ['other-game'])
         self.assertIsNone(frame_store.get_pbp_summary('org-cache', 'g1', id(pbp_df)))
+
+
+class SummaryIdentityPurgeTests(unittest.TestCase):
+    def setUp(self):
+        from inbound.cache import frame_store as fs
+        self.fs = fs
+        fs.clear()
+
+    def tearDown(self):
+        self.fs.clear()
+
+    def test_replacing_or_invalidating_pbp_purges_identity_keyed_summaries(self):
+        fs = self.fs
+        old = pd.DataFrame({'a': [1]})
+        fs.store('org', 'f1', playbyplay_df=old)
+        for setter in (fs.set_rotation_summary, fs.set_lineup_summary, fs.set_pbp_summary):
+            setter('org', 'f1', id(old), {'v': 1})
+        new = pd.DataFrame({'a': [2]})
+        fs.store('org', 'f1', playbyplay_df=new)
+        for getter in (fs.get_rotation_summary, fs.get_lineup_summary, fs.get_pbp_summary):
+            self.assertIsNone(getter('org', 'f1', id(old)))
+        fs.set_pbp_summary('org', 'f1', id(old), {'stale': True})
+        self.assertIsNone(fs.get_pbp_summary('org', 'f1', id(old)))
+        fs.set_pbp_summary('org', 'f1', id(new), {'v': 2})
+        fs.invalidate_piece('org', 'f1', 'playbyplay_df')
+        self.assertIsNone(fs.get_pbp_summary('org', 'f1', id(new)))
+        fs.store('org', 'f1', playbyplay_df=new)
+        fs.set_lineup_summary('org', 'f1', id(new), {'v': 3})
+        fs.mark_stale('org', 'f1')
+        self.assertIsNone(fs.get_lineup_summary('org', 'f1', id(new)))
+        # Summary writes for an invalidated frame are dropped
+        fs.set_rotation_summary('org', 'f1', id(new), {'stale': True})
+        self.assertIsNone(fs.get_rotation_summary('org', 'f1', id(new)))
+        # team_rotation._ensure_summary respects frame_store lock & superseded guard
+        from synergy_reporter import team_rotation as tr
+        game = {'fixture_id': 'f1', 'home': 'h', 'away': 'a', 'pbp': new}
+        with patch.object(tr, 'infer_opening_five', return_value=['p1', 'p2', 'p3', 'p4', 'p5']), \
+                patch.object(tr, '_walk_payload', return_value={'ok': True}), \
+                patch.object(tr, 'team_on_court_seconds', return_value=10):
+            # While f1 is marked stale (playbyplay_df=None), summary is NOT cached
+            tr._ensure_summary('org', game, 'h')
+            self.assertIsNone(fs.get_rotation_summary('org', 'f1', id(new)))
+            fs.store('org', 'f1', playbyplay_df=new)
+            tr._ensure_summary('org', game, 'h')
+            self.assertIsNotNone(fs.get_rotation_summary('org', 'f1', id(new)))
+
+    def test_pbp_missing_ignores_expired_finished_ttl_for_chip_slice(self):
+        from synergy_reporter import team_season as ts
+        fs = self.fs
+        pbp = pd.DataFrame({'eventType': ['shot']})
+        fs.store('org', 'f-done', status='FINISHED', playbyplay_df=pbp, touch=('playbyplay_df',))
+        # Simulate TTL expiry (> 30s) on a FINISHED frame still present in memory
+        frame = fs.peek('org', 'f-done')
+        frame.times['playbyplay_df'] -= 60.0
+        rows = [{'fixtureId': 'f-done', 'status': 'FINISHED'}]
+        self.assertEqual(len(ts._pbp_pending('org', rows)), 1)
+        self.assertEqual(ts._pbp_missing('org', rows), [])
+        # When evicted (frame is None), _pbp_missing detects it
+        fs.clear()
+        self.assertEqual(len(ts._pbp_missing('org', rows)), 1)

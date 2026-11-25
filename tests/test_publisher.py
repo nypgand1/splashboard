@@ -202,13 +202,16 @@ class OfficialRefreshTests(unittest.TestCase):
         mark_stale('org', 'g1')
         self.assertFalse(piece_fresh(peek('org', 'g1'), 'team_df'))
 
-    def test_watched_pbp_drops_a_confirmed_piece_before_download(self):
+    def test_watched_pbp_stages_refetch_and_preserves_confirmed_on_failure(self):
         frame = pd.DataFrame({'eventType': ['shot']})
         store('org', 'g1', status='CONFIRMED', playbyplay_df=frame, touch=('playbyplay_df',))
-        with patch('synergy_reporter.team_season._download_pbp') as download:
+        with patch('synergy_reporter.team_season.Communicator_pbp', side_effect=RuntimeError('boom')):
             refresh_watched_pbp('org', {'fixtureId': 'g1', 'status': 'CONFIRMED'})
-        download.assert_called_once()
-        self.assertFalse(piece_fresh(peek('org', 'g1'), 'playbyplay_df'))
+        self.assertIs(peek('org', 'g1').playbyplay_df, frame)
+        self.assertTrue(piece_fresh(peek('org', 'g1'), 'playbyplay_df'))
+        with patch('synergy_reporter.team_season.Communicator_pbp', return_value={'data': []}):
+            refresh_watched_pbp('org', {'fixtureId': 'g1', 'status': 'CONFIRMED'})
+        self.assertIsNot(peek('org', 'g1').playbyplay_df, frame)
 
     def test_confirmed_batch_is_four_games_after_every_unconfirmed_finish(self):
         schedule = [{'fixtureId': 'f1', 'status': 'FINISHED'}]
