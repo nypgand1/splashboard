@@ -234,6 +234,84 @@ class RotationPayloadTests(unittest.TestCase):
         self.assertIn('A 3PT', descs)
         self.assertIn('A FT', descs)
 
+    def test_margin_hover_uses_event_type_and_lists_same_clock_scores(self):
+        home, away = 'home-id', 'away-id'
+        lineup = {home: ['p1'], away: ['p2']}
+        df = _pbp([
+            {
+                'periodId': 1, 'clock': 'PT10M00S', 'eventType': 'period', 'subType': 'start',
+                'entityId': home, 'personId': None, 'scores': json.dumps({home: 0, away: 0}),
+                **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT09M00S', 'eventType': '3pt', 'subType': 'jumpshot',
+                'success': 1, 'entityId': home, 'personId': 'p1',
+                'scores': json.dumps({home: 3, away: 0}), **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT08M00S', 'eventType': '2pt', 'subType': 'layup',
+                'success': 1, 'entityId': away, 'personId': 'p2',
+                'scores': json.dumps({home: 3, away: 2}), **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT07M00S', 'eventType': 'freeThrow', 'subType': '1Of2',
+                'success': 1, 'entityId': home, 'personId': 'p1',
+                'scores': json.dumps({home: 4, away: 2}), **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT06M00S', 'eventType': '2pt', 'subType': 'layup',
+                'success': 1, 'entityId': home, 'personId': 'p1',
+                'scores': json.dumps({home: 6, away: 2}), **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT06M00S', 'eventType': 'freeThrow', 'subType': '3Of3',
+                'success': 1, 'entityId': home, 'personId': 'p1',
+                'scores': json.dumps({home: 7, away: 2}), **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT05M00S', 'eventType': 'foul', 'subType': 'personal',
+                'entityId': home, 'personId': 'p1',
+                'scores': json.dumps({home: 8, away: 2}), **lineup,
+            },
+        ])
+        with self.assertLogs('synergy.unexpected', level='WARNING') as caught:
+            payload = build_rotation_payload(
+                df,
+                starter_dict={home: ['p1'], away: ['p2']},
+                id_table={home: 'Home', away: 'Away', 'p1': 'A', 'p2': 'B'},
+                home_team_id=home,
+                away_team_id=away,
+            )
+        by_score = {
+            (point['home_score'], point['away_score']): point['desc']
+            for point in payload['margin']
+        }
+        self.assertEqual(by_score[(3, 0)], 'A 3PT')
+        self.assertEqual(by_score[(3, 2)], 'B 2PT')
+        self.assertEqual(by_score[(4, 2)], 'A FT')
+        self.assertEqual(by_score[(7, 2)], 'A 2PT\nA FT')
+        self.assertNotIn((6, 2), by_score)
+        foul = next(
+            point for point in payload['margin']
+            if point['home_score'] == 8 and point['desc'] != 'Game end'
+        )
+        self.assertEqual(foul['desc'], 'A')
+        self.assertEqual(len(caught.output), 1)
+        warning = caught.output[0]
+        self.assertIn('eventType=foul', warning)
+        self.assertIn('subType=personal', warning)
+        self.assertIn('periodId=1', warning)
+        self.assertIn('clock=PT05M00S', warning)
+        self.assertIn('home=7->8', warning)
+        self.assertIn('away=2->2', warning)
+        fig = build_rotation_figure(payload)
+        hover = next(trace.hovertext for trace in fig.data if trace.yaxis == 'y2' and trace.hovertext)
+        combined = next(text for text in hover if 'A 2PT' in text)
+        self.assertIn('A FT', combined)
+        self.assertLess(combined.index('A 2PT'), combined.index('A FT'))
+        unknown = next(text for text in hover if 'Away 2 - 8 Home' in text)
+        self.assertEqual(unknown.split('<br>')[-1], 'A')
+
     def test_ot_appends_buckets_after_regulation(self):
         home, away = 'home-id', 'away-id'
         df = _pbp([

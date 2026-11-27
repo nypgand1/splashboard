@@ -11,6 +11,7 @@ from domain.ids import (
     shirt_sort_key as _shirt_sort_key,
 )
 from domain.periods import period_label
+from synergy_inbounder.logs import unexpected as log_unexpected
 from synergy_inbounder.names import person_name, player_label
 from synergy_inbounder.possessions import annotate_possessions
 from synergy_inbounder.pre_processing_func import process_lineup_pbp
@@ -192,6 +193,29 @@ def _add_overlap(cells, start_t, end_t, buckets):
 
 GAME_START_DESC = 'Game start'
 GAME_END_DESC = 'Game end'
+_SHOT_TYPE_LABELS = {'3pt': '3PT', '2pt': '2PT', 'freeThrow': 'FT'}
+
+
+def _shot_type_label(event_type):
+    if not isinstance(event_type, str):
+        return None
+    return _SHOT_TYPE_LABELS.get(event_type.strip())
+
+
+def _score_line(player_name, shot_label):
+    name = player_name or ''
+    if shot_label:
+        return f'{name} {shot_label}'.strip()
+    return name
+
+
+def _merge_desc(prior, extra):
+    parts = []
+    for piece in (prior, extra):
+        if not piece or piece == GAME_START_DESC:
+            continue
+        parts.append(piece)
+    return '\n'.join(parts)
 
 
 def _side_steps(h_prev, a_prev, h_curr, a_curr, side):
@@ -712,17 +736,6 @@ def build_rotation_payload(
     score_events = [(0.0, 0, 0)]
     curr_h, curr_a = 0, 0
 
-    def _clean_shot_type(event_type, sub_type):
-        s = sub_type if isinstance(sub_type, str) and sub_type.strip() else event_type
-        if not isinstance(s, str):
-            s = ''
-        s = s.strip().lower()
-        if '3' in s:
-            return '3PT'
-        if 'free' in s or 'ft' in s:
-            return 'FT'
-        return '2PT'
-
     for period in periods:
         period_rows = df[df['periodId'] == period['id']]
         for _, row in period_rows.iterrows():
@@ -748,6 +761,7 @@ def build_rotation_payload(
             if h_val == curr_h and a_val == curr_a:
                 continue
 
+            prev_h, prev_a = curr_h, curr_a
             curr_h, curr_a = h_val, a_val
 
             pid = row.get('personId')
@@ -758,8 +772,20 @@ def build_rotation_payload(
                     player_name = player_label(str(fallback).strip())
                 elif player_name == '':
                     player_name = ''
-            shot_type = _clean_shot_type(row.get('eventType'), row.get('subType'))
-            desc = f"{player_name} {shot_type}".strip() if player_name else shot_type
+            shot_label = _shot_type_label(row.get('eventType'))
+            if shot_label is None:
+                log_unexpected.warning(
+                    'rotation margin score change has no shot type eventType=%s subType=%s periodId=%s clock=%s home=%s->%s away=%s->%s',
+                    row.get('eventType'),
+                    row.get('subType'),
+                    period['id'],
+                    row.get('clock'),
+                    prev_h,
+                    curr_h,
+                    prev_a,
+                    curr_a,
+                )
+            desc = _score_line(player_name, shot_label)
 
             shown_remaining = float(period['seconds']) - (elapsed - float(period['start']))
             clock_label = _format_clock(period['label'], shown_remaining)
@@ -773,7 +799,12 @@ def build_rotation_payload(
                 'clock_label': clock_label,
             }
             if margin and margin[-1]['t'] == point['t']:
-                margin[-1] = point
+                previous = margin[-1]
+                previous['margin'] = point['margin']
+                previous['home_score'] = curr_h
+                previous['away_score'] = curr_a
+                previous['clock_label'] = clock_label
+                previous['desc'] = _merge_desc(previous.get('desc'), desc)
                 score_events[-1] = (elapsed, curr_h, curr_a)
             else:
                 margin.append(point)

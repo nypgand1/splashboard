@@ -306,7 +306,7 @@ Chart:
   - Typography: team titles 14px `#1e293b` (only annotations at 14px); player ticks 12px `#334155`; `3+ STOPS` tags 12px `#ef4444`; stop counts 11px `#ef4444`; margin ticks 10px `#334155` on both sides (Rotation tab and Report; Report does not restyle them).
   - Seams: upper seam is `vertical_spacing` 0.06 of the plot area inside 40px top / 48px bottom margins (grows by 11px if `< 24px`). Home team title sits on the bottom panel's top edge shifted up by the 11px count line; away title stays in top margin unshifted. Lower seam stays 55px (reserving the lane even when the home team has no kill or no run; shortfall adds to figure height). Report draws this same figure with no chips.
 - Period labels: 1–4 → `1Q`–`4Q`; official OT `periodId` 11 → `OT`, 12 → `2OT`; legacy `periodId` 5 still reads as `OT`.
-- Stint hover: `#12 林志傑 (+7)` / `1Q 08:24 – 02:15 (06:09)`. Margin hover only on score-change events.
+- Stint hover: `#12 林志傑 (+7)` / `1Q 08:24 – 02:15 (06:09)`. Margin hover only on score-change events. Each scoring row adds one line after the score: the short player label, when known, then the token from `eventType` (`3pt` → `3PT`, `2pt` → `2PT`, `freeThrow` → `FT`). `subType` does not choose the token. Rows that share an elapsed time stay one vertex, the line jumps by the combined points, and the hover lists each scoring line in order. A score change whose `eventType` is none of those three keeps the clock and the score line, writes only the short name when one exists, omits the token, and logs one `synergy.unexpected` warning with `eventType`, `subType`, `periodId`, `clock`, and the home and away scores before and after.
 
 ## Shot Chart
 

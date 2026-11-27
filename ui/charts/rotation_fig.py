@@ -559,7 +559,7 @@ def build_rotation_figure(
             f"{away_name} {a_score} - {h_score} {home_name} {diff_str}",
         ]
         if desc:
-            lines.append(f"{desc}")
+            lines.extend(part for part in str(desc).split('\n') if part)
         hover_texts.append("<br>".join(lines))
 
     span = margin_tick_span(margin_y, step=5)
