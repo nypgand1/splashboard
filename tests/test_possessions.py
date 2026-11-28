@@ -144,6 +144,121 @@ class PossessionWalkTests(unittest.TestCase):
         self.assertEqual(df.iloc[0]['poss_id'], df.iloc[1]['poss_id'])
         self.assertFalse(bool(df.iloc[1]['poss_end']))
 
+    def test_same_clock_def_reb_between_fts_is_normalized_without_reordering_rows(self):
+        # Form 1 (PLG 072b26d3 3Q 11:21): foul -> 1Of2(made) -> opp def reb -> 2Of2(miss)
+        rows = [
+            _row(eventType='foul', subType='personal', entityId='away', clock='PT11M21S', success=None, sequence=1040),
+            _row(eventType='freeThrow', subType='1Of2', entityId='home', clock='PT11M21S', success=1, sequence=1041),
+            _row(eventType='rebound', subType='defensive', entityId='away', clock='PT11M21S', success=None, sequence=1043),
+            _row(eventType='freeThrow', subType='2Of2', entityId='home', clock='PT11M21S', success=0, sequence=1042),
+            _row(eventType='2pt', subType='layup', entityId='away', clock='PT11M00S', success=1, sequence=1044),
+        ]
+        with self.assertLogs('synergy.data', level='DEBUG') as caught:
+            df = annotate_possessions(pd.DataFrame(rows))
+        # Row order stays immutable
+        self.assertEqual(list(df['sequence']), [1040, 1041, 1043, 1042, 1044])
+        self.assertEqual(possession_counts(df), {'home': 1, 'away': 1})
+        self.assertEqual(df.iloc[1]['poss_id'], df.iloc[2]['poss_id'])
+        self.assertEqual(df.iloc[1]['poss_id'], df.iloc[3]['poss_id'])
+        self.assertTrue(bool(df.iloc[2]['poss_end']))
+        self.assertEqual(df.iloc[2]['poss_team_id'], 'home')
+        self.assertFalse(bool(df.iloc[3]['poss_end']))
+        self.assertTrue(any('normalized same-clock FT cluster' in line for line in caught.output))
+        poss_moves, ft_moves = lineup_credit_moves(df)
+        self.assertEqual(poss_moves, [(2, 0)])
+        self.assertEqual(sorted(ft_moves), [(1, 0), (3, 0)])
+
+    def test_same_clock_def_reb_before_reversed_missed_fts_and_lineup_credit(self):
+        # Form 2: foul -> opp def reb -> 2Of2(miss) -> 1Of2(miss)
+        rows = [
+            _row(eventType='foul', subType='personal', entityId='away', clock='PT08M00S', success=None, sequence=1),
+            _row(eventType='rebound', subType='defensive', entityId='away', clock='PT08M00S', success=None, sequence=4),
+            _row(eventType='freeThrow', subType='2Of2', entityId='home', clock='PT08M00S', success=0, sequence=3),
+            _row(eventType='freeThrow', subType='1Of2', entityId='home', clock='PT08M00S', success=0, sequence=2),
+            _row(eventType='2pt', subType='layup', entityId='away', clock='PT07M40S', success=1, sequence=5),
+        ]
+        df = annotate_possessions(pd.DataFrame(rows))
+        self.assertEqual(list(df['sequence']), [1, 4, 3, 2, 5])
+        self.assertEqual(possession_counts(df), {'home': 1, 'away': 1})
+        self.assertEqual(df.iloc[1]['poss_id'], df.iloc[2]['poss_id'])
+        self.assertEqual(df.iloc[2]['poss_id'], df.iloc[3]['poss_id'])
+        self.assertTrue(bool(df.iloc[1]['poss_end']))
+        self.assertEqual(df.iloc[1]['poss_team_id'], 'home')
+        poss_moves, ft_moves = lineup_credit_moves(df)
+        self.assertEqual(poss_moves, [(1, 0)])
+        self.assertEqual(sorted(ft_moves), [(2, 0), (3, 0)])
+
+    def test_same_clock_reversed_fts_before_def_reb(self):
+        # Form 3: foul -> 2Of2(miss) -> 1Of2(made) -> opp def reb
+        rows = [
+            _row(eventType='foul', subType='personal', entityId='away', clock='PT06M00S', success=None, sequence=1),
+            _row(eventType='freeThrow', subType='2Of2', entityId='home', clock='PT06M00S', success=0, sequence=3),
+            _row(eventType='freeThrow', subType='1Of2', entityId='home', clock='PT06M00S', success=1, sequence=2),
+            _row(eventType='rebound', subType='defensive', entityId='away', clock='PT06M00S', success=None, sequence=4),
+        ]
+        df = annotate_possessions(pd.DataFrame(rows))
+        self.assertEqual(possession_counts(df), {'home': 1})
+        self.assertTrue(bool(df.iloc[3]['poss_end']))
+        self.assertEqual(df.iloc[1]['poss_id'], df.iloc[2]['poss_id'])
+        self.assertEqual(df.iloc[2]['poss_id'], df.iloc[3]['poss_id'])
+        poss_moves, ft_moves = lineup_credit_moves(df)
+        self.assertEqual(poss_moves, [(3, 0)])
+        self.assertEqual(sorted(ft_moves), [(1, 0), (2, 0)])
+
+    def test_post_foul_off_reb_guard_and_legitimate_oreb_before_foul(self):
+        # Legitimate missed FG -> oreb -> foul -> 1Of2 -> 2Of2 stays untouched
+        legit = annotate_possessions(pd.DataFrame([
+            _row(eventType='2pt', entityId='home', clock='PT05M00S', success=0, sequence=1),
+            _row(eventType='rebound', subType='offensive', entityId='home', clock='PT05M00S', success=None, sequence=2),
+            _row(eventType='foul', subType='personal', entityId='away', clock='PT05M00S', success=None, sequence=3),
+            _row(eventType='freeThrow', subType='1Of2', entityId='home', clock='PT05M00S', success=1, sequence=4),
+            _row(eventType='freeThrow', subType='2Of2', entityId='home', clock='PT05M00S', success=0, sequence=5),
+            _row(eventType='2pt', entityId='home', clock='PT04M50S', success=1, sequence=6),
+        ]))
+        self.assertEqual(possession_counts(legit), {'home': 1})
+        self.assertEqual(legit.iloc[0]['poss_id'], legit.iloc[5]['poss_id'])
+
+        # Post-foul scrambled oreb before missed 2Of2 moves after 2Of2
+        post_foul = annotate_possessions(pd.DataFrame([
+            _row(eventType='foul', subType='personal', entityId='away', clock='PT05M00S', success=None, sequence=1),
+            _row(eventType='rebound', subType='offensive', entityId='home', clock='PT05M00S', success=None, sequence=4),
+            _row(eventType='freeThrow', subType='2Of2', entityId='home', clock='PT05M00S', success=0, sequence=3),
+            _row(eventType='freeThrow', subType='1Of2', entityId='home', clock='PT05M00S', success=1, sequence=2),
+            _row(eventType='2pt', entityId='home', clock='PT04M50S', success=1, sequence=5),
+        ]))
+        self.assertEqual(possession_counts(post_foul), {'home': 1})
+        self.assertEqual(post_foul.iloc[1]['poss_id'], post_foul.iloc[4]['poss_id'])
+
+        # Missing-foul missed FG -> oreb -> 1Of2 -> 2Of2(miss) does NOT move oreb after 2Of2
+        no_foul = annotate_possessions(pd.DataFrame([
+            _row(eventType='2pt', entityId='home', clock='PT05M00S', success=0, sequence=1),
+            _row(eventType='rebound', subType='offensive', entityId='home', clock='PT05M00S', success=None, sequence=2),
+            _row(eventType='freeThrow', subType='1Of2', entityId='home', clock='PT05M00S', success=1, sequence=3),
+            _row(eventType='freeThrow', subType='2Of2', entityId='home', clock='PT05M00S', success=0, sequence=4),
+            _row(eventType='period', subType='end', entityId=None, clock='PT00M00S', success=None, sequence=5),
+        ]))
+        self.assertEqual(possession_counts(no_foul), {'home': 1})
+
+    def test_and_one_with_scrambled_def_reb_stays_one_trip(self):
+        df = annotate_possessions(pd.DataFrame([
+            _row(eventType='2pt', entityId='home', clock='PT04M00S', success=1, sequence=1),
+            _row(eventType='foul', subType='personal', entityId='away', clock='PT04M00S', success=None, sequence=2),
+            _row(eventType='foul', subType='drawn', entityId='home', clock='PT04M00S', success=None, sequence=3),
+            _row(eventType='rebound', subType='defensive', entityId='away', clock='PT04M00S', success=None, sequence=5),
+            _row(eventType='freeThrow', subType='1Of1', entityId='home', clock='PT04M00S', success=0, sequence=4),
+        ]))
+        self.assertEqual(possession_counts(df), {'home': 1})
+        self.assertFalse(bool(df.iloc[0]['poss_end']))
+        self.assertTrue(bool(df.iloc[3]['poss_end']))
+        self.assertEqual(df.iloc[0]['poss_id'], df.iloc[4]['poss_id'])
+        self.assertEqual(df.iloc[0]['poss_id'], df.iloc[3]['poss_id'])
+
+    def test_missing_clock_columns_are_noop(self):
+        df = annotate_possessions(pd.DataFrame([
+            {'eventType': '2pt', 'subType': 'layup', 'entityId': 'home', 'success': 1},
+        ]))
+        self.assertEqual(possession_counts(df), {'home': 1})
+
 
 class LineupPossessionCreditTests(unittest.TestCase):
     def test_poss_is_credited_to_the_lineup_on_the_end_row(self):

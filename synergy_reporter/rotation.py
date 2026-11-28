@@ -11,7 +11,7 @@ from domain.ids import (
     shirt_sort_key as _shirt_sort_key,
 )
 from domain.periods import period_label
-from synergy_inbounder.logs import unexpected as log_unexpected
+from synergy_inbounder.logs import data as log_data, unexpected as log_unexpected
 from synergy_inbounder.names import person_name, player_label
 from synergy_inbounder.possessions import annotate_possessions
 from synergy_inbounder.pre_processing_func import process_lineup_pbp
@@ -228,11 +228,25 @@ RUN_MAX_GAP = 120
 RUN_OPP_CAP = 4
 
 
-def _crosses_halftime(score_points, i, j, halftime):
+def _point_half(point, halftime):
+    if len(point) >= 4 and point[3] is not None:
+        try:
+            return 0 if int(point[3]) <= 2 else 1
+        except (TypeError, ValueError):
+            pass
     if halftime is None:
+        return None
+    return 0 if point[0] < halftime else 1
+
+
+def _crosses_halftime(score_points, i, j, halftime):
+    if halftime is None or j <= i + 1:
         return False
-    for k in range(i + 1, j + 1):
-        if score_points[k - 1][0] < halftime <= score_points[k][0]:
+    first_half = _point_half(score_points[i + 1], halftime)
+    if first_half is None:
+        return False
+    for k in range(i + 2, j + 1):
+        if _point_half(score_points[k], halftime) != first_half:
             return True
     return False
 
@@ -253,9 +267,19 @@ def _gap_breaks(times, max_gap):
     return any(later - earlier > max_gap for earlier, later in zip(times, times[1:]))
 
 
+def _run_sort_key(delta, opp_tot, start, end):
+    return (-delta, opp_tot, end - start, start)
+
+
 def _window_points(score_points, i, j, side, min_delta, max_opp_consecutive, halftime):
     """Points across a baseline→end stretch, or None when the stretch is not a run."""
     if i >= j or _crosses_halftime(score_points, i, j, halftime):
+        return None
+    first_my, _ = _side_steps(
+        score_points[i][1], score_points[i][2],
+        score_points[i + 1][1], score_points[i + 1][2], side,
+    )
+    if first_my <= 0:
         return None
     streak = 0
     for k in range(i + 1, j + 1):
@@ -269,14 +293,14 @@ def _window_points(score_points, i, j, side, min_delta, max_opp_consecutive, hal
             streak = 0
         if streak > max_opp_consecutive:
             return None
-    _, h0, a0 = score_points[i]
-    _, h1, a1 = score_points[j]
+    h0, a0 = score_points[i][1], score_points[i][2]
+    h1, a1 = score_points[j][1], score_points[j][2]
     dh = h1 - h0
     da = a1 - a0
     my_tot = dh if side == 'home' else da
     opp_tot = da if side == 'home' else dh
     delta = my_tot - opp_tot
-    if delta >= min_delta and my_tot >= min_delta and opp_tot <= RUN_OPP_CAP:
+    if delta >= min_delta and my_tot >= min_delta and 0 <= opp_tot <= RUN_OPP_CAP:
         return dh, da, delta
     return None
 
@@ -294,12 +318,21 @@ def _first_side_score_index(score_points, i, j, side):
 
 def _first_peak(score_points, i, side, min_delta, max_opp_consecutive, halftime, max_gap):
     """Earliest index where the net from `i` is at its maximum."""
+    if i + 1 >= len(score_points):
+        return None
+    first_my, _ = _side_steps(
+        score_points[i][1], score_points[i][2],
+        score_points[i + 1][1], score_points[i + 1][2], side,
+    )
+    if first_my <= 0:
+        return None
     streak = 0
     best = None
     previous_side_time = None
-    _, h0, a0 = score_points[i]
+    first_half = _point_half(score_points[i + 1], halftime) if halftime is not None else None
+    h0, a0 = score_points[i][1], score_points[i][2]
     for j in range(i + 1, len(score_points)):
-        if _crosses_halftime(score_points, j - 1, j, halftime):
+        if first_half is not None and _point_half(score_points[j], halftime) != first_half:
             break
         my_step, opp_step = _side_steps(
             score_points[j - 1][1], score_points[j - 1][2],
@@ -319,7 +352,7 @@ def _first_peak(score_points, i, side, min_delta, max_opp_consecutive, halftime,
         my_tot = dh if side == 'home' else da
         opp_tot = da if side == 'home' else dh
         delta = my_tot - opp_tot
-        if delta >= min_delta and my_tot >= min_delta and opp_tot <= RUN_OPP_CAP:
+        if delta >= min_delta and my_tot >= min_delta and 0 <= opp_tot <= RUN_OPP_CAP:
             if best is None or delta > best[0]:
                 best = (delta, j)
     return None if best is None else best[1]
@@ -345,7 +378,7 @@ def detect_runs(events_with_scores, min_delta=8, max_opp_consecutive=3, halftime
             )
             if my_step <= 0:
                 continue
-            chosen = None
+            best_candidate = None
             for i in range(j - 1, -1, -1):
                 if _crosses_halftime(score_points, i, j, halftime):
                     break
@@ -354,34 +387,41 @@ def detect_runs(events_with_scores, min_delta=8, max_opp_consecutive=3, halftime
                 stats = _window_points(
                     score_points, i, j, side, min_delta, max_opp_consecutive, halftime,
                 )
-                if stats is not None:
-                    chosen = i
-            if chosen is None:
+                if stats is None:
+                    continue
+                if _first_peak(
+                    score_points, i, side, min_delta, max_opp_consecutive, halftime, max_gap,
+                ) != j:
+                    continue
+                dh, da, delta = stats
+                opp_tot = da if side == 'home' else dh
+                start_t = score_points[i + 1][0]
+                end_t = score_points[j][0]
+                rank = _run_sort_key(delta, opp_tot, start_t, end_t)
+                if best_candidate is None or rank < best_candidate[0]:
+                    best_candidate = (rank, i, dh, da, delta, opp_tot, start_t, end_t)
+            if best_candidate is None:
                 continue
-            if _first_peak(
-                score_points, chosen, side, min_delta, max_opp_consecutive, halftime, max_gap,
-            ) != j:
-                continue
-            stats = _window_points(
-                score_points, chosen, j, side, min_delta, max_opp_consecutive, halftime,
-            )
-            if stats is None:
-                continue
-            dh, da, delta = stats
-            first = _first_side_score_index(score_points, chosen, j, side)
-            if first is None:
-                continue
+            _, chosen, dh, da, delta, _opp_tot, start_t, end_t = best_candidate
+            first = chosen + 1
             raw_runs.append({
                 'side': side,
                 'home_pts': dh,
                 'away_pts': da,
-                'start': score_points[first][0],
-                'end': score_points[j][0],
+                'start': start_t,
+                'end': end_t,
                 'delta': delta,
                 'events': [score_points[k][0] for k in range(first, j + 1)],
             })
 
-    raw_runs.sort(key=lambda r: (-r['delta'], r['end'] - r['start'], r['start']))
+    raw_runs.sort(
+        key=lambda r: _run_sort_key(
+            r['delta'],
+            r['away_pts'] if r['side'] == 'home' else r['home_pts'],
+            r['start'],
+            r['end'],
+        )
+    )
     selected_runs = []
     for run in raw_runs:
         stamps = set(run['events'])
@@ -394,8 +434,24 @@ def detect_runs(events_with_scores, min_delta=8, max_opp_consecutive=3, halftime
     return selected_runs
 
 
-def period_clock_label(t_seconds, periods):
-    for period in periods or []:
+def period_clock_label(t_seconds, periods, boundary='end'):
+    periods = periods or []
+    if boundary == 'start':
+        for period in periods:
+            if period['start'] <= t_seconds < period['end']:
+                rem = max(0, int(period['end'] - t_seconds))
+                return f"{period['label']} {rem // 60:02d}:{rem % 60:02d}"
+        if periods and abs(t_seconds - periods[-1]['end']) < 1e-9:
+            last = periods[-1]
+            return f"{last['label']} 00:00"
+    else:
+        for index, period in enumerate(periods):
+            if (index == 0 and period['start'] <= t_seconds <= period['end']) or (
+                index > 0 and period['start'] < t_seconds <= period['end']
+            ):
+                rem = max(0, int(period['end'] - t_seconds))
+                return f"{period['label']} {rem // 60:02d}:{rem % 60:02d}"
+    for period in periods:
         if period['start'] <= t_seconds <= period['end']:
             rem = max(0, int(period['end'] - t_seconds))
             return f"{period['label']} {rem // 60:02d}:{rem % 60:02d}"
@@ -403,8 +459,9 @@ def period_clock_label(t_seconds, periods):
 
 
 def _clock_span(start, end, periods):
-    start_str = period_clock_label(start, periods)
-    end_str = period_clock_label(end, periods)
+    start_boundary = 'start' if start < end else 'end'
+    start_str = period_clock_label(start, periods, boundary=start_boundary)
+    end_str = period_clock_label(end, periods, boundary='end')
     start_parts = start_str.split(' ', 1)
     end_parts = end_str.split(' ', 1)
     if len(start_parts) == 2 and len(end_parts) == 2 and start_parts[0] == end_parts[0]:
@@ -440,13 +497,29 @@ def _event_points(event_type, success):
     return 0
 
 
+def _find_period(period_id, periods):
+    for period in periods or []:
+        if _same_id(period.get('id'), period_id):
+            return period
+    return None
+
+
+def _int_period_id(period_id):
+    if period_id is None or (isinstance(period_id, float) and pd.isna(period_id)):
+        return None
+    try:
+        return int(period_id)
+    except (TypeError, ValueError):
+        return None
+
+
 def _elapsed_on_period(period_id, clock, periods):
     remaining = clock_to_seconds(clock)
     if remaining is None:
         return None
-    for period in periods or []:
-        if _same_id(period.get('id'), period_id):
-            return _place_on_period(period, remaining)
+    period = _find_period(period_id, periods)
+    if period is not None:
+        return _place_on_period(period, remaining)
     return None
 
 
@@ -466,24 +539,51 @@ def possession_trips(df, periods):
             order.append(poss_id)
         grouped[poss_id].append(row)
     trips = []
+    prev_period_id = None
+    prev_boundary_t = None
     for poss_id in order:
         rows = grouped[poss_id]
+        trip_period_id = rows[0].get('periodId')
+        period = _find_period(trip_period_id, periods)
+        if prev_period_id is None or not _same_id(trip_period_id, prev_period_id):
+            prev_period_id = trip_period_id
+            prev_boundary_t = float(period['start']) if period is not None else None
         end_row = None
         for row in rows:
             if row.get('poss_end'):
                 end_row = row
         if end_row is None:
+            row_times = [
+                elapsed for row in rows
+                for elapsed in (_elapsed_on_period(row.get('periodId'), row.get('clock'), periods),)
+                if elapsed is not None
+            ]
+            if row_times:
+                last_t = max(row_times)
+                prev_boundary_t = max(prev_boundary_t, last_t) if prev_boundary_t is not None else last_t
             continue
-        start_t = _elapsed_on_period(rows[0].get('periodId'), rows[0].get('clock'), periods)
+        first_t = _elapsed_on_period(rows[0].get('periodId'), rows[0].get('clock'), periods)
         end_t = _elapsed_on_period(end_row.get('periodId'), end_row.get('clock'), periods)
-        if start_t is None or end_t is None:
+        if first_t is None or end_t is None:
+            known = [value for value in (first_t, end_t) if value is not None]
+            if known:
+                last_t = max(known)
+                prev_boundary_t = max(prev_boundary_t, last_t) if prev_boundary_t is not None else last_t
             continue
+        trip_end = float(max(first_t, end_t))
+        period_start = float(period['start']) if period is not None else 0.0
+        watermark = max(period_start, prev_boundary_t) if prev_boundary_t is not None else period_start
+        trip_start = float(min(first_t, watermark))
+        prev_boundary_t = trip_end
+        if not _same_id(end_row.get('periodId'), prev_period_id):
+            prev_period_id = end_row.get('periodId')
         points = sum(_event_points(row.get('eventType'), row.get('success')) for row in rows)
         trips.append({
             'offense': end_row.get('poss_team_id'),
             'points': points,
-            'start': float(start_t),
-            'end': float(max(start_t, end_t)),
+            'start': trip_start,
+            'end': trip_end,
+            'period_id': _int_period_id(trip_period_id),
         })
     return trips
 
@@ -504,6 +604,13 @@ def _split_kill_streak(streak, trip, halftime):
     """Halftime is the only hard cut. A trip that starts at the cut begins a new streak."""
     if not streak or halftime is None:
         return False
+    prev_period = streak[-1].get('period_id')
+    curr_period = trip.get('period_id')
+    if prev_period is not None and curr_period is not None:
+        try:
+            return int(prev_period) <= 2 < int(curr_period)
+        except (TypeError, ValueError):
+            pass
     try:
         cut = float(halftime)
         previous = float(streak[-1].get('start'))
@@ -552,17 +659,93 @@ def live_playhead_t(payload):
     return max(times) if times else None
 
 
-def player_on_court(player, t):
+def player_on_court(player, t, terminal_t=None):
     if t is None:
         return False
+    at_terminal = terminal_t is not None and t >= terminal_t - 1e-9
     for stint in player.get('stints') or []:
         start = stint.get('start')
         end = stint.get('end')
-        if start is None or end is None:
+        if start is None or end is None or end <= start:
             continue
-        if start - 1e-9 <= t <= end + 1e-9:
+        if at_terminal:
+            if start - 1e-9 <= t <= end + 1e-9:
+                return True
+        elif start - 1e-9 <= t < end - 1e-9:
             return True
     return False
+
+
+def _is_non_made_shot_row(row):
+    shot_label = _shot_type_label(row.get('eventType'))
+    if shot_label is None:
+        return True
+    return row.get('success') in (0, False, 0.0)
+
+
+def _made_shot_points_for_team(row, team_id):
+    if _is_non_made_shot_row(row):
+        return 0
+    entity = row.get('entityId')
+    if entity is not None and not (isinstance(entity, float) and pd.isna(entity)):
+        if not _same_id(entity, team_id):
+            return 0
+    return {'freeThrow': 1, '2pt': 2, '3pt': 3}.get(row.get('eventType'), 0)
+
+
+def _clean_team_score_series(raw_entries, key, team_id, side):
+    """Suppress transient non-made-shot scoreboard spikes/dips for one team."""
+    values = [entry[key] for entry in raw_entries]
+    n = len(values)
+    baseline = 0
+    idx = 0
+    while idx < n:
+        val = values[idx]
+        if val == baseline:
+            idx += 1
+            continue
+        row = raw_entries[idx]['row']
+        if not _is_non_made_shot_row(row):
+            baseline = val
+            idx += 1
+            continue
+        reverted_at = None
+        if val > baseline:
+            made_between = 0
+            for probe in range(idx + 1, n):
+                probe_pts = _made_shot_points_for_team(raw_entries[probe]['row'], team_id)
+                made_between += probe_pts
+                if values[probe] - made_between <= baseline:
+                    reverted_at = probe
+                    break
+                if probe_pts > 0:
+                    break
+        else:
+            for probe in range(idx + 1, n):
+                if _made_shot_points_for_team(raw_entries[probe]['row'], team_id) > 0:
+                    break
+                if values[probe] >= baseline:
+                    reverted_at = probe
+                    break
+        if reverted_at is not None:
+            log_data.info(
+                'rotation transient scoreboard spike suppressed side=%s eventType=%s subType=%s periodId=%s clock=%s score=%s->%s',
+                side,
+                row.get('eventType'),
+                row.get('subType'),
+                raw_entries[idx]['period']['id'],
+                row.get('clock'),
+                baseline,
+                val,
+            )
+            for fix in range(idx, reverted_at):
+                values[fix] = baseline
+            idx = reverted_at
+        else:
+            baseline = val
+            idx += 1
+    for entry, cleaned in zip(raw_entries, values):
+        entry[key] = cleaned
 
 
 def visible_players(team, show_dnp=False):
@@ -730,12 +913,22 @@ def build_rotation_payload(
 
     if periods:
         opening_clock = _format_clock(periods[0]['label'], periods[0]['seconds'])
+        opening_period_id = _int_period_id(periods[0]['id'])
     else:
         opening_clock = '0:00'
-    margin = [{'t': 0.0, 'margin': 0, 'home_score': 0, 'away_score': 0, 'desc': GAME_START_DESC, 'clock_label': opening_clock}]
-    score_events = [(0.0, 0, 0)]
-    curr_h, curr_a = 0, 0
+        opening_period_id = None
+    margin = [{
+        't': 0.0,
+        'margin': 0,
+        'home_score': 0,
+        'away_score': 0,
+        'desc': GAME_START_DESC,
+        'clock_label': opening_clock,
+    }]
+    score_events = [(0.0, 0, 0, opening_period_id)]
 
+    raw_score_entries = []
+    raw_h, raw_a = 0, 0
     for period in periods:
         period_rows = df[df['periodId'] == period['id']]
         for _, row in period_rows.iterrows():
@@ -746,8 +939,8 @@ def build_rotation_payload(
             if remaining is None:
                 continue
             elapsed = _place_on_period(period, remaining)
-            h_val = curr_h
-            a_val = curr_a
+            h_val = raw_h
+            a_val = raw_a
             for key, value in scores.items():
                 try:
                     points = int(value)
@@ -757,61 +950,83 @@ def build_rotation_payload(
                     h_val = points
                 elif _same_id(key, away_team_id):
                     a_val = points
+            raw_h, raw_a = h_val, a_val
+            raw_score_entries.append({
+                'period': period,
+                'row': row,
+                'elapsed': elapsed,
+                'h_val': h_val,
+                'a_val': a_val,
+            })
 
-            if h_val == curr_h and a_val == curr_a:
-                continue
+    _clean_team_score_series(raw_score_entries, 'h_val', home_team_id, 'home')
+    _clean_team_score_series(raw_score_entries, 'a_val', away_team_id, 'away')
 
-            prev_h, prev_a = curr_h, curr_a
-            curr_h, curr_a = h_val, a_val
+    curr_h, curr_a = 0, 0
+    last_margin_period_id = opening_period_id
+    for entry in raw_score_entries:
+        period = entry['period']
+        row = entry['row']
+        elapsed = entry['elapsed']
+        h_val = entry['h_val']
+        a_val = entry['a_val']
+        if h_val == curr_h and a_val == curr_a:
+            continue
 
-            pid = row.get('personId')
-            player_name = person_name(id_table, pid)
-            if not player_name or player_name == str(pid).strip():
-                fallback = row.get('Player') or ''
-                if str(fallback).strip():
-                    player_name = player_label(str(fallback).strip())
-                elif player_name == '':
-                    player_name = ''
-            shot_label = _shot_type_label(row.get('eventType'))
-            if shot_label is None:
-                log_unexpected.warning(
-                    'rotation margin score change has no shot type eventType=%s subType=%s periodId=%s clock=%s home=%s->%s away=%s->%s',
-                    row.get('eventType'),
-                    row.get('subType'),
-                    period['id'],
-                    row.get('clock'),
-                    prev_h,
-                    curr_h,
-                    prev_a,
-                    curr_a,
-                )
-            desc = _score_line(player_name, shot_label)
+        prev_h, prev_a = curr_h, curr_a
+        curr_h, curr_a = h_val, a_val
+        entry_period_id = _int_period_id(period['id'])
 
-            shown_remaining = float(period['seconds']) - (elapsed - float(period['start']))
-            clock_label = _format_clock(period['label'], shown_remaining)
+        pid = row.get('personId')
+        player_name = person_name(id_table, pid)
+        if not player_name or player_name == str(pid).strip():
+            fallback = row.get('Player') or ''
+            if str(fallback).strip():
+                player_name = player_label(str(fallback).strip())
+            elif player_name == '':
+                player_name = ''
+        shot_label = _shot_type_label(row.get('eventType'))
+        if shot_label is None:
+            log_unexpected.warning(
+                'rotation margin score change has no shot type eventType=%s subType=%s periodId=%s clock=%s home=%s->%s away=%s->%s',
+                row.get('eventType'),
+                row.get('subType'),
+                period['id'],
+                row.get('clock'),
+                prev_h,
+                curr_h,
+                prev_a,
+                curr_a,
+            )
+        desc = _score_line(player_name, shot_label)
 
-            point = {
-                't': elapsed,
-                'margin': curr_h - curr_a,
-                'home_score': curr_h,
-                'away_score': curr_a,
-                'desc': desc,
-                'clock_label': clock_label,
-            }
-            if margin and margin[-1]['t'] == point['t']:
-                previous = margin[-1]
-                previous['margin'] = point['margin']
-                previous['home_score'] = curr_h
-                previous['away_score'] = curr_a
-                previous['clock_label'] = clock_label
-                previous['desc'] = _merge_desc(previous.get('desc'), desc)
-                score_events[-1] = (elapsed, curr_h, curr_a)
-            else:
-                margin.append(point)
-                score_events.append((elapsed, curr_h, curr_a))
+        shown_remaining = float(period['seconds']) - (elapsed - float(period['start']))
+        clock_label = _format_clock(period['label'], shown_remaining)
+
+        point = {
+            't': elapsed,
+            'margin': curr_h - curr_a,
+            'home_score': curr_h,
+            'away_score': curr_a,
+            'desc': desc,
+            'clock_label': clock_label,
+        }
+        if margin and margin[-1]['t'] == point['t'] and last_margin_period_id == entry_period_id:
+            previous = margin[-1]
+            previous['margin'] = point['margin']
+            previous['home_score'] = curr_h
+            previous['away_score'] = curr_a
+            previous['clock_label'] = clock_label
+            previous['desc'] = _merge_desc(previous.get('desc'), desc)
+            score_events[-1] = (elapsed, curr_h, curr_a, entry_period_id)
+        else:
+            margin.append(point)
+            score_events.append((elapsed, curr_h, curr_a, entry_period_id))
+            last_margin_period_id = entry_period_id
 
     game_end = periods[-1]['end'] if periods else 0.0
     tail_t = float(periods[-1].get('drawn_end', game_end)) if periods else 0.0
+    tail_period_id = _int_period_id(periods[-1]['id']) if periods else None
     if live and periods:
         last_period = periods[-1]
         shown = float(last_period['seconds']) - (tail_t - float(last_period['start']))
@@ -832,7 +1047,7 @@ def build_rotation_payload(
             'desc': tail_desc,
             'clock_label': tail_clock,
         })
-        score_events.append((extend_to, curr_h, curr_a))
+        score_events.append((extend_to, curr_h, curr_a, tail_period_id))
 
     halftime = next((period['end'] for period in periods if period.get('id') == 2), None)
     if marks:
