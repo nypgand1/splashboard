@@ -25,6 +25,8 @@ from synergy_reporter.rotation import (
     margin_tick_span,
     period_clock_label,
     period_label,
+    player_on_court,
+    possession_trips,
     relative_luminance,
     score_text_colors,
 )
@@ -234,6 +236,84 @@ class RotationPayloadTests(unittest.TestCase):
         self.assertIn('A 3PT', descs)
         self.assertIn('A FT', descs)
 
+    def test_margin_hover_uses_event_type_and_lists_same_clock_scores(self):
+        home, away = 'home-id', 'away-id'
+        lineup = {home: ['p1'], away: ['p2']}
+        df = _pbp([
+            {
+                'periodId': 1, 'clock': 'PT10M00S', 'eventType': 'period', 'subType': 'start',
+                'entityId': home, 'personId': None, 'scores': json.dumps({home: 0, away: 0}),
+                **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT09M00S', 'eventType': '3pt', 'subType': 'jumpshot',
+                'success': 1, 'entityId': home, 'personId': 'p1',
+                'scores': json.dumps({home: 3, away: 0}), **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT08M00S', 'eventType': '2pt', 'subType': 'layup',
+                'success': 1, 'entityId': away, 'personId': 'p2',
+                'scores': json.dumps({home: 3, away: 2}), **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT07M00S', 'eventType': 'freeThrow', 'subType': '1Of2',
+                'success': 1, 'entityId': home, 'personId': 'p1',
+                'scores': json.dumps({home: 4, away: 2}), **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT06M00S', 'eventType': '2pt', 'subType': 'layup',
+                'success': 1, 'entityId': home, 'personId': 'p1',
+                'scores': json.dumps({home: 6, away: 2}), **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT06M00S', 'eventType': 'freeThrow', 'subType': '3Of3',
+                'success': 1, 'entityId': home, 'personId': 'p1',
+                'scores': json.dumps({home: 7, away: 2}), **lineup,
+            },
+            {
+                'periodId': 1, 'clock': 'PT05M00S', 'eventType': 'foul', 'subType': 'personal',
+                'entityId': home, 'personId': 'p1',
+                'scores': json.dumps({home: 8, away: 2}), **lineup,
+            },
+        ])
+        with self.assertLogs('synergy.unexpected', level='WARNING') as caught:
+            payload = build_rotation_payload(
+                df,
+                starter_dict={home: ['p1'], away: ['p2']},
+                id_table={home: 'Home', away: 'Away', 'p1': 'A', 'p2': 'B'},
+                home_team_id=home,
+                away_team_id=away,
+            )
+        by_score = {
+            (point['home_score'], point['away_score']): point['desc']
+            for point in payload['margin']
+        }
+        self.assertEqual(by_score[(3, 0)], 'A 3PT')
+        self.assertEqual(by_score[(3, 2)], 'B 2PT')
+        self.assertEqual(by_score[(4, 2)], 'A FT')
+        self.assertEqual(by_score[(7, 2)], 'A 2PT\nA FT')
+        self.assertNotIn((6, 2), by_score)
+        foul = next(
+            point for point in payload['margin']
+            if point['home_score'] == 8 and point['desc'] != 'Game end'
+        )
+        self.assertEqual(foul['desc'], 'A')
+        self.assertEqual(len(caught.output), 1)
+        warning = caught.output[0]
+        self.assertIn('eventType=foul', warning)
+        self.assertIn('subType=personal', warning)
+        self.assertIn('periodId=1', warning)
+        self.assertIn('clock=PT05M00S', warning)
+        self.assertIn('home=7->8', warning)
+        self.assertIn('away=2->2', warning)
+        fig = build_rotation_figure(payload)
+        hover = next(trace.hovertext for trace in fig.data if trace.yaxis == 'y2' and trace.hovertext)
+        combined = next(text for text in hover if 'A 2PT' in text)
+        self.assertIn('A FT', combined)
+        self.assertLess(combined.index('A 2PT'), combined.index('A FT'))
+        unknown = next(text for text in hover if 'Away 2 - 8 Home' in text)
+        self.assertEqual(unknown.split('<br>')[-1], 'A')
+
     def test_ot_appends_buckets_after_regulation(self):
         home, away = 'home-id', 'away-id'
         df = _pbp([
@@ -396,7 +476,7 @@ class KillDetectionTests(unittest.TestCase):
         kill = payload['kills'][0]
         self.assertEqual(kill['side'], 'home')
         self.assertEqual(kill['stops'], 3)
-        self.assertAlmostEqual(kill['start'], 20.0)
+        self.assertAlmostEqual(kill['start'], 0.0)
         self.assertAlmostEqual(kill['end'], 110.0)
 
     def test_one_made_free_throw_breaks_the_streak(self):
@@ -428,7 +508,7 @@ class KillDetectionTests(unittest.TestCase):
         kill = payload['kills'][0]
         self.assertEqual(kill['side'], 'home')
         self.assertEqual(kill['stops'], 5)
-        self.assertAlmostEqual(kill['start'], 20.0)
+        self.assertAlmostEqual(kill['start'], 0.0)
         self.assertAlmostEqual(kill['end'], 100.0)
 
     def test_halftime_splits_a_stop_streak_and_overtime_does_not(self):
@@ -489,6 +569,64 @@ class KillDetectionTests(unittest.TestCase):
         self.assertEqual(len(payload['kills']), 1)
         self.assertEqual(payload['kills'][0]['stops'], 3)
         self.assertEqual(payload['kills'][0]['side'], 'home')
+
+    def test_scrambled_ft_rebound_does_not_inflate_kill_stops(self):
+        # PLG 072b26d3 3Q 11:21 pattern: 1Of2(made) -> opp def reb -> 2Of2(miss)
+        home, away = 'home-id', 'away-id'
+        payload = _kill_payload(home, away, [
+            {'periodId': 3, 'clock': 'PT12M00S', 'eventType': 'period', 'subType': 'start'},
+            {'periodId': 3, 'clock': 'PT11M21S', 'eventType': 'foul', 'subType': 'personal', 'entityId': away},
+            {'periodId': 3, 'clock': 'PT11M21S', 'eventType': 'freeThrow', 'subType': '1Of2', 'success': 1, 'entityId': home},
+            {'periodId': 3, 'clock': 'PT11M21S', 'eventType': 'rebound', 'subType': 'defensive', 'entityId': away},
+            {'periodId': 3, 'clock': 'PT11M21S', 'eventType': 'freeThrow', 'subType': '2Of2', 'success': 0, 'entityId': home},
+            {'periodId': 3, 'clock': 'PT11M00S', 'eventType': '2pt', 'success': 1, 'entityId': away},
+            {'periodId': 3, 'clock': 'PT10M40S', 'eventType': 'turnover', 'subType': 'badPass', 'entityId': home},
+            {'periodId': 3, 'clock': 'PT10M20S', 'eventType': '2pt', 'success': 1, 'entityId': away},
+            {'periodId': 3, 'clock': 'PT10M00S', 'eventType': 'turnover', 'subType': 'badPass', 'entityId': home},
+            {'periodId': 3, 'clock': 'PT09M40S', 'eventType': '2pt', 'success': 1, 'entityId': away},
+            {'periodId': 3, 'clock': 'PT09M20S', 'eventType': 'turnover', 'subType': 'badPass', 'entityId': home},
+        ])
+        self.assertEqual(len(payload['kills']), 1)
+        kill = payload['kills'][0]
+        self.assertEqual(kill['side'], 'away')
+        self.assertEqual(kill['stops'], 3)
+        # First stop aligns to prior Away make (PT11M00S => t=60.0), not the 11:21 FT trip
+        self.assertAlmostEqual(kill['start'], 60.0)
+        self.assertAlmostEqual(kill['end'], 160.0)
+
+    def test_2q_buzzer_stop_stays_in_1h_and_3q_starts_new_kill(self):
+        home, away = 'home-id', 'away-id'
+        payload = _kill_payload(home, away, [
+            {'periodId': 2, 'clock': 'PT01M00S', 'eventType': 'period', 'subType': 'start'},
+            {'periodId': 2, 'clock': 'PT00M45S', 'eventType': 'turnover', 'subType': 'badPass', 'entityId': away},
+            {'periodId': 2, 'clock': 'PT00M25S', 'eventType': 'turnover', 'subType': 'badPass', 'entityId': away},
+            {'periodId': 2, 'clock': 'PT00M05S', 'eventType': '2pt', 'success': 0, 'entityId': away},
+            {'periodId': 2, 'clock': 'PT00M00S', 'eventType': 'period', 'subType': 'end', 'entityId': None},
+            {'periodId': 3, 'clock': 'PT01M00S', 'eventType': 'period', 'subType': 'start'},
+            {'periodId': 3, 'clock': 'PT00M40S', 'eventType': 'turnover', 'subType': 'badPass', 'entityId': away},
+            {'periodId': 3, 'clock': 'PT00M20S', 'eventType': 'turnover', 'subType': 'badPass', 'entityId': away},
+            {'periodId': 3, 'clock': 'PT00M05S', 'eventType': 'turnover', 'subType': 'badPass', 'entityId': away},
+        ])
+        self.assertEqual([kill['stops'] for kill in payload['kills']], [3, 3])
+        self.assertAlmostEqual(payload['kills'][0]['end'], 60.0)
+        self.assertAlmostEqual(payload['kills'][1]['start'], 60.0)
+
+    def test_unended_trip_advances_prev_boundary_watermark(self):
+        home, away = 'home-id', 'away-id'
+        periods = [{'id': 1, 'label': '1Q', 'seconds': 120, 'start': 0.0, 'end': 120.0}]
+        # Manually annotated frame with an unended middle trip (poss_end=False)
+        df = pd.DataFrame([
+            {'periodId': 1, 'clock': 'PT01M40S', 'eventType': 'turnover', 'success': None, 'entityId': away, 'poss_id': 1, 'poss_end': True, 'poss_team_id': away},
+            {'periodId': 1, 'clock': 'PT01M10S', 'eventType': 'rebound', 'subType': 'defensive', 'success': None, 'entityId': home, 'poss_id': 2, 'poss_end': False, 'poss_team_id': home},
+            {'periodId': 1, 'clock': 'PT00M40S', 'eventType': 'turnover', 'success': None, 'entityId': away, 'poss_id': 3, 'poss_end': True, 'poss_team_id': away},
+        ])
+        trips = possession_trips(df, periods)
+        self.assertEqual(len(trips), 2)
+        self.assertAlmostEqual(trips[0]['start'], 0.0)
+        self.assertAlmostEqual(trips[0]['end'], 20.0)
+        # Trip 3 aligns to skipped Trip 2's timestamp (50.0), not Trip 1's end (20.0)
+        self.assertAlmostEqual(trips[1]['start'], 50.0)
+        self.assertAlmostEqual(trips[1]['end'], 80.0)
 
 
 class ContrastTextTests(unittest.TestCase):
@@ -769,6 +907,148 @@ class RotationFigureTests(unittest.TestCase):
             ],
         )
 
+    def test_run_does_not_swallow_pre_run_opponent_basket(self):
+        # PLG 072b26d3 2Q pattern: Home scores 31->33 at 992s, then Away scores 14-0 (36->50)
+        events = [
+            (962.0, 31, 36, 2),
+            (992.0, 33, 36, 2),
+            (1007.0, 33, 39, 2),
+            (1050.0, 33, 42, 2),
+            (1110.0, 33, 45, 2),
+            (1180.0, 33, 48, 2),
+            (1251.0, 33, 50, 2),
+        ]
+        runs = detect_runs(events, min_delta=8, halftime=1440.0)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]['side'], 'away')
+        self.assertEqual((runs[0]['away_pts'], runs[0]['home_pts']), (14, 0))
+        self.assertEqual(runs[0]['delta'], 14)
+        self.assertEqual((runs[0]['start'], runs[0]['end']), (1007.0, 1251.0))
+
+    def test_run_prefers_10_0_over_12_2_on_equal_net(self):
+        events = [
+            (0.0, 0, 0),
+            (10.0, 2, 0),
+            (20.0, 2, 2),
+            (30.0, 5, 2),
+            (40.0, 8, 2),
+            (50.0, 12, 2),
+        ]
+        runs = detect_runs(events, min_delta=8)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual((runs[0]['home_pts'], runs[0]['away_pts']), (10, 0))
+        self.assertEqual((runs[0]['start'], runs[0]['end']), (30.0, 50.0))
+
+    def test_earlier_peak_baseline_does_not_mask_later_valid_baseline(self):
+        # Baseline i=0 peaks at j=1 (10-0, delta=10). After opp +2, i=0 at j=3 is 10-2 (delta=8 < 10),
+        # while i=2 at j=3 is 8-0 (delta=8) with first_peak=3; both share no events and both stay valid.
+        events = [
+            (0.0, 0, 0),
+            (10.0, 10, 0),
+            (20.0, 10, 2),
+            (30.0, 18, 2),
+        ]
+        runs = detect_runs(events, min_delta=8)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual((runs[0]['home_pts'], runs[0]['away_pts']), (18, 2))
+
+        # Construct case where i=0 peaks earlier (delta=10 at t=10), opp scores +2, then Home scores +8 at t=30
+        # AFTER a >120s gap from t=10? No, with opp +3 at t=20 and Home +8 at t=30:
+        # i=0 peaks at t=30 (18-3, delta=15). Instead make i=0 peak at t=10 (10-0), opp +3 at t=20,
+        # Home +2 at t=30 (12-3, delta=9 < 10 -> i=0 first_peak=10), then Home +6 at t=40 (18-3)...
+        # Specifically: i=0: (0,0)->(10,10,0) [delta=10]->(20,10,3)->(30,18,3) [delta=15].
+        # Better: (0,0)->(10,10,0)->(20,10,3)->(30,12,3)->(40,12,5) [opp_tot=5>4 stops i=0]
+        # While from i=2 (10,3)->(30,12,3)->... Or score drop case:
+        events_mask = [
+            (0.0, 0, 0),
+            (10.0, 9, 0),
+            (20.0, 9, 2),
+            (30.0, 11, 2),   # i=0: 11-2=9 (tied peak at 10); i=2: 2-0
+            (40.0, 11, 5),   # opp streak=3 from i=2 (total opp=3)
+            (50.0, 19, 5),   # i=0 fails opp_tot=5>4; i=4: 8-0 peaks at 50!
+        ]
+        runs_mask = detect_runs(events_mask, min_delta=8)
+        self.assertEqual(
+            [(r['home_pts'], r['away_pts'], r['start'], r['end']) for r in runs_mask],
+            [(9, 0, 10.0, 10.0), (8, 0, 50.0, 50.0)],
+        )
+
+    def test_run_guards_negative_opp_points_from_score_deduction(self):
+        events = [
+            (0.0, 0, 5),
+            (10.0, 8, 4),  # video-review deduction on away (-1)
+        ]
+        self.assertEqual(detect_runs(events, min_delta=8), [])
+
+    def test_2q_buzzer_run_and_opening_3q_run_respect_period_halves(self):
+        events = [
+            (0.0, 0, 0, 1),
+            (1380.0, 0, 0, 2),
+            (1400.0, 3, 0, 2),
+            (1420.0, 6, 0, 2),
+            (1440.0, 9, 0, 2),   # 2Q 00:00 buzzer-beater stays in 1H
+            (1455.0, 9, 3, 3),   # Opening 3Q 9-0 run by Away
+            (1480.0, 9, 6, 3),
+            (1510.0, 9, 9, 3),
+        ]
+        runs = detect_runs(events, min_delta=8, halftime=1440.0)
+        self.assertEqual(
+            [(r['side'], r['home_pts'], r['away_pts'], r['start'], r['end']) for r in runs],
+            [
+                ('home', 9, 0, 1400.0, 1440.0),
+                ('away', 0, 9, 1455.0, 1510.0),
+            ],
+        )
+
+    def test_transient_scoreboard_spikes_are_suppressed_while_permanent_edits_stay(self):
+        home, away = 'home-id', 'away-id'
+        lineup = {home: ['p1'], away: ['p2']}
+        df = _pbp([
+            {'periodId': 1, 'clock': 'PT10M00S', 'eventType': 'period', 'subType': 'start',
+             'entityId': home, 'personId': None, 'scores': json.dumps({home: 0, away: 0}), **lineup},
+            {'periodId': 1, 'clock': 'PT09M00S', 'eventType': '2pt', 'success': 1,
+             'entityId': home, 'personId': 'p1', 'scores': json.dumps({home: 20, away: 10}), **lineup},
+            # Transient jumpBall spike 20 -> 50 -> 20
+            {'periodId': 1, 'clock': 'PT08M30S', 'eventType': 'jumpBall', 'subType': 'won',
+             'entityId': home, 'personId': 'p1', 'scores': json.dumps({home: 50, away: 10}), **lineup},
+            {'periodId': 1, 'clock': 'PT08M20S', 'eventType': 'rebound', 'subType': 'defensive',
+             'entityId': away, 'personId': 'p2', 'scores': json.dumps({home: 20, away: 10}), **lineup},
+            # Transient plateau videoReview spike 10 -> 13 -> 13 -> 10 on away
+            {'periodId': 1, 'clock': 'PT07M30S', 'eventType': 'videoReview', 'subType': None,
+             'entityId': away, 'personId': None, 'scores': json.dumps({home: 20, away: 13}), **lineup},
+            {'periodId': 1, 'clock': 'PT07M20S', 'eventType': 'substitution', 'subType': 'in',
+             'entityId': away, 'personId': 'p2', 'scores': json.dumps({home: 20, away: 13}), **lineup},
+            {'periodId': 1, 'clock': 'PT07M10S', 'eventType': 'rebound', 'subType': 'defensive',
+             'entityId': home, 'personId': 'p1', 'scores': json.dumps({home: 20, away: 10}), **lineup},
+            # Spike immediately before made 2pt (20 -> 50 -> 22)
+            {'periodId': 1, 'clock': 'PT06M30S', 'eventType': 'main', 'subType': None,
+             'entityId': home, 'personId': None, 'scores': json.dumps({home: 50, away: 10}), **lineup},
+            {'periodId': 1, 'clock': 'PT06M00S', 'eventType': '2pt', 'success': 1,
+             'entityId': home, 'personId': 'p1', 'scores': json.dumps({home: 22, away: 10}), **lineup},
+            # Permanent videoReview downgrade 22 -> 21 followed by made 2pt -> 23
+            {'periodId': 1, 'clock': 'PT05M00S', 'eventType': 'videoReview', 'subType': None,
+             'entityId': home, 'personId': None, 'scores': json.dumps({home: 21, away: 10}), **lineup},
+            {'periodId': 1, 'clock': 'PT04M00S', 'eventType': '2pt', 'success': 1,
+             'entityId': home, 'personId': 'p1', 'scores': json.dumps({home: 23, away: 10}), **lineup},
+        ])
+        with self.assertLogs('synergy.data', level='INFO') as data_logs, \
+             self.assertLogs('synergy.unexpected', level='WARNING') as unexpected_logs:
+            payload = build_rotation_payload(
+                df,
+                starter_dict={home: ['p1'], away: ['p2']},
+                id_table={home: 'Home', away: 'Away', 'p1': 'A', 'p2': 'B'},
+                home_team_id=home,
+                away_team_id=away,
+            )
+        scores = [(p['home_score'], p['away_score']) for p in payload['margin']]
+        self.assertNotIn((50, 10), scores)
+        self.assertNotIn((20, 13), scores)
+        self.assertIn((21, 10), scores)
+        self.assertIn((23, 10), scores)
+        self.assertEqual(len(data_logs.output), 3)
+        self.assertEqual(len(unexpected_logs.output), 1)
+        self.assertIn('home=22->21', unexpected_logs.output[0])
+
 
     def test_figure_autosizes_without_fixed_width(self):
         fig = build_rotation_figure(self._payload())
@@ -994,7 +1274,8 @@ class KillFigureTests(unittest.TestCase):
         self.assertEqual(len(bars), 3)
         for bar in bars:
             self.assertEqual(bar.marker.opacity, 1.0)
-            self.assertEqual(bar.marker.line.width, 0)
+            self.assertEqual(bar.marker.line.width, 1)
+            self.assertEqual(bar.marker.line.color, 'rgba(255, 255, 255, 0.8)')
         for bar in bars:
             self.assertFalse(bar.text)
         away_bar = next(bar for bar in bars if bar.yaxis == 'y')
@@ -1154,6 +1435,70 @@ class RunLabelTests(unittest.TestCase):
             periods,
         )
         self.assertEqual(label, '1Q 08:24–06:24  4 STOPS')
+
+    def test_boundary_clock_formatting_at_quarter_seams(self):
+        periods = [
+            {'id': 1, 'label': '1Q', 'seconds': 720, 'start': 0.0, 'end': 720.0},
+            {'id': 2, 'label': '2Q', 'seconds': 720, 'start': 720.0, 'end': 1440.0},
+            {'id': 3, 'label': '3Q', 'seconds': 720, 'start': 1440.0, 'end': 2160.0},
+        ]
+        self.assertEqual(period_clock_label(720.0, periods, boundary='start'), '2Q 12:00')
+        self.assertEqual(period_clock_label(720.0, periods, boundary='end'), '1Q 00:00')
+        self.assertEqual(period_clock_label(1440.0, periods, boundary='start'), '3Q 12:00')
+        self.assertEqual(period_clock_label(1440.0, periods, boundary='end'), '2Q 00:00')
+        self.assertEqual(
+            format_kill_label({'side': 'home', 'stops': 3, 'start': 720.0, 'end': 800.0}, periods),
+            '2Q 12:00–10:40  3 STOPS',
+        )
+        self.assertEqual(
+            format_run_label(
+                {'side': 'home', 'home_pts': 8, 'away_pts': 0, 'start': 1440.0, 'end': 1440.0},
+                periods,
+            ),
+            '2Q 00:00–00:00  8–0',
+        )
+
+    def test_player_on_court_half_open_and_terminal_fallback(self):
+        p_out = {'label': 'Out', 'stints': [{'start': 0.0, 'end': 60.0}]}
+        p_in = {'label': 'In', 'stints': [{'start': 60.0, 'end': 120.0}]}
+        p_zero = {'label': 'Zero', 'stints': [{'start': 60.0, 'end': 60.0}]}
+        self.assertTrue(player_on_court(p_out, 0.0, terminal_t=120.0))
+        self.assertFalse(player_on_court(p_out, 60.0, terminal_t=120.0))
+        self.assertTrue(player_on_court(p_in, 60.0, terminal_t=120.0))
+        self.assertFalse(player_on_court(p_zero, 60.0, terminal_t=120.0))
+        self.assertTrue(player_on_court(p_in, 120.0, terminal_t=120.0))
+        self.assertFalse(player_on_court(p_out, 120.0, terminal_t=120.0))
+
+        payload = {
+            'periods': [
+                {'id': 1, 'label': '1Q', 'seconds': 60, 'start': 0.0, 'end': 60.0},
+                {'id': 2, 'label': '2Q', 'seconds': 60, 'start': 60.0, 'end': 120.0},
+            ],
+            'teams': [
+                {'team_id': 'h', 'team_name': 'Home', 'side': 'home', 'players': [p_out, p_in]},
+                {'team_id': 'a', 'team_name': 'Away', 'side': 'away', 'players': [{'label': 'Opp', 'stints': [{'start': 0.0, 'end': 120.0}]}]},
+            ],
+            'margin': [{'t': 0.0, 'margin': 0}, {'t': 120.0, 'margin': 0}],
+            'runs': [],
+            'kills': [],
+        }
+        mid = build_rotation_figure(payload, playhead=60.0)
+        home_cats = list(mid.layout.yaxis3.categoryarray)
+        self.assertIn('● In', home_cats)
+        self.assertIn('  Out', home_cats)
+        # Stint starting at 2Q 01:00 (t=60.0) formats as 2Q 01:00, not 1Q 00:00
+        in_bar = next(t for t in mid.data if t.type == 'bar' and t.y and 'In' in str(t.y[0]))
+        self.assertIn('2Q 01:00 – 2Q 00:00', in_bar.hovertext)
+
+        end_fig = build_rotation_figure(payload, playhead=120.0)
+        end_cats = list(end_fig.layout.yaxis3.categoryarray)
+        self.assertIn('● In', end_cats)
+        self.assertIn('  Out', end_cats)
+
+        # Custom 2-arg player_on_court_fn remains backward-compatible
+        from ui.charts.rotation_fig import build_rotation_figure as build_fig_raw
+        custom = build_fig_raw(payload, playhead=60.0, player_on_court_fn=lambda p, t: p['label'] == 'Out')
+        self.assertIn('● Out', list(custom.layout.yaxis3.categoryarray))
 
 
 def _clock_row(period, clock, home, away, scores=None):

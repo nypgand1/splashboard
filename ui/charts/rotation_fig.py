@@ -360,19 +360,32 @@ def build_rotation_figure(
     player_on_court_fn=None,
     format_kill_label_fn=None,
 ):
+    from functools import partial
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
     from synergy_reporter.rotation import (
         format_kill_label,
+        period_clock_label,
         player_on_court,
         visible_players,
     )
 
     visible_players_fn = visible_players_fn or visible_players
-    player_on_court_fn = player_on_court_fn or player_on_court
     format_kill_label_fn = format_kill_label_fn or format_kill_label
 
     teams = (payload or {}).get('teams') or []
+    stint_ends = [
+        float(stint['end'])
+        for team in teams
+        for player in (team.get('players') or [])
+        for stint in (player.get('stints') or [])
+        if stint.get('start') is not None
+        and stint.get('end') is not None
+        and float(stint['end']) > float(stint['start'])
+    ]
+    terminal_t = max(stint_ends) if stint_ends else None
+    if player_on_court_fn is None or player_on_court_fn is player_on_court:
+        player_on_court_fn = partial(player_on_court, terminal_t=terminal_t)
     periods = (payload or {}).get('periods') or []
     margin = (payload or {}).get('margin') or []
     runs = (payload or {}).get('runs') or []
@@ -416,14 +429,8 @@ def build_rotation_figure(
     home_fill = HOME_FILL_SOFT
     away_fill = AWAY_FILL_SOFT
 
-    def format_clock_str(t_seconds):
-        for period in periods:
-            if period['start'] <= t_seconds <= period['end']:
-                rem = max(0, int(period['end'] - t_seconds))
-                return f"{period['label']} {rem // 60:02d}:{rem % 60:02d}"
-        m = int(t_seconds // 60)
-        sec = int(t_seconds % 60)
-        return f"{m:02d}:{sec:02d}"
+    def format_clock_str(t_seconds, boundary='end'):
+        return period_clock_label(t_seconds, periods, boundary=boundary)
 
     def format_duration(s):
         m = int(s // 60)
@@ -468,8 +475,8 @@ def build_rotation_figure(
                 dur = stint['end'] - stint['start']
                 if dur <= 0:
                     continue
-                c_start = format_clock_str(stint['start'])
-                c_end = format_clock_str(stint['end'])
+                c_start = format_clock_str(stint['start'], boundary='start')
+                c_end = format_clock_str(stint['end'], boundary='end')
                 dur_str = format_duration(dur)
                 pm = stint.get('pm', 0)
                 pm_str = f"+{pm}" if pm > 0 else f"{pm}"
@@ -507,7 +514,7 @@ def build_rotation_figure(
                         marker=dict(
                             color=KILL_COLOR,
                             opacity=1.0,
-                            line=dict(width=0),
+                            line=dict(color='rgba(255, 255, 255, 0.8)', width=1),
                         ),
                         hovertext=format_kill_label_fn(kill, periods),
                         hoverinfo='text',
@@ -559,7 +566,7 @@ def build_rotation_figure(
             f"{away_name} {a_score} - {h_score} {home_name} {diff_str}",
         ]
         if desc:
-            lines.append(f"{desc}")
+            lines.extend(part for part in str(desc).split('\n') if part)
         hover_texts.append("<br>".join(lines))
 
     span = margin_tick_span(margin_y, step=5)
