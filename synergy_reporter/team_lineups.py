@@ -9,7 +9,9 @@ from inbound.cache.frame_store import (
     get_rotation_summary,
     get_team_shirts,
     set_lineup_summary,
+    singleflight,
 )
+from synergy_inbounder.game_status import normalize_status
 from synergy_inbounder.logs import data as log_data
 from synergy_inbounder.names import shared_short_labels
 from synergy_inbounder.parser import Parser
@@ -169,25 +171,38 @@ def _walk_game(game, starters):
 
 def summary_for(org_id, game):
     """Compact fives and 5v5 pairs for one fixture. Reuses a warm summary."""
-    pbp = game.get('pbp')
-    if pbp is None or getattr(pbp, 'empty', True):
-        return None
     fixture_id = game.get('fixture_id')
-    cached = get_lineup_summary(org_id, fixture_id, id(pbp))
+    pbp = game.get('pbp')
+    pbp_id = id(pbp) if pbp is not None else None
+    confirmed = normalize_status(game.get('status')) == 'CONFIRMED'
+    cached = get_lineup_summary(
+        org_id, fixture_id, pbp_id, allow_confirmed=confirmed,
+    )
     if cached is not None:
         return cached
-    starters = _starters_for(org_id, game)
-    if not starters:
+    if pbp is None or getattr(pbp, 'empty', True):
         return None
-    try:
-        built = _walk_game(game, starters)
-    except Exception as exc:
-        log_data.debug('season lineup walk failed fixture=%s: %s', fixture_id, exc)
-        return None
-    if built is None:
-        return None
-    set_lineup_summary(org_id, fixture_id, id(pbp), built)
-    return built
+
+    def _build():
+        again = get_lineup_summary(
+            org_id, fixture_id, pbp_id, allow_confirmed=confirmed,
+        )
+        if again is not None:
+            return again
+        starters = _starters_for(org_id, game)
+        if not starters:
+            return None
+        try:
+            built = _walk_game(game, starters)
+        except Exception as exc:
+            log_data.debug('season lineup walk failed fixture=%s: %s', fixture_id, exc)
+            return None
+        if built is None:
+            return None
+        set_lineup_summary(org_id, fixture_id, pbp_id, built, confirmed=confirmed)
+        return built
+
+    return singleflight(('lineup_walk', str(org_id), str(fixture_id)), _build)
 
 
 def _prepare(source):

@@ -10,6 +10,7 @@ VENUE = 'Taipei Arena'
 LIVE_ID = 'live-regular'
 UPCOMING_ID = 'up-playoff'
 FINISHED_ID = 'fin-regular'
+FINISHED_2_ID = 'fin-regular-2'
 ABANDONED_ID = 'abd-regular'
 CANCELLED_ID = 'can-regular'
 FINISHED_PLAYOFF_ID = 'fin-playoff'
@@ -29,7 +30,17 @@ def id_table():
         AWAY_ID: AWAY,
         VENUE_ID: VENUE,
         'p-home': 'Lin',
+        'p-h2': 'Wu',
+        'p-h3': 'Ho',
+        'p-h4': 'Kuo',
+        'p-h5': 'Yeh',
+        'p-h6': 'Tsai',
         'p-away': 'Chen',
+        'p-a2': 'Liu',
+        'p-a3': 'Chang',
+        'p-a4': 'Wang',
+        'p-a5': 'Chou',
+        'p-a6': 'Liao',
     }
 
 
@@ -38,6 +49,7 @@ def status_for(game_id):
         LIVE_ID: 'IN_PROGRESS',
         UPCOMING_ID: 'SCHEDULED',
         FINISHED_ID: 'FINISHED',
+        FINISHED_2_ID: 'CONFIRMED',
         ABANDONED_ID: 'ABANDONED',
         CANCELLED_ID: 'CANCELLED',
         FINISHED_PLAYOFF_ID: 'CONFIRMED',
@@ -78,6 +90,17 @@ def season_df():
             'teamScoreHome': 88,
             'teamIdAway': AWAY_ID,
             'teamScoreAway': 79,
+        },
+        {
+            'startTimeLocal': '2026-01-08T19:00:00',
+            'fixtureId': FINISHED_2_ID,
+            'fixtureType': 'REGULAR',
+            'venueId': VENUE_ID,
+            'status': 'CONFIRMED',
+            'teamIdHome': HOME_ID,
+            'teamScoreHome': 84,
+            'teamIdAway': AWAY_ID,
+            'teamScoreAway': 80,
         },
         {
             'startTimeLocal': '2026-01-20T19:00:00',

@@ -11,7 +11,11 @@
         '#ts-team',
         '#ts-opponent',
         '#ts-stadium',
-        '#ts-season'
+        '#ts-season',
+        '#oo-season',
+        '#oo-team',
+        '#oo-opponent',
+        '#oo-stadium'
     ].join(', ');
 
     function parsePxValue(value) {

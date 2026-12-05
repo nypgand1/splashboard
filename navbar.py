@@ -7,6 +7,7 @@ from ui_kit import icon
 PAGE_LINKS = (
     {'label': 'Schedule', 'href': '/', 'section': 'schedule'},
     {'label': 'Team Stats', 'href': '/team-stats', 'section': 'team-stats'},
+    {'label': 'On/Off', 'href': '/on-off', 'section': 'on-off'},
 )
 
 

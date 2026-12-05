@@ -361,6 +361,7 @@ def _nav_box(page):
             const credit = document.querySelector('.app-navbar-credit');
             const link = document.querySelector('.app-page-link.app-section-schedule');
             const stats = document.querySelector('.app-page-link.app-section-team-stats');
+            const onOff = document.querySelector('.app-page-link.app-section-on-off');
             const header = document.querySelector('.app-navbar');
             const nav = document.querySelector('.app-page-nav');
             const account = document.querySelector('.app-account-menu');
@@ -369,15 +370,19 @@ def _nav_box(page):
             const cr = credit.getBoundingClientRect();
             const lr = link.getBoundingClientRect();
             const sr = stats ? stats.getBoundingClientRect() : null;
+            const orr = onOff ? onOff.getBoundingClientRect() : null;
             const hr = header.getBoundingClientRect();
             const nr = nav.getBoundingClientRect();
             const ar = account.getBoundingClientRect();
             const headerStyle = getComputedStyle(header);
             const scheduleStyle = getComputedStyle(link);
             const statsStyle = stats ? getComputedStyle(stats) : null;
+            const onOffStyle = onOff ? getComputedStyle(onOff) : null;
             const headerCenterY = hr.top + hr.height / 2;
             const navCenterY = nr.top + nr.height / 2;
             const accountCenterY = ar.top + ar.height / 2;
+            const brandCenterY = bgr.top + bgr.height / 2;
+            const rightPill = orr || sr;
             return {
                 header: Math.round(hr.height),
                 borderBottomW: headerStyle.borderBottomWidth,
@@ -386,9 +391,13 @@ def _nav_box(page):
                 creditLeft: Math.abs(cr.left - br.left),
                 navCentered: Math.abs(navCenterY - headerCenterY) <= 2,
                 accountCentered: Math.abs(accountCenterY - headerCenterY) <= 2,
+                row1Aligned: Math.abs(brandCenterY - accountCenterY) <= 6,
+                navBelowRow1: nr.top >= Math.max(bgr.bottom, ar.bottom) - 1,
+                navInsideHeader: nr.left >= hr.left - 1 && nr.right <= hr.right + 1 && nr.bottom <= hr.bottom + 1,
+                pillsNoOverlap: !!(sr && orr && lr.right <= sr.left + 1 && sr.right <= orr.left + 1),
                 linkGap: Math.round(lr.left - bgr.right),
                 pillGap: sr ? Math.round(sr.left - lr.right) : 0,
-                accountGap: sr ? Math.round(ar.left - sr.right) : 0,
+                accountGap: rightPill ? Math.round(ar.left - rightPill.right) : 0,
                 scheduleSize: scheduleStyle.fontSize,
                 scheduleWeight: scheduleStyle.fontWeight,
                 scheduleColor: scheduleStyle.color,
@@ -399,6 +408,7 @@ def _nav_box(page):
                 statsColor: statsStyle ? statsStyle.color : '',
                 statsBg: statsStyle ? statsStyle.backgroundColor : '',
                 statsRadius: statsStyle ? statsStyle.borderTopLeftRadius : '',
+                onOffSize: onOffStyle ? onOffStyle.fontSize : '',
             };
         }"""
     )
@@ -412,10 +422,13 @@ def test_page_nav_links_menu_and_current_section(page, e2e_server):
     )
     schedule = page.locator('.app-page-link.app-section-schedule')
     stats = page.locator('.app-page-link.app-section-team-stats')
+    on_off = page.locator('.app-page-link.app-section-on-off')
     assert schedule.inner_text() == 'Schedule'
     assert stats.inner_text() == 'Team Stats'
+    assert on_off.inner_text() == 'On/Off'
     assert schedule.get_attribute('aria-current') == 'page'
     assert stats.get_attribute('aria-current') is None
+    assert on_off.get_attribute('aria-current') is None
     assert page.locator('.app-navbar-menu-button').count() == 0
     box = _nav_box(page)
     assert box['header'] == 60
@@ -477,15 +490,24 @@ def test_page_nav_links_menu_and_current_section(page, e2e_server):
     page.set_viewport_size({'width': 375, 'height': 700})
     assert schedule.is_visible() is True
     assert stats.is_visible() is True
+    assert on_off.is_visible() is True
     narrow = _nav_box(page)
-    assert narrow['header'] == 60
+    assert narrow['header'] >= 76
     assert narrow['creditBelow'] is True
-    assert narrow['navCentered'] is True
-    assert narrow['accountCentered'] is True
+    assert narrow['row1Aligned'] is True
+    assert narrow['navBelowRow1'] is True
+    assert narrow['navInsideHeader'] is True
+    assert narrow['pillsNoOverlap'] is True
     assert narrow['scheduleSize'] == '13px'
     assert narrow['statsSize'] == '13px'
+    assert narrow['onOffSize'] == '13px'
     assert narrow['pillGap'] == 4
-    assert narrow['accountGap'] >= 4
+
+    on_off.click()
+    page.wait_for_url('**/on-off', timeout=15000)
+    page.wait_for_function(
+        """() => document.querySelector('.app-page-link.app-section-on-off')?.getAttribute('aria-current') === 'page'"""
+    )
 
 
 def _select_tab(page, name):
@@ -2014,7 +2036,8 @@ def test_team_stats_game_logs_tab(page, e2e_server):
             const gl = document.getElementById('ts-game-logs');
             const tables = [...gl.querySelectorAll('.braves-clean-table')];
             const last = tables[tables.length - 1];
-            const splits = [...last.querySelectorAll('tbody tr.braves-clean-row:not(.braves-opp-row) .ts-team-label.is-split')];
+            const firstRow = last.querySelector('tbody tr.braves-clean-row:not(.braves-opp-row)');
+            const splits = firstRow ? [...firstRow.querySelectorAll('.ts-team-label.is-split')] : [];
             return {
                 overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 4,
                 splitCount: splits.length,

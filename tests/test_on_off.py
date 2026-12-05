@@ -1,0 +1,682 @@
+# -*- coding: utf-8 -*-
+import unittest
+from unittest.mock import patch
+
+import pandas as pd
+
+from domain.lineups import empty_side, sum_matchups
+from domain.on_off import (
+    LOW_SAMPLE_POSS_THRESHOLD,
+    METRIC_SPECS,
+    ROSTER_CARD_SPECS,
+    WOWY_CARD_SPECS,
+    aggregate_roster_on_off,
+    aggregate_wowy_combinations,
+    bucket_rates,
+    next_on_off_sort,
+    reconcile_wowy_selection,
+    sort_label_for,
+    sort_roster_rows,
+)
+from domain.rates import format_signed_diff, pace_from_possessions
+from inbound.cache import frame_store
+from synergy_inbounder.communicator import SynergyAuthError
+from synergy_reporter import on_off as reporter_on_off
+
+
+def _side(**kwargs):
+    data = empty_side()
+    data.update(kwargs)
+    return data
+
+
+class RatesAndDiffTests(unittest.TestCase):
+    def test_symmetric_pace_plg_and_easl_without_dividing_by_five(self):
+        # 12 minutes (720s), own=25 poss, opp=23 poss -> avg 24 poss per 12 min
+        # PLG 48 min -> 96.0; EASL 40 min -> 80.0
+        self.assertAlmostEqual(pace_from_possessions(25, 23, 720, 48, symmetric=True), 96.0, places=6)
+        self.assertAlmostEqual(pace_from_possessions(25, 23, 720, 40, symmetric=True), 80.0, places=6)
+        self.assertAlmostEqual(pace_from_possessions(25, 23, 720, 48, symmetric=False), 100.0, places=6)
+        self.assertIsNone(pace_from_possessions(25, 23, 0, 48))
+        self.assertIsNone(pace_from_possessions(25, 23, -10, 48))
+
+    def test_format_signed_diff_all_kinds_and_zero_normalization(self):
+        self.assertEqual(format_signed_diff('112.5', '104.2', 'rate1'), ('+8.3', 8.3))
+        self.assertEqual(format_signed_diff('104.2', '112.5', 'rate1'), ('-8.3', -8.3))
+        self.assertEqual(format_signed_diff('100.0', '100.0', 'rate1'), ('0.0', 0.0))
+        self.assertEqual(format_signed_diff('+5.0', '+5.0', 'rate1'), ('0.0', 0.0))
+
+        self.assertEqual(format_signed_diff('54.1%', '50.0%', 'pct1'), ('+4.1%', 4.1))
+        self.assertEqual(format_signed_diff('47.7%', '50.0%', 'pct1'), ('-2.3%', -2.3))
+        self.assertEqual(format_signed_diff('50.0%', '50.0%', 'pct1'), ('0.0%', 0.0))
+
+        self.assertEqual(format_signed_diff('2.15', '1.80', 'ratio2'), ('+0.35', 0.35))
+        self.assertEqual(format_signed_diff('1.50', '1.50', 'ratio2'), ('0.00', 0.0))
+
+        self.assertEqual(format_signed_diff('.524', '.482', 'prop3'), ('+.042', 0.042))
+        self.assertEqual(format_signed_diff('.451', '.482', 'prop3'), ('-.031', -0.031))
+        self.assertEqual(format_signed_diff('1.000', '.000', 'prop3'), ('+1.000', 1.0))
+        self.assertEqual(format_signed_diff('.000', '1.000', 'prop3'), ('-1.000', -1.0))
+        self.assertEqual(format_signed_diff('.524', '.524', 'prop3'), ('.000', 0.0))
+
+        self.assertEqual(format_signed_diff('', '100.0', 'rate1'), ('', None))
+        self.assertEqual(format_signed_diff('100.0', '', 'rate1'), ('', None))
+
+    def test_bucket_rates_formulas_and_zero_poss_blanking(self):
+        own = _side(
+            POSS=25, PTS=30,
+            **{'2M': 6, '2A': 12, '3M': 4, '3A': 10, '1M': 6, '1A': 8},
+            OR=5, DR=14, AST=8, TOV=4, PIP=12, SCP=6, FBP=4, POT=8,
+        )
+        opp = _side(
+            POSS=23, PTS=23,
+            **{'2M': 5, '2A': 11, '3M': 3, '3A': 9, '1M': 4, '1A': 6},
+            OR=6, DR=15, AST=6, TOV=5, PIP=10, SCP=4, FBP=2, POT=6,
+        )
+        rates = bucket_rates(720.0, own, opp, reg_minutes=48)
+        d = rates['display']
+        self.assertEqual(d['min'], '12:00')
+        self.assertEqual(d['poss'], '25')  # integer own POSS
+        self.assertEqual(d['ortg'], '120.0')
+        self.assertEqual(d['drtg'], '100.0')
+        self.assertEqual(d['net_rtg'], '+20.0')
+        self.assertEqual(d['pace'], '96.0')
+        # Four Factors Offense: eFG = (10 + 0.5*4)/22 = 12/22 = 54.5%
+        self.assertEqual(d['efg'], '54.5%')
+        self.assertEqual(d['to_pct'], '16.0%')
+        # ORB% Offense: own OR / (own OR + opp DR) = 5 / (5 + 15) = 25.0%
+        self.assertEqual(d['orb_pct'], '25.0%')
+        # FT-R: 8 / 22 = 36.4%
+        self.assertEqual(d['ft_r'], '36.4%')
+        # Four Factors Defense: Opp ORB% = opp OR / (opp OR + own DR) = 6 / (6 + 14) = 30.0%
+        self.assertEqual(d['opp_orb_pct'], '30.0%')
+        # Advanced Offense: 2PT% = 6/12 = .500, 3PT% = 4/10 = .400, AS/TO = 2.00, AST% = 8/10 = 80.0%, 3P-R = 10/22 = 45.5%
+        self.assertEqual(d['two_pct'], '.500')
+        self.assertEqual(d['three_pct'], '.400')
+        self.assertEqual(d['as_to'], '2.00')
+        self.assertEqual(d['ast_pct'], '80.0%')
+        self.assertEqual(d['three_pr'], '45.5%')
+        # Key Stats /100
+        self.assertEqual(d['pip_100'], '48.0')
+        self.assertEqual(d['scp_100'], '24.0')
+        self.assertEqual(d['fbp_100'], '16.0')
+        self.assertEqual(d['pot_100'], '32.0')
+        self.assertEqual(d['opp_pip_100'], '43.5')
+
+        # Zero opp poss blanks DRtg and NetRtg while keeping ORtg
+        zero_opp = bucket_rates(60.0, _side(POSS=2, PTS=4), _side(POSS=0, PTS=0), 48)
+        self.assertEqual(zero_opp['display']['ortg'], '200.0')
+        self.assertEqual(zero_opp['display']['drtg'], '')
+        self.assertEqual(zero_opp['display']['net_rtg'], '')
+
+
+class RosterAggregationAndSortTests(unittest.TestCase):
+    def test_card_schemas_and_polarity_map(self):
+        self.assertEqual(len(ROSTER_CARD_SPECS), 7)
+        self.assertEqual(len(WOWY_CARD_SPECS), 4)
+        self.assertEqual(METRIC_SPECS['ortg']['polarity'], 'higher')
+        self.assertEqual(METRIC_SPECS['drtg']['polarity'], 'lower')
+        self.assertEqual(METRIC_SPECS['net_rtg']['polarity'], 'higher')
+        self.assertEqual(METRIC_SPECS['pace']['polarity'], 'neutral')
+        self.assertEqual(METRIC_SPECS['to_pct']['polarity'], 'lower')
+        self.assertEqual(METRIC_SPECS['opp_to_pct']['polarity'], 'higher')
+        self.assertEqual(METRIC_SPECS['opp_orb_pct']['polarity'], 'lower')
+        self.assertEqual(METRIC_SPECS['three_pr']['polarity'], 'neutral')
+        self.assertEqual(METRIC_SPECS['opp_three_pr']['polarity'], 'neutral')
+        for k in ('pip_100', 'scp_100', 'fbp_100', 'pot_100'):
+            self.assertEqual(METRIC_SPECS[k]['polarity'], 'higher')
+        for k in ('opp_pip_100', 'opp_scp_100', 'opp_fbp_100', 'opp_pot_100'):
+            self.assertEqual(METRIC_SPECS[k]['polarity'], 'lower')
+
+    def test_played_in_isolation_full_on_court_and_low_sample_muting(self):
+        # Game 1: p1 plays full game with p2..p5 (no bench stint in game 1 -> off duration == 0 in played-in!)
+        # Game 2: p1 does NOT play; p2..p6 play -> p1 has Off minutes in roster_all, but 0:00 Off in roster_played_in
+        g1 = {
+            'T1': {
+                ('p1', 'p2', 'p3', 'p4', 'p5'): {
+                    'ids': ('p1', 'p2', 'p3', 'p4', 'p5'),
+                    'duration': 600.0,
+                    'own': _side(POSS=25, PTS=30, **{'2M': 10, '2A': 15}, TOV=2, AST=8),
+                    'opp': _side(POSS=25, PTS=20, **{'2M': 8, '2A': 16}, TOV=6, AST=4),
+                },
+            },
+        }
+        g2 = {
+            'T1': {
+                ('p2', 'p3', 'p4', 'p5', 'p6'): {
+                    'ids': ('p2', 'p3', 'p4', 'p5', 'p6'),
+                    'duration': 600.0,
+                    'own': _side(POSS=25, PTS=20, **{'2M': 6, '2A': 15}, TOV=5, AST=5),
+                    'opp': _side(POSS=25, PTS=30, **{'2M': 12, '2A': 16}, TOV=2, AST=9),
+                },
+            },
+        }
+        roster_all, roster_played = aggregate_roster_on_off([g1, g2], 'T1', 48, lambda pid: f'P-{pid}')
+        all_by_id = {r['player_id']: r for r in roster_all}
+        played_by_id = {r['player_id']: r for r in roster_played}
+
+        # p1 in all games: On 10:00 (25 poss, 120 ORtg, 80 DRtg), Off 10:00 (25 poss, 80 ORtg, 120 DRtg)
+        p1_all = all_by_id['p1']
+        self.assertEqual(p1_all['on_display']['min'], '10:00')
+        self.assertEqual(p1_all['off_display']['min'], '10:00')
+        self.assertEqual(p1_all['diff_display']['ortg'], '+40.0')
+        self.assertEqual(p1_all['diff_tones']['ortg'], 'favorable')
+        self.assertEqual(p1_all['diff_display']['drtg'], '-40.0')
+        self.assertEqual(p1_all['diff_tones']['drtg'], 'favorable')
+        self.assertEqual(p1_all['diff_tones']['pace'], 'neutral')
+
+        # p1 in played-in only: 100% on court -> Off Min = 0:00, Off POSS = 0, rates and diffs blank
+        p1_played = played_by_id['p1']
+        self.assertEqual(p1_played['off_display']['min'], '0:00')
+        self.assertEqual(p1_played['off_display']['poss'], '0')
+        self.assertEqual(p1_played['off_display']['ortg'], '')
+        self.assertEqual(p1_played['diff_display']['ortg'], '')
+        self.assertEqual(p1_played['diff_tones']['ortg'], 'neutral')
+
+        # Low-sample muting (< 20 poss on either side -> Diff visible but neutral tone)
+        g_small = {
+            'T1': {
+                ('p1', 'p2', 'p3', 'p4', 'p5'): {
+                    'ids': ('p1', 'p2', 'p3', 'p4', 'p5'),
+                    'duration': 300.0,
+                    'own': _side(POSS=LOW_SAMPLE_POSS_THRESHOLD - 1, PTS=25),
+                    'opp': _side(POSS=LOW_SAMPLE_POSS_THRESHOLD - 1, PTS=15),
+                },
+                ('p2', 'p3', 'p4', 'p5', 'p6'): {
+                    'ids': ('p2', 'p3', 'p4', 'p5', 'p6'),
+                    'duration': 600.0,
+                    'own': _side(POSS=25, PTS=20),
+                    'opp': _side(POSS=25, PTS=25),
+                },
+            },
+        }
+        small_all, _ = aggregate_roster_on_off([g_small], 'T1', 48)
+        small_p1 = {r['player_id']: r for r in small_all}['p1']
+        self.assertTrue(small_p1['diff_display']['ortg'].startswith('+'))
+        self.assertEqual(small_p1['diff_tones']['ortg'], 'neutral')
+        self.assertEqual(small_p1['diff_tones']['net_rtg'], 'neutral')
+
+    def test_sort_roster_rows_rounded_diff_and_blanks_last(self):
+        rows = [
+            {
+                'player_id': 'a', 'player_label': 'Alpha', 'on_duration': 600.0,
+                'on_values': {'min': 600.0}, 'off_values': {}, 'diff_values': {'ortg': 5.0},
+            },
+            {
+                'player_id': 'b', 'player_label': 'Beta', 'on_duration': 900.0,
+                'on_values': {'min': 900.0}, 'off_values': {}, 'diff_values': {'ortg': None},
+            },
+            {
+                'player_id': 'c', 'player_label': 'Gamma', 'on_duration': 300.0,
+                'on_values': {'min': 300.0}, 'off_values': {}, 'diff_values': {'ortg': -2.0},
+            },
+        ]
+        # Default: On Min desc
+        self.assertEqual([r['player_id'] for r in sort_roster_rows(rows, None)], ['b', 'a', 'c'])
+        # Diff desc: blanks pinned last
+        s_desc = next_on_off_sort(None, 'overview', 'overview.ortg.diff')
+        self.assertEqual(s_desc['direction'], 'desc')
+        self.assertEqual([r['player_id'] for r in sort_roster_rows(rows, s_desc)], ['a', 'c', 'b'])
+        # Diff asc: blanks STILL pinned last
+        s_asc = next_on_off_sort(s_desc, 'overview', 'overview.ortg.diff')
+        self.assertEqual(s_asc['direction'], 'asc')
+        self.assertEqual([r['player_id'] for r in sort_roster_rows(rows, s_asc)], ['c', 'a', 'b'])
+        # Third click clears sort
+        self.assertIsNone(next_on_off_sort(s_asc, 'overview', 'overview.ortg.diff'))
+        # Player sort starts asc
+        sp1 = next_on_off_sort(None, 'overview', 'overview.player')
+        self.assertEqual(sp1['direction'], 'asc')
+        self.assertEqual(sort_label_for(sp1), 'Overview · Player')
+        self.assertEqual(sort_label_for(s_desc), 'Overview · ORtg Diff')
+
+
+class WowyAggregationTests(unittest.TestCase):
+    def test_wowy_fives_expansion_bounds_and_tie_breaking(self):
+        fives = {
+            ('p1', 'p2', 'p3', 'p4', 'p5'): {
+                'ids': ('p1', 'p2', 'p3', 'p4', 'p5'),
+                'duration': 300.0,
+                'own': _side(POSS=10, PTS=14),
+                'opp': _side(POSS=10, PTS=10),
+            },
+            ('p1', 'p3', 'p4', 'p5', 'p6'): {
+                'ids': ('p1', 'p3', 'p4', 'p5', 'p6'),
+                'duration': 180.0,
+                'own': _side(POSS=6, PTS=6),
+                'opp': _side(POSS=6, PTS=8),
+            },
+        }
+        valid_own = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']
+
+        # 2 players -> 4 rows; empty (0:00) rows pinned at bottom ordered by on_count desc, bitmask desc
+        rows2 = aggregate_wowy_combinations(fives, ['own:p1', 'own:p2'], valid_own, [], 48, source_kind='fives')
+        self.assertEqual(len(rows2), 4)
+        self.assertEqual([r['bitmask'] for r in rows2], [0b11, 0b10, 0b01, 0b00])
+        self.assertFalse(rows2[0]['empty'])
+        self.assertFalse(rows2[1]['empty'])
+        self.assertTrue(rows2[2]['empty'])
+        self.assertEqual(rows2[2]['display']['min'], '0:00')
+        self.assertTrue(rows2[3]['empty'])
+
+        # 3 players -> 8 rows, 4 players -> 16 rows
+        self.assertEqual(
+            len(aggregate_wowy_combinations(fives, ['own:p1', 'own:p2', 'own:p3'], valid_own, [], 48)),
+            8,
+        )
+        self.assertEqual(
+            len(aggregate_wowy_combinations(fives, ['own:p1', 'own:p2', 'own:p3', 'own:p4'], valid_own, [], 48)),
+            16,
+        )
+
+        # >4 players rejected server-side
+        self.assertEqual(
+            aggregate_wowy_combinations(
+                fives, ['own:p1', 'own:p2', 'own:p3', 'own:p4', 'own:p5'], valid_own, [], 48,
+            ),
+            [],
+        )
+        # Forged opp token under empty valid_opp_ids rejected
+        self.assertEqual(
+            aggregate_wowy_combinations(fives, ['own:p1', 'opp:x1'], valid_own, [], 48),
+            [],
+        )
+
+    def test_wowy_pairs_with_zero_own_and_two_opp_and_reconcile(self):
+        pairs = [
+            {
+                'home_team': 'T1',
+                'away_team': 'T2',
+                'home': ('p1', 'p2', 'p3', 'p4', 'p5'),
+                'away': ('o1', 'o2', 'o3', 'o4', 'o5'),
+                'duration': 240.0,
+                'home_stats': _side(POSS=8, PTS=10),
+                'away_stats': _side(POSS=8, PTS=6),
+            },
+        ]
+        oriented = sum_matchups(pairs, 'T1')
+        rows = aggregate_wowy_combinations(
+            oriented,
+            ['opp:o1', 'opp:o2'],
+            ['p1', 'p2', 'p3', 'p4', 'p5'],
+            ['o1', 'o2', 'o3', 'o4', 'o5'],
+            48,
+            source_kind='pairs',
+        )
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]['bitmask'], 0b11)
+        # Perspective is ALWAYS selected team T1: 10 PTS / 8 POSS = 125.0 ORtg
+        self.assertEqual(rows[0]['display']['ortg'], '125.0')
+        self.assertEqual(rows[0]['display']['drtg'], '75.0')
+
+        # Reconcile drops opp:* when single_opponent_active becomes False
+        kept = reconcile_wowy_selection(
+            ['own:p1', 'opp:o1', 'own:p2', 'own:missing'],
+            ['p1', 'p2'],
+            ['o1', 'o2'],
+            single_opponent_active=False,
+        )
+        self.assertEqual(kept, ['own:p1', 'own:p2'])
+
+
+class ReporterOnOffTests(unittest.TestCase):
+    def setUp(self):
+        frame_store.clear()
+
+    def tearDown(self):
+        frame_store.clear()
+
+    def test_resolve_default_team_chinese_english_fallback_and_empty(self):
+        self.assertEqual(
+            reporter_on_off.resolve_default_team([
+                {'label': 'All Teams', 'value': 'all'},
+                {'label': '桃園璞園領航猿', 'value': 't-pilots'},
+                {'label': '臺北富邦勇士', 'value': 't-braves'},
+            ]),
+            't-braves',
+        )
+        self.assertEqual(
+            reporter_on_off.resolve_default_team([
+                {'label': 'All Teams', 'value': 'all'},
+                {'label': 'Ryukyu Golden Kings', 'value': 't-rgk'},
+                {'label': 'Taipei Fubon Braves', 'value': 't-braves-en'},
+            ]),
+            't-braves-en',
+        )
+        self.assertEqual(
+            reporter_on_off.resolve_default_team([
+                {'label': 'All Teams', 'value': 'all'},
+                {'label': 'Alpha', 'value': 't-a'},
+                {'label': 'Beta', 'value': 't-b'},
+            ]),
+            't-a',
+        )
+        self.assertIsNone(
+            reporter_on_off.resolve_default_team([{'label': 'All Teams', 'value': 'all'}]),
+        )
+
+    def test_build_on_off_scope_all_teams_sets_pairs_none_and_handles_partial_and_total_skip(self):
+        chrome = {
+            'ok': True,
+            'league': 'PLG',
+            'season_id': 's1',
+            'seasons': [{'label': '2025-26', 'value': 's1'}],
+            'game_type': 'REGULAR',
+            'game_types': [{'label': 'Regular', 'value': 'REGULAR'}],
+            'game_type_visible': False,
+            'team': 't1',
+            'team_options': [
+                {'label': 'All Teams', 'value': 'all'},
+                {'label': '臺北富邦勇士', 'value': 't1'},
+                {'label': 'Pilots', 'value': 't2'},
+            ],
+            'team_visible': True,
+            'opponent': 'all',
+            'opponent_options': [{'label': 'vs All Teams', 'value': 'all'}, {'label': 'vs Pilots', 'value': 't2'}],
+            'opponent_width_labels': ['vs All Teams', 'vs Pilots'],
+            'opponent_visible': True,
+            'stadium': 'all',
+            'stadium_options': [{'label': 'All Stadiums', 'value': 'all'}],
+            'stadium_visible': False,
+            'site': 'all',
+            'stamp': 'Last Update: 12:00',
+        }
+        good_summary = {
+            'fives': {
+                't1': {
+                    ('p1', 'p2', 'p3', 'p4', 'p5'): {
+                        'ids': ('p1', 'p2', 'p3', 'p4', 'p5'),
+                        'duration': 600.0,
+                        'own': _side(POSS=20, PTS=22),
+                        'opp': _side(POSS=20, PTS=18),
+                    },
+                },
+            },
+            'pairs': [],
+        }
+        source = {
+            'ok': True,
+            'org_id': 'org-plg',
+            'minutes': 48,
+            'id_table': {'p1': 'Lin', 'p2': 'Chen', 'p3': 'Wu', 'p4': 'Ho', 'p5': 'Tsai', 't1': '臺北富邦勇士'},
+            'games': [
+                {
+                    'fixture_id': 'f1', 'status': 'CONFIRMED', 'home': 't1', 'away': 't2',
+                    'pbp': pd.DataFrame([{'eventType': '2pt'}]),
+                },
+                {'fixture_id': 'f2', 'status': 'CONFIRMED', 'home': 't1', 'away': 't2', 'pbp': None},
+            ],
+            'cache_hits': 1,
+            'pbp_ms': 12.0,
+        }
+        with patch.object(reporter_on_off, 'schedule_chrome', return_value=chrome), \
+                patch.object(reporter_on_off, 'rotation_games', return_value=source), \
+                patch.object(reporter_on_off, 'load_fixture_facts'), \
+                patch.object(reporter_on_off, 'summary_for', return_value=good_summary):
+            res = reporter_on_off.build_on_off_scope('PLG', season_id='s1', game_type='REGULAR', team='t1')
+        meta = res['scope_store']['meta']
+        self.assertEqual(meta['status'], 'ok')
+        self.assertEqual(meta['games_matched'], 2)
+        self.assertEqual(meta['games_walked_ok'], 1)
+        self.assertEqual(meta['games_skipped'], 1)
+        cached = reporter_on_off.get_scope_data(res['scope_store'])
+        self.assertIsNotNone(cached)
+        self.assertIsNone(cached['pairs_buckets'])  # vs All Teams keeps pairs_buckets=None
+        self.assertEqual(len(res['scope_store']['players_own']), 5)
+        self.assertEqual(res['scope_store']['players_opp'], [])
+
+        # Total failure: games_matched > 0 and games_walked_ok == 0 -> status='error'
+        frame_store.clear()
+        source_all_missing = dict(source, games=[{'fixture_id': 'f9', 'status': 'CONFIRMED', 'home': 't1', 'away': 't2', 'pbp': None}])
+        with patch.object(reporter_on_off, 'schedule_chrome', return_value=chrome), \
+                patch.object(reporter_on_off, 'rotation_games', return_value=source_all_missing), \
+                patch.object(reporter_on_off, 'load_fixture_facts'):
+            err = reporter_on_off.build_on_off_scope('PLG', season_id='s1', game_type='REGULAR', team='t1')
+        self.assertEqual(err['scope_store']['meta']['status'], 'error')
+
+        # Auth error from load_fixture_facts -> fail closed to status='error'
+        frame_store.clear()
+        with patch.object(reporter_on_off, 'schedule_chrome', return_value=chrome), \
+                patch.object(reporter_on_off, 'rotation_games', return_value=source), \
+                patch.object(reporter_on_off, 'load_fixture_facts', side_effect=SynergyAuthError('401')):
+            auth_err = reporter_on_off.build_on_off_scope('PLG', season_id='s1', game_type='REGULAR', team='t1')
+        self.assertEqual(auth_err['scope_store']['meta']['status'], 'error')
+
+
+def _walk_nodes(node):
+    if isinstance(node, dict):
+        yield node
+        for val in node.values():
+            yield from _walk_nodes(val)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_nodes(item)
+
+
+class OnOffPageAndAuthTests(unittest.TestCase):
+    def setUp(self):
+        frame_store.clear()
+
+    def tearDown(self):
+        frame_store.clear()
+
+    def test_layout_dmc_primitives_and_no_all_teams_or_interval(self):
+        from pages import on_off as on_off_page
+        from ui.components import to_jsonable
+
+        spec = to_jsonable(on_off_page.layout())
+        nodes = list(_walk_nodes(spec))
+        types = {n.get('type') for n in nodes if isinstance(n, dict) and n.get('type')}
+        ids = {n.get('props', {}).get('id') for n in nodes if isinstance(n, dict)}
+
+        self.assertIn('Tabs', types)
+        self.assertIn('TabsPanel', types)
+        self.assertIn('Switch', types)
+        self.assertIn('MultiSelect', types)
+        self.assertIn('Skeleton', types)
+        self.assertNotIn('Interval', types)
+        self.assertIn('oo-tabs', ids)
+        self.assertIn('oo-played-in', ids)
+        self.assertIn('oo-wowy-players', ids)
+        self.assertIn('oo-scope-store', ids)
+
+        # oo-team starts empty with value=None (no All Teams option)
+        team_sel = next(n for n in nodes if n.get('props', {}).get('id') == 'oo-team')
+        self.assertEqual(team_sel['props'].get('data'), [])
+        self.assertIsNone(team_sel['props'].get('value'))
+
+        # braves-clean-tabs-2 class on oo-tabs
+        tabs = next(n for n in nodes if n.get('props', {}).get('id') == 'oo-tabs')
+        self.assertIn('braves-clean-tabs-2', tabs['props'].get('className', ''))
+
+    def test_roster_and_wowy_card_contracts_tooltips_sort_and_zero_refetch(self):
+        from dash import no_update
+        from dash.exceptions import PreventUpdate
+        from pages import on_off as on_off_page
+        from synergy_inbounder.communicator import Communicator
+        from ui.components import to_jsonable
+
+        chrome = {
+            'ok': True,
+            'league': 'PLG',
+            'season_id': 's1',
+            'seasons': [{'label': '2025-26', 'value': 's1'}],
+            'game_type': 'REGULAR',
+            'game_types': [{'label': 'Regular', 'value': 'REGULAR'}],
+            'game_type_visible': False,
+            'team': 't1',
+            'team_options': [
+                {'label': 'All Teams', 'value': 'all'},
+                {'label': '臺北富邦勇士', 'value': 't1'},
+                {'label': 'Pilots', 'value': 't2'},
+            ],
+            'team_visible': True,
+            'opponent': 't2',
+            'opponent_options': [
+                {'label': 'vs All Teams', 'value': 'all'},
+                {'label': 'vs Pilots', 'value': 't2'},
+            ],
+            'opponent_width_labels': ['vs All Teams', 'vs Pilots'],
+            'opponent_visible': True,
+            'stadium': 'all',
+            'stadium_options': [{'label': 'All Stadiums', 'value': 'all'}],
+            'stadium_visible': False,
+            'site': 'all',
+            'stamp': 'Last Update: 12:00',
+        }
+        summary = {
+            'fives': {
+                't1': {
+                    ('p1', 'p2', 'p3', 'p4', 'p5'): {
+                        'ids': ('p1', 'p2', 'p3', 'p4', 'p5'),
+                        'duration': 600.0,
+                        'own': _side(POSS=25, PTS=30, **{'2M': 10, '2A': 15}, TOV=2, AST=8),
+                        'opp': _side(POSS=25, PTS=20, **{'2M': 8, '2A': 16}, TOV=6, AST=4),
+                    },
+                    ('p2', 'p3', 'p4', 'p5', 'p6'): {
+                        'ids': ('p2', 'p3', 'p4', 'p5', 'p6'),
+                        'duration': 600.0,
+                        'own': _side(POSS=25, PTS=20, **{'2M': 6, '2A': 15}, TOV=5, AST=5),
+                        'opp': _side(POSS=25, PTS=30, **{'2M': 12, '2A': 16}, TOV=2, AST=9),
+                    },
+                },
+            },
+            'pairs': [
+                {
+                    'home_team': 't1',
+                    'away_team': 't2',
+                    'home': ('p1', 'p2', 'p3', 'p4', 'p5'),
+                    'away': ('o1', 'o2', 'o3', 'o4', 'o5'),
+                    'duration': 600.0,
+                    'home_stats': _side(POSS=25, PTS=30),
+                    'away_stats': _side(POSS=25, PTS=20),
+                },
+            ],
+        }
+        source = {
+            'ok': True,
+            'org_id': 'org-plg',
+            'minutes': 48,
+            'id_table': {
+                'p1': 'Lin', 'p2': 'Chen', 'p3': 'Wu', 'p4': 'Ho', 'p5': 'Tsai', 'p6': 'Kuo',
+                'o1': 'OppA', 'o2': 'OppB', 'o3': 'OppC', 'o4': 'OppD', 'o5': 'OppE',
+                't1': '臺北富邦勇士', 't2': 'Pilots',
+            },
+            'games': [
+                {
+                    'fixture_id': 'f1', 'status': 'CONFIRMED', 'home': 't1', 'away': 't2',
+                    'pbp': pd.DataFrame([{'eventType': '2pt'}]),
+                },
+            ],
+            'cache_hits': 1,
+            'pbp_ms': 5.0,
+        }
+        with patch.object(reporter_on_off, 'schedule_chrome', return_value=chrome), \
+                patch.object(reporter_on_off, 'rotation_games', return_value=source), \
+                patch.object(reporter_on_off, 'load_fixture_facts'), \
+                patch.object(reporter_on_off, 'summary_for', return_value=summary):
+            loaded = on_off_page.load_on_off_scope(
+                'PLG', 's1', 'REGULAR', None, 't2', 'all', 'all', None, [],
+            )
+
+        chosen_team = loaded[6]
+        applied = loaded[17]
+        scope_store = loaded[18]
+        self.assertEqual(chosen_team, 't1')
+
+        # Echo guard raises PreventUpdate when inputs match oo-applied
+        with self.assertRaises(PreventUpdate):
+            on_off_page.load_on_off_scope(
+                applied['league'], applied['season'], applied['game_type'],
+                applied['team'], applied['opponent'], applied['stadium'], applied['site'],
+                applied, [],
+            )
+
+        # Zero refetch during Tab 1 render, Played-In toggle, sort/reset, and Tab 2 WOWY
+        with patch.object(reporter_on_off, 'rotation_games', side_effect=AssertionError('must not refetch')) as rot_mock, \
+                patch.object(Communicator, 'get_synergy', side_effect=AssertionError('must not call Synergy')) as http_mock:
+            sort_out, body1 = on_off_page.render_tab1_roster(scope_store, False, 'tab-roster', [], [], None)
+            self.assertIs(sort_out, no_update)
+
+            spec1 = to_jsonable(body1)
+            nodes1 = list(_walk_nodes(spec1))
+            tables1 = [n for n in nodes1 if n.get('type') == 'Table']
+            self.assertEqual(len(tables1), 7)
+            buttons1 = [n for n in nodes1 if n.get('type') == 'Button' and 'ts-sort-hit' in str(n.get('props', {}).get('className', ''))]
+            self.assertGreater(len(buttons1), 20)
+            spans_with_title = [
+                n for n in nodes1
+                if n.get('type') == 'Span' and 'On:' in str(n.get('props', {}).get('title', ''))
+            ]
+            self.assertGreater(len(spans_with_title), 0)
+            group_end_tds = [
+                n for n in nodes1
+                if n.get('type') == 'TableTd' and 'braves-group-end' in str(n.get('props', {}).get('className', ''))
+            ]
+            self.assertGreater(len(group_end_tds), 0)
+
+            # Toggle Played-In Games Only -> zero refetch
+            sort_out2, _ = on_off_page.render_tab1_roster(scope_store, True, 'tab-roster', [], [], None)
+            self.assertIs(sort_out2, no_update)
+
+            # Sort click & Reset click via mocked trigger helpers -> zero refetch
+            with patch.object(on_off_page, '_triggered_list', return_value=[{'value': 1}]), \
+                    patch.object(on_off_page, '_triggered_id', return_value={'type': 'oo-sort-th', 'card': 'overview', 'column': 'overview.ortg.diff'}):
+                new_sort, sorted_body = on_off_page.render_tab1_roster(scope_store, False, 'tab-roster', [1], [], None)
+            self.assertEqual(new_sort, {'card': 'overview', 'column': 'overview.ortg.diff', 'direction': 'desc'})
+            self.assertIn('Sorted by: Overview · ORtg Diff ↓', str(to_jsonable(sorted_body)))
+
+            with patch.object(on_off_page, '_triggered_list', return_value=[{'value': 1}]), \
+                    patch.object(on_off_page, '_triggered_id', return_value={'type': 'oo-sort-reset', 'index': 0}):
+                reset_sort, _ = on_off_page.render_tab1_roster(scope_store, False, 'tab-roster', [], [1], new_sort)
+            self.assertIsNone(reset_sort)
+
+            # Tab 2 WOWY (<2 players -> prompt; 2 own -> fives; 1 own + 1 opp -> pairs)
+            prompt_view = on_off_page.render_tab2_wowy(scope_store, ['own:p1'], 'tab-wowy')
+            self.assertIn(reporter_on_off.EMPTY_WOWY_SELECT, str(to_jsonable(prompt_view)))
+
+            wowy_own = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], 'tab-wowy')
+            nodes_wowy = list(_walk_nodes(to_jsonable(wowy_own)))
+            self.assertEqual(len([n for n in nodes_wowy if n.get('type') == 'Table']), 4)
+
+            wowy_pairs = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'opp:o1'], 'tab-wowy')
+            self.assertIn('5v5 overlaps', str(to_jsonable(wowy_pairs)))
+
+            self.assertEqual(rot_mock.call_count, 0)
+            self.assertEqual(http_mock.call_count, 0)
+
+    def test_auth_gate_protects_on_off_for_anonymous_and_allows_member_and_admin(self):
+        import os
+        import tempfile
+        import time
+
+        from starlette.testclient import TestClient
+
+        import app
+        from auth.config import load_config
+        from auth.cookie import COOKIE_NAME, sign_session
+        from auth.gate import is_public_path
+        from auth.policy import LOCKED_ADMIN
+        from auth.store import connect_path
+
+        self.assertFalse(is_public_path('/on-off'))
+        cfg = load_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = connect_path(os.path.join(tmp, 'auth.db'), bootstrap={LOCKED_ADMIN})
+            store.add_user(LOCKED_ADMIN, 'member@example.com', 'member')
+            with patch('auth.gate.get_store', return_value=store):
+                with TestClient(app.server, base_url=cfg.public_base_url, follow_redirects=False) as client:
+                    anon = client.get('/on-off')
+                    self.assertEqual(anon.status_code, 303)
+                    self.assertEqual(anon.headers.get('location'), '/login?next=%2Fon-off')
+
+                    for email, role in (('member@example.com', 'member'), (LOCKED_ADMIN, 'admin')):
+                        cookie = sign_session(
+                            {'email': email, 'role': role, 'issued_at': int(time.time())},
+                            cfg.session_secret,
+                        )
+                        resp = client.get('/on-off', cookies={COOKIE_NAME: cookie})
+                        self.assertEqual(resp.status_code, 200)
+
+
+if __name__ == '__main__':
+    unittest.main()

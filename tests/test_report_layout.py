@@ -1509,7 +1509,7 @@ class NavbarDmcContractTests(unittest.TestCase):
         self.assertIn('Log in', markup)
         self.assertNotIn('tabler:user-circle', markup)
         self.assertFalse(_credit_is_inside_anchor(nav))
-        self.assertEqual([page['label'] for page in PAGE_LINKS], ['Schedule', 'Team Stats'])
+        self.assertEqual([page['label'] for page in PAGE_LINKS], ['Schedule', 'Team Stats', 'On/Off'])
 
     def test_signed_in_account_trigger_is_user_circle(self):
         from types import SimpleNamespace

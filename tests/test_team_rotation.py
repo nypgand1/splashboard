@@ -732,8 +732,8 @@ class RotationDownloadTests(unittest.TestCase):
             'schedule': schedule,
             'id_table': {'h': 'Home', 'a': 'Away', 'x': 'Ex', 'y': 'Why', 'v': 'Venue'},
         }
-        with patch.object(team_season, '_load_bundle', return_value=bundle), \
-                patch.object(team_season, '_ensure_pbp') as ensure, \
+        with patch.object(team_season, '_load_schedule', return_value=bundle), \
+                patch.object(team_season, '_ensure_pbp', return_value=1) as ensure, \
                 patch.object(team_season, '_pbp_map', return_value={}):
             result = team_season.rotation_games(
                 'PLG', SYNERGY_SEASON_ID, 'REGULAR', 'all', 'all', 'all', 'h',
@@ -762,8 +762,8 @@ class RotationDownloadTests(unittest.TestCase):
             'schedule': schedule,
             'id_table': {'h': 'Home', 'a': 'Away', 'z': 'Zone', 'v': 'Venue'},
         }
-        with patch.object(team_season, '_load_bundle', return_value=bundle), \
-                patch.object(team_season, '_ensure_pbp') as ensure, \
+        with patch.object(team_season, '_load_schedule', return_value=bundle), \
+                patch.object(team_season, '_ensure_pbp', return_value=1) as ensure, \
                 patch.object(team_season, '_pbp_map', return_value={}):
             result = team_season.rotation_games(
                 'PLG', SYNERGY_SEASON_ID, 'FINAL', 'a', 'all', 'all', 'h',

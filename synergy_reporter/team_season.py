@@ -1300,6 +1300,8 @@ def _download_pbp(org_id, row, preserve_existing=False):
                 org_id, fixture_id, status=status,
                 playbyplay_df=frame, touch=('playbyplay_df',),
             )
+        except SynergyAuthError:
+            raise
         except Exception:
             log_unexpected.exception('team stats play-by-play failed fixture=%s', fixture_id)
             if preserve_existing:
@@ -1313,16 +1315,24 @@ def _download_pbp(org_id, row, preserve_existing=False):
     frame_store.singleflight((org_id, fixture_id, 'pbp'), _build)
 
 
-def _pbp_pending(org_id, rows):
+def _pbp_pending(org_id, rows, allow_confirmed_summary=False):
     """Rows whose play-by-play is not already in memory.
 
     Fresh frame-store pieces are skipped. A finished report that already holds
     the frame is copied in and skipped, so that copy is not a Synergy download.
+    When ``allow_confirmed_summary`` is True, finalized games that already have
+    a warm ``CONFIRMED`` lineup summary are skipped as well.
     """
     pending = []
     for row in rows or []:
         fixture_id = str(row.get('fixtureId') or '').strip()
         if not fixture_id:
+            continue
+        if (
+            allow_confirmed_summary
+            and normalize_status(row.get('status')) == 'CONFIRMED'
+            and frame_store.get_lineup_summary(org_id, fixture_id, allow_confirmed=True) is not None
+        ):
             continue
         frame = frame_store.peek(org_id, fixture_id)
         if frame_store.piece_fresh(frame, 'playbyplay_df'):
@@ -1349,11 +1359,14 @@ def _pbp_missing(org_id, rows):
     return missing
 
 
-def _ensure_pbp(org_id, rows):
-    pending = _pbp_pending(org_id, rows)
+def _ensure_pbp(org_id, rows, allow_confirmed_summary=False):
+    pending = _pbp_pending(
+        org_id, rows, allow_confirmed_summary=allow_confirmed_summary,
+    )
     if not pending:
-        return
+        return 0
     run_wave([lambda row=row: _download_pbp(org_id, row) for row in pending])
+    return len(pending)
 
 
 def type_needs_download(league, season_id, game_type):
@@ -1406,18 +1419,20 @@ def _pin_schedule(org_id, season_id, schedule):
     frame_store.pin_season(org_id, season_id, finished_ids)
 
 
-def _store_bundle(org_id, season_id, entry):
+def _store_bundle(org_id, season_id, entry, pin=True):
     with _bundle_lock:
         _bundles[(org_id, season_id)] = entry
-    _pin_schedule(org_id, season_id, entry.get('schedule') or [])
+    if pin:
+        _pin_schedule(org_id, season_id, entry.get('schedule') or [])
 
 
-def _load_schedule(org_id, season_id, reuse=True):
+def _load_schedule(org_id, season_id, reuse=True, pin=True, honor_ttl=False):
     """Fixture list and id table. Does not download totals or play-by-play.
 
     A fresh partial list is reused. A complete bundle is reused until a scope
-    refresh asks for ``reuse=False``. That refresh keeps totals already stored
-    so the card paint can replace them without a second fixture-list call.
+    refresh asks for ``reuse=False`` or ``honor_ttl=True`` after
+    ``SHORT_CACHE_SECONDS``. That refresh keeps totals already stored so the
+    card paint can replace them without a second fixture-list call.
     """
     key = (org_id, season_id)
     now = time.monotonic()
@@ -1429,7 +1444,7 @@ def _load_schedule(org_id, season_id, reuse=True):
         and current.get('id_table') is not None
     )
     fresh = has_list and (now - current.get('fetched_at', 0)) < SHORT_CACHE_SECONDS
-    if reuse and has_list and (fresh or _bundle_complete(current)):
+    if reuse and has_list and (fresh or (not honor_ttl and _bundle_complete(current))):
         return current
     box = []
     token = _cache_hits.set(box)
@@ -1455,7 +1470,7 @@ def _load_schedule(org_id, season_id, reuse=True):
             entry['totals'] = current['totals']
         if current.get('periods') is not None:
             entry['periods'] = current['periods']
-    _store_bundle(org_id, season_id, entry)
+    _store_bundle(org_id, season_id, entry, pin=pin)
     return entry
 
 
@@ -1555,6 +1570,7 @@ def _chrome_error(league, season_id, seasons):
 def schedule_chrome(
     league, season_id=None, game_type=None, reset=False,
     team=TEAM_ALL, opponent=OPPONENT_ALL, stadium=STADIUM_ALL, site=SITE_ALL,
+    pin=True, honor_ttl=False,
 ):
     """Menus from the fixture list. Play-by-play stays on the card paint."""
     key = str(league or '').strip().upper()
@@ -1572,7 +1588,9 @@ def schedule_chrome(
     if regulation_minutes(selected_season) is None:
         return _chrome_error(key, selected_season, seasons)
     try:
-        bundle = _load_schedule(org_id, selected_season, reuse=True)
+        bundle = _load_schedule(
+            org_id, selected_season, reuse=True, pin=pin, honor_ttl=honor_ttl,
+        )
         menus = menus_from_schedule(
             bundle.get('schedule') or [],
             bundle.get('id_table') or {},
@@ -1792,11 +1810,14 @@ def team_game_logs_payload(
     }
 
 
-def rotation_games(league, season_id, game_type, opponent, stadium, site, team):
-    """Finished games for one club after the shared filters.
+def rotation_games(
+    league, season_id, game_type, opponent, stadium, site, team,
+    allow_confirmed_summary=False,
+):
+    """Finished games for one team after the shared filters.
 
-    Uses the season bundle already loaded for Box Score. A slice reason does
-    not refetch when that bundle is warm.
+    Reads the season schedule without fetching unused totals or periods.
+    Calls ``pin_season`` only when raw play-by-play frames are downloaded.
     """
     key = str(league or '').strip().upper()
     org_id = organization_for_league(key)
@@ -1811,6 +1832,8 @@ def rotation_games(league, season_id, game_type, opponent, stadium, site, team):
         'org_id': org_id,
         'team': TEAM_ALL,
         'opponent': OPPONENT_ALL,
+        'cache_hits': 0,
+        'pbp_ms': 0.0,
     }
     if org_id is None or minutes is None or not season_id:
         empty['ok'] = False
@@ -1818,7 +1841,7 @@ def rotation_games(league, season_id, game_type, opponent, stadium, site, team):
     if not team or team == TEAM_ALL:
         return empty
     try:
-        bundle = _load_bundle(org_id, season_id, 'slice')
+        bundle = _load_schedule(org_id, season_id, reuse=True, pin=False)
         schedule = bundle.get('schedule') or []
         selected_type = choose_game_type(fixture_type_options(schedule), game_type)
         included = _finished_rows(schedule, selected_type) if selected_type else []
@@ -1837,7 +1860,16 @@ def rotation_games(league, season_id, game_type, opponent, stadium, site, team):
             if not _game_passes(record, team, chosen_opponent, chosen_stadium, chosen_site):
                 continue
             rows.append(record)
-        _ensure_pbp(org_id, rows)
+        pbp_start = time.monotonic()
+        if allow_confirmed_summary:
+            downloaded = _ensure_pbp(
+                org_id, rows, allow_confirmed_summary=True,
+            )
+        else:
+            downloaded = _ensure_pbp(org_id, rows)
+        pbp_ms = round((time.monotonic() - pbp_start) * 1000.0, 1)
+        if downloaded:
+            _pin_schedule(org_id, season_id, schedule)
         pbp = _pbp_map(org_id, rows)
         games = []
         for record in rows:
@@ -1867,6 +1899,9 @@ def rotation_games(league, season_id, game_type, opponent, stadium, site, team):
         'org_id': org_id,
         'team': str(team),
         'opponent': chosen_opponent,
+        'stamp': bundle.get('stamp'),
+        'cache_hits': max(0, len(rows) - int(downloaded or 0)),
+        'pbp_ms': pbp_ms,
     }
 
 

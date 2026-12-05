@@ -20,6 +20,8 @@ OPEN_PIN_LRU_LIMIT = 8
 PIN_OPEN_LIMIT = OPEN_PIN_LRU_LIMIT
 HOME_PIN_LRU_LIMIT = 4
 REPORT_CACHE_LIMIT = OPEN_PIN_LRU_LIMIT + HOME_PIN_LRU_LIMIT
+LINEUP_SUMMARY_LRU_LIMIT = 120
+ON_OFF_SCOPE_LRU_LIMIT = 8
 
 _lock = threading.Lock()
 _singleflight = SingleflightGroup()
@@ -37,8 +39,9 @@ _shirts = {}
 _facts = {}
 _fact_attempts = set()
 _summaries = {}
-_lineup_summaries = {}
+_lineup_summaries = OrderedDict()
 _pbp_summaries = {}
+_on_off_scopes = OrderedDict()
 _released_frames = set()
 _shirt_source = {}
 _STARTERS = _starters
@@ -88,6 +91,7 @@ def clear():
         _summaries.clear()
         _lineup_summaries.clear()
         _pbp_summaries.clear()
+        _on_off_scopes.clear()
         _released_frames.clear()
         _shirt_source.clear()
     _singleflight.clear()
@@ -107,22 +111,38 @@ def clear_rotation_cache():
         _summaries.clear()
         _lineup_summaries.clear()
         _pbp_summaries.clear()
+        _on_off_scopes.clear()
         _released_frames.clear()
         _shirt_source.clear()
 
 
-def _purge_summaries_locked(organization_id, fixture_id):
-    """Drop every summary keyed on this fixture's play-by-play frame identity.
+def _purge_lineup_summary_locked(organization_id, fixture_id):
+    """Unconditionally drop one fixture's lineup summary and clear compiled On/Off scopes."""
+    lkey = (str(organization_id), str(fixture_id))
+    _lineup_summaries.pop(lkey, None)
+    _on_off_scopes.clear()
 
-    Summaries are keyed by ``id(playbyplay_df)``. Purging them whenever that
-    frame is replaced or cleared keeps a reused object id from matching a
-    stale entry and keeps orphaned summaries from accumulating.
+
+def _purge_summaries_locked(organization_id, fixture_id, drop_confirmed=True):
+    """Drop summaries keyed on this fixture's play-by-play frame identity.
+
+    When ``drop_confirmed`` is False (used by ``_drop_released`` during
+    ``pin_season`` eviction), finalized ``CONFIRMED`` lineup summaries stay in
+    the bounded ``_lineup_summaries`` LRU while raw frames and unconfirmed
+    entries are released.
     """
     org_str = str(organization_id)
     fid = str(fixture_id)
-    for cache in (_summaries, _lineup_summaries, _pbp_summaries):
+    for cache in (_summaries, _pbp_summaries):
         for skey in [k for k in cache if k[0] == org_str and k[1] == fid]:
             cache.pop(skey, None)
+    lkey = (org_str, fid)
+    if drop_confirmed:
+        _purge_lineup_summary_locked(org_str, fid)
+    else:
+        entry = _lineup_summaries.get(lkey)
+        if entry is not None and not entry.get('confirmed'):
+            _lineup_summaries.pop(lkey, None)
 
 
 def _summary_matches_frame_locked(org_id, fixture_id, pbp_id):
@@ -144,6 +164,8 @@ def peek(organization_id, fixture_id):
 def invalidate_piece(organization_id, fixture_id, piece):
     """Drop one parsed piece so the next read does not treat it as fresh."""
     with _lock:
+        if piece == 'playbyplay_df':
+            _purge_lineup_summary_locked(organization_id, fixture_id)
         frame = _frames.get(_key(organization_id, fixture_id))
         if frame is None:
             return
@@ -151,7 +173,7 @@ def invalidate_piece(organization_id, fixture_id, piece):
         frame.times.pop(piece, None)
         if piece == 'playbyplay_df':
             frame.pbp_failed = False
-            _purge_summaries_locked(organization_id, fixture_id)
+            _purge_summaries_locked(organization_id, fixture_id, drop_confirmed=True)
 
 
 def mark_stale(organization_id, fixture_id):
@@ -161,6 +183,7 @@ def mark_stale(organization_id, fixture_id):
     present, so clearing the timestamp alone does not bypass it.
     """
     with _lock:
+        _purge_lineup_summary_locked(organization_id, fixture_id)
         frame = _frames.get(_key(organization_id, fixture_id))
         if frame is None:
             return
@@ -170,7 +193,7 @@ def mark_stale(organization_id, fixture_id):
         frame.roster = None
         frame.times.clear()
         frame.pbp_failed = False
-        _purge_summaries_locked(organization_id, fixture_id)
+        _purge_summaries_locked(organization_id, fixture_id, drop_confirmed=True)
 
 
 def piece_fresh(frame, piece, now=None):
@@ -210,14 +233,13 @@ def store(organization_id, fixture_id, status=None, playbyplay_df=None, team_df=
                 frame.status = incoming
         if playbyplay_df is not None:
             if frame.playbyplay_df is not playbyplay_df:
-                _purge_summaries_locked(organization_id, fixture_id)
+                _purge_summaries_locked(organization_id, fixture_id, drop_confirmed=True)
             frame.playbyplay_df = playbyplay_df
             frame.pbp_failed = False
             if 'playbyplay_df' in touched:
                 frame.times['playbyplay_df'] = now
         if pbp_failed:
-            if frame.playbyplay_df is not None:
-                _purge_summaries_locked(organization_id, fixture_id)
+            _purge_summaries_locked(organization_id, fixture_id, drop_confirmed=True)
             frame.pbp_failed = True
             frame.playbyplay_df = None
             if 'playbyplay_df' in touched:
@@ -268,7 +290,7 @@ def _drop_released(organization_id, released):
             _starters.pop(fkey, None)
             _facts.pop(fkey, None)
             _fact_attempts.discard(fkey)
-            _purge_summaries_locked(org_str, fid)
+            _purge_summaries_locked(org_str, fid, drop_confirmed=False)
 
 
 def pin_open(organization_id, fixture_id, max_open=OPEN_PIN_LRU_LIMIT):
@@ -476,16 +498,52 @@ def set_rotation_summary(org_id, fixture_id, pbp_id, summary):
         _summaries[(str(org_id), str(fixture_id), pbp_id)] = summary
 
 
-def get_lineup_summary(org_id, fixture_id, pbp_id):
+def get_lineup_summary(org_id, fixture_id, pbp_id=None, allow_confirmed=False):
+    lkey = (str(org_id), str(fixture_id))
     with _lock:
-        return _lineup_summaries.get((str(org_id), str(fixture_id), pbp_id))
+        entry = _lineup_summaries.get(lkey)
+        if entry is None:
+            return None
+        matches_pbp = pbp_id is not None and entry.get('pbp_id') == pbp_id
+        matches_confirmed = bool(allow_confirmed and entry.get('confirmed'))
+        if not matches_pbp and not matches_confirmed:
+            return None
+        _lineup_summaries.move_to_end(lkey)
+        return entry.get('summary')
 
 
-def set_lineup_summary(org_id, fixture_id, pbp_id, summary):
+def set_lineup_summary(org_id, fixture_id, pbp_id, summary, confirmed=False):
+    lkey = (str(org_id), str(fixture_id))
     with _lock:
-        if not _summary_matches_frame_locked(org_id, fixture_id, pbp_id):
+        if pbp_id is not None and not _summary_matches_frame_locked(org_id, fixture_id, pbp_id):
             return
-        _lineup_summaries[(str(org_id), str(fixture_id), pbp_id)] = summary
+        _lineup_summaries[lkey] = {
+            'pbp_id': pbp_id,
+            'confirmed': bool(confirmed),
+            'summary': summary,
+        }
+        _lineup_summaries.move_to_end(lkey)
+        while len(_lineup_summaries) > LINEUP_SUMMARY_LRU_LIMIT:
+            _lineup_summaries.popitem(last=False)
+
+
+def get_on_off_scope(key, expected_stamp=None):
+    with _lock:
+        entry = _on_off_scopes.get(key)
+        if entry is None:
+            return None
+        if expected_stamp is not None and entry.get('stamp') != expected_stamp:
+            return None
+        _on_off_scopes.move_to_end(key)
+        return entry.get('payload')
+
+
+def set_on_off_scope(key, stamp, payload):
+    with _lock:
+        _on_off_scopes[key] = {'stamp': stamp, 'payload': payload}
+        _on_off_scopes.move_to_end(key)
+        while len(_on_off_scopes) > ON_OFF_SCOPE_LRU_LIMIT:
+            _on_off_scopes.popitem(last=False)
 
 
 def get_pbp_summary(org_id, fixture_id, pbp_id):

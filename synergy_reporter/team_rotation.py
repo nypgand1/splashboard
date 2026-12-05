@@ -492,18 +492,35 @@ def _ensure_summary(org_id, game, selected):
     return None
 
 
-def load_fixture_facts(source, fetch_roster=None, fetch_player_rows=None):
+def load_fixture_facts(
+    source, fetch_roster=None, fetch_player_rows=None, allow_confirmed_summary=False,
+):
     """Roster and player-stat bibs for games this process has not asked yet."""
+    from inbound.cache.frame_store import get_lineup_summary
+    from synergy_inbounder.communicator import SynergyAuthError
+    from synergy_inbounder.game_status import normalize_status
+
     if fetch_roster is None:
         fetch_roster = default_fetch_roster
     if fetch_player_rows is None:
         fetch_player_rows = default_fetch_player_rows
     org_id = source.get('org_id')
     games = list(source.get('games') or [])
+
+    def _skip_confirmed(game):
+        if not allow_confirmed_summary:
+            return False
+        if normalize_status(game.get('status')) != 'CONFIRMED':
+            return False
+        return get_lineup_summary(
+            org_id, game.get('fixture_id'), allow_confirmed=True,
+        ) is not None
+
     pending = [
         game for game in games
         if game.get('pbp') is not None
         and not getattr(game.get('pbp'), 'empty', True)
+        and not _skip_confirmed(game)
         and not is_fact_attempted(org_id, game.get('fixture_id'))
     ]
 
@@ -516,10 +533,14 @@ def load_fixture_facts(source, fetch_roster=None, fetch_player_rows=None):
         stats_error = False
         try:
             roster_payload = fetch_roster(org_id, fixture, status)
+        except SynergyAuthError:
+            raise
         except Exception:
             roster_error = True
         try:
             stats_rows = fetch_player_rows(org_id, fixture, status)
+        except SynergyAuthError:
+            raise
         except Exception:
             stats_error = True
         return fixture, roster_payload, stats_rows, roster_error and stats_error

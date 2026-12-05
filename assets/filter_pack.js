@@ -158,10 +158,12 @@
         });
     }
 
-    function fillSelectSizerProbes(teamOptions, opponentLabels, stadiumOptions) {
-        fillProbeHost('ts-team-probes', teamOptions, 'All Teams');
-        fillProbeHost('ts-opponent-probes', opponentLabels, 'vs All Teams');
-        fillProbeHost('ts-stadium-probes', stadiumOptions, 'All Stadiums');
+    function fillSelectSizerProbes(teamOptions, opponentLabels, stadiumOptions, prefix, teamFallback) {
+        var idPrefix = prefix === undefined ? 'ts' : prefix;
+        var fallbackTeam = teamFallback === undefined ? 'All Teams' : teamFallback;
+        fillProbeHost(idPrefix + '-team-probes', teamOptions, fallbackTeam);
+        fillProbeHost(idPrefix + '-opponent-probes', opponentLabels, 'vs All Teams');
+        fillProbeHost(idPrefix + '-stadium-probes', stadiumOptions, 'All Stadiums');
         syncFilterPacks();
     }
 

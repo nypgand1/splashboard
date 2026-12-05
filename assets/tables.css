@@ -483,3 +483,20 @@ tr.braves-summary-end > td {
         margin-right: -18px;
     }
 }
+
+.braves-clean-table td.oo-wowy-combo-cell {
+    white-space: normal;
+    vertical-align: middle;
+}
+
+@media (max-width: 1024px) {
+    .braves-clean-table td.oo-wowy-combo-cell {
+        max-width: 160px;
+    }
+    .braves-clean-table td.oo-wowy-combo-cell .oo-wowy-player-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+    }
+}
