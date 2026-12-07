@@ -70,12 +70,12 @@ class RatesAndDiffTests(unittest.TestCase):
         own = _side(
             POSS=25, PTS=30,
             **{'2M': 6, '2A': 12, '3M': 4, '3A': 10, '1M': 6, '1A': 8},
-            OR=5, DR=14, AST=8, TOV=4, PIP=12, SCP=6, FBP=4, POT=8,
+            OR=5, DR=14, AST=8, TOV=4, STL=3, BLK=2, PIP=12, SCP=6, FBP=4, POT=8,
         )
         opp = _side(
             POSS=23, PTS=23,
             **{'2M': 5, '2A': 11, '3M': 3, '3A': 9, '1M': 4, '1A': 6},
-            OR=6, DR=15, AST=6, TOV=5, PIP=10, SCP=4, FBP=2, POT=6,
+            OR=6, DR=15, AST=6, TOV=5, STL=2, BLK=3, PIP=10, SCP=4, FBP=2, POT=6,
         )
         rates = bucket_rates(720.0, own, opp, reg_minutes=48)
         d = rates['display']
@@ -94,12 +94,18 @@ class RatesAndDiffTests(unittest.TestCase):
         self.assertEqual(d['ft_r'], '36.4%')
         # Four Factors Defense: Opp ORB% = opp OR / (opp OR + own DR) = 6 / (6 + 14) = 30.0%
         self.assertEqual(d['opp_orb_pct'], '30.0%')
-        # Advanced Offense: 2PT% = 6/12 = .500, 3PT% = 4/10 = .400, AS/TO = 2.00, AST% = 8/10 = 80.0%, 3P-R = 10/22 = 45.5%
-        self.assertEqual(d['two_pct'], '.500')
-        self.assertEqual(d['three_pct'], '.400')
+        # Advanced Offense: AS/TO = 2.00, AST% = 8/10 = 80.0%, 3P-R = 10/22 = 45.5%
         self.assertEqual(d['as_to'], '2.00')
         self.assertEqual(d['ast_pct'], '80.0%')
         self.assertEqual(d['three_pr'], '45.5%')
+        # Basic Offense & Defense: 2PT%, 3PT%, Opp ST% = opp STL / own POSS, Opp BS% = opp BLK / own 2A,
+        # ST% = own STL / opp POSS, BS% = own BLK / opp 2A
+        self.assertEqual(d['two_pct'], '.500')
+        self.assertEqual(d['three_pct'], '.400')
+        self.assertEqual(d['opp_st_pct'], '8.0%')   # 2 / 25
+        self.assertEqual(d['opp_bs_pct'], '25.0%')  # 3 / 12
+        self.assertEqual(d['st_pct'], '13.0%')      # 3 / 23
+        self.assertEqual(d['bs_pct'], '18.2%')      # 2 / 11
         # Key Stats /100
         self.assertEqual(d['pip_100'], '48.0')
         self.assertEqual(d['scp_100'], '24.0')
@@ -107,18 +113,43 @@ class RatesAndDiffTests(unittest.TestCase):
         self.assertEqual(d['pot_100'], '32.0')
         self.assertEqual(d['opp_pip_100'], '43.5')
 
-        # Zero opp poss blanks DRtg and NetRtg while keeping ORtg
-        zero_opp = bucket_rates(60.0, _side(POSS=2, PTS=4), _side(POSS=0, PTS=0), 48)
+        # Zero opp poss blanks DRtg, NetRtg, ST%; zero 2PA blanks BS% while zero STL/BLK with >0 denom is 0.0%
+        zero_opp = bucket_rates(60.0, _side(POSS=2, PTS=4, **{'2A': 2}), _side(POSS=0, PTS=0, **{'2A': 0}), 48)
         self.assertEqual(zero_opp['display']['ortg'], '200.0')
         self.assertEqual(zero_opp['display']['drtg'], '')
         self.assertEqual(zero_opp['display']['net_rtg'], '')
+        self.assertEqual(zero_opp['display']['opp_st_pct'], '0.0%')
+        self.assertEqual(zero_opp['display']['opp_bs_pct'], '0.0%')
+        self.assertEqual(zero_opp['display']['st_pct'], '')
+        self.assertEqual(zero_opp['display']['bs_pct'], '')
 
 
 class RosterAggregationAndSortTests(unittest.TestCase):
     def test_card_schemas_and_polarity_map(self):
-        self.assertEqual(len(ROSTER_CARD_SPECS), 7)
-        self.assertEqual(len(WOWY_CARD_SPECS), 4)
-        self.assertEqual([spec['id'] for spec in WOWY_CARD_SPECS], ['overview', 'ff', 'key', 'adv'])
+        self.assertEqual(len(ROSTER_CARD_SPECS), 9)
+        self.assertEqual(
+            [spec['id'] for spec in ROSTER_CARD_SPECS],
+            ['overview', 'ff_off', 'ff_def', 'adv_off', 'adv_def', 'key_off', 'key_def', 'basic_off', 'basic_def'],
+        )
+        self.assertEqual(len(WOWY_CARD_SPECS), 5)
+        self.assertEqual([spec['id'] for spec in WOWY_CARD_SPECS], ['overview', 'ff', 'adv', 'key', 'basic'])
+        self.assertTrue(WOWY_CARD_SPECS[-1].get('full_width'))
+        for spec in WOWY_CARD_SPECS[1:]:
+            self.assertEqual([g[0] for g in spec['groups']], ['OFFENSE', 'DEFENSE'])
+        self.assertEqual(METRIC_SPECS['pace']['header'], 'PACE')
+        self.assertEqual(METRIC_SPECS['pace']['wowy_header'], 'PACE')
+        self.assertEqual(
+            [METRIC_SPECS[m]['wowy_header'] for m in WOWY_CARD_SPECS[-1]['groups'][0][1]],
+            ['2PT%', '3PT%', 'Opp ST%', 'Opp BS%'],
+        )
+        self.assertEqual(
+            [METRIC_SPECS[m]['wowy_header'] for m in WOWY_CARD_SPECS[-1]['groups'][1][1]],
+            ['Opp 2PT%', 'Opp 3PT%', 'ST%', 'BS%'],
+        )
+        self.assertEqual(
+            [METRIC_SPECS[m]['wowy_header'] for m in WOWY_CARD_SPECS[1]['groups'][1][1]],
+            ['eFG%', 'TO%', 'ORB%', 'FT-R'],
+        )
         self.assertEqual(METRIC_SPECS['ortg']['polarity'], 'higher')
         self.assertEqual(METRIC_SPECS['drtg']['polarity'], 'lower')
         self.assertEqual(METRIC_SPECS['net_rtg']['polarity'], 'higher')
@@ -128,6 +159,14 @@ class RosterAggregationAndSortTests(unittest.TestCase):
         self.assertEqual(METRIC_SPECS['opp_orb_pct']['polarity'], 'lower')
         self.assertEqual(METRIC_SPECS['three_pr']['polarity'], 'neutral')
         self.assertEqual(METRIC_SPECS['opp_three_pr']['polarity'], 'neutral')
+        self.assertEqual(METRIC_SPECS['opp_st_pct']['polarity'], 'lower')
+        self.assertEqual(METRIC_SPECS['opp_bs_pct']['polarity'], 'lower')
+        self.assertEqual(METRIC_SPECS['st_pct']['polarity'], 'higher')
+        self.assertEqual(METRIC_SPECS['bs_pct']['polarity'], 'higher')
+        self.assertEqual(METRIC_SPECS['opp_st_pct']['poss_side'], 'own')
+        self.assertEqual(METRIC_SPECS['opp_bs_pct']['poss_side'], 'own')
+        self.assertEqual(METRIC_SPECS['st_pct']['poss_side'], 'opp')
+        self.assertEqual(METRIC_SPECS['bs_pct']['poss_side'], 'opp')
         for k in ('pip_100', 'scp_100', 'fbp_100', 'pot_100'):
             self.assertEqual(METRIC_SPECS[k]['polarity'], 'higher')
         for k in ('opp_pip_100', 'opp_scp_100', 'opp_fbp_100', 'opp_pot_100'):
@@ -169,6 +208,36 @@ class RosterAggregationAndSortTests(unittest.TestCase):
         self.assertEqual(p1_all['diff_display']['drtg'], '-40.0')
         self.assertEqual(p1_all['diff_tones']['drtg'], 'favorable')
         self.assertEqual(p1_all['diff_tones']['pace'], 'neutral')
+
+        # Basic ST%/BS% Diff polarity (Opp ST%/Opp BS% lower favorable; ST%/BS% higher favorable)
+        g_basic = {
+            'T1': {
+                ('p1', 'p2', 'p3', 'p4', 'p5'): {
+                    'ids': ('p1', 'p2', 'p3', 'p4', 'p5'),
+                    'duration': 600.0,
+                    'own': _side(POSS=25, **{'2A': 20}, STL=5, BLK=4),
+                    'opp': _side(POSS=25, **{'2A': 20}, STL=1, BLK=1),
+                },
+                ('p2', 'p3', 'p4', 'p5', 'p6'): {
+                    'ids': ('p2', 'p3', 'p4', 'p5', 'p6'),
+                    'duration': 600.0,
+                    'own': _side(POSS=25, **{'2A': 20}, STL=1, BLK=1),
+                    'opp': _side(POSS=25, **{'2A': 20}, STL=5, BLK=4),
+                },
+            },
+        }
+        basic_all, _ = aggregate_roster_on_off([g_basic], 'T1', 48)
+        basic_p1 = {r['player_id']: r for r in basic_all}['p1']
+        self.assertEqual(basic_p1['diff_display']['opp_st_pct'], '-16.0%')
+        self.assertEqual(basic_p1['diff_tones']['opp_st_pct'], 'favorable')
+        self.assertEqual(basic_p1['diff_display']['opp_bs_pct'], '-15.0%')
+        self.assertEqual(basic_p1['diff_tones']['opp_bs_pct'], 'favorable')
+        self.assertEqual(basic_p1['diff_display']['st_pct'], '+16.0%')
+        self.assertEqual(basic_p1['diff_tones']['st_pct'], 'favorable')
+        self.assertEqual(basic_p1['diff_display']['bs_pct'], '+15.0%')
+        self.assertEqual(basic_p1['diff_tones']['bs_pct'], 'favorable')
+        self.assertEqual(sort_label_for({'card': 'basic_off', 'column': 'basic_off.opp_st_pct.diff', 'direction': 'asc'}), 'Basic — Offense · Opp ST% Diff')
+        self.assertEqual(wowy_sort_label_for({'card': 'basic', 'column': 'basic.bs_pct', 'direction': 'desc'}), 'Basic · BS%')
 
         # p1 in played-in only: 100% on court -> Off Min = 0:00, Off POSS = 0, rates and diffs blank
         p1_played = played_by_id['p1']
@@ -691,7 +760,7 @@ class OnOffCardRendererTests(unittest.TestCase):
         self.assertIn('Sorted by: Player ↑', str(spec_r))
 
         roster_tables = [n for n in nodes_r if n.get('type') == 'Table']
-        self.assertEqual(len(roster_tables), 7)
+        self.assertEqual(len(roster_tables), 9)
         for tbl in roster_tables:
             self.assertIn('oo-roster-table', str(tbl.get('props', {}).get('className', '')))
 
@@ -721,9 +790,9 @@ class OnOffCardRendererTests(unittest.TestCase):
             n for n in nodes_r
             if n.get('type') == 'Span' and n.get('props', {}).get('title') == 'Jeremy Lin'
         ]
-        self.assertEqual(len(full_title_spans), 7)
+        self.assertEqual(len(full_title_spans), 9)
 
-        # WOWY renderer: chips (.oo-wowy-jersey + .oo-wowy-player-name), 2x2 SimpleGrid, NetRtg colors, sort bar
+        # WOWY renderer: chips (.oo-wowy-jersey + .oo-wowy-player-name), 5-card SimpleGrid, NetRtg colors, sort bar
         wowy_rows = aggregate_wowy_combinations(
             g1['T1'],
             ['own:p1', 'own:p2'],
@@ -750,8 +819,18 @@ class OnOffCardRendererTests(unittest.TestCase):
         grids = [n for n in nodes_w if n.get('type') == 'SimpleGrid' and 'oo-wowy-grid' in str(n.get('props', {}).get('className', ''))]
         self.assertEqual(len(grids), 1)
         self.assertEqual(grids[0]['props'].get('cols'), {'base': 1, 'lg': 2})
-        card_ids = [c.get('props', {}).get('id') for c in grids[0]['props'].get('children', [])]
-        self.assertEqual(card_ids, ['oo-wowy-card-overview', 'oo-wowy-card-ff', 'oo-wowy-card-key', 'oo-wowy-card-adv'])
+        card_children = grids[0]['props'].get('children', [])
+        card_ids = [c.get('props', {}).get('id') for c in card_children]
+        self.assertEqual(card_ids, ['oo-wowy-card-overview', 'oo-wowy-card-ff', 'oo-wowy-card-adv', 'oo-wowy-card-key', 'oo-wowy-card-basic'])
+        self.assertIn('oo-wowy-card-full', str(card_children[-1].get('props', {}).get('className', '')))
+        wowy_tables = [n for n in nodes_w if n.get('type') == 'Table']
+        self.assertEqual(len(wowy_tables), 5)
+        for tbl in wowy_tables:
+            self.assertIn('oo-wowy-table', str(tbl.get('props', {}).get('className', '')))
+        from pages.on_off import wowy_skeleton
+        skel_cards = to_jsonable(wowy_skeleton())['props']['children']
+        self.assertEqual(len(skel_cards), 5)
+        self.assertIn('oo-wowy-card-full', str(skel_cards[-1].get('props', {}).get('className', '')))
 
         self.assertTrue(any(
             n.get('type') == 'Span'
@@ -1076,7 +1155,7 @@ class OnOffPageAndAuthTests(unittest.TestCase):
             spec1 = to_jsonable(body1)
             nodes1 = list(_walk_nodes(spec1))
             tables1 = [n for n in nodes1 if n.get('type') == 'Table']
-            self.assertEqual(len(tables1), 7)
+            self.assertEqual(len(tables1), 9)
             buttons1 = [n for n in nodes1 if n.get('type') == 'Button' and 'ts-sort-hit' in str(n.get('props', {}).get('className', ''))]
             self.assertGreater(len(buttons1), 20)
             spans_with_title = [
@@ -1118,7 +1197,7 @@ class OnOffPageAndAuthTests(unittest.TestCase):
             w_sort_own, wowy_own = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], 'tab-wowy')
             self.assertIs(w_sort_own, no_update)
             nodes_wowy = list(_walk_nodes(to_jsonable(wowy_own)))
-            self.assertEqual(len([n for n in nodes_wowy if n.get('type') == 'Table']), 4)
+            self.assertEqual(len([n for n in nodes_wowy if n.get('type') == 'Table']), 5)
 
             _, wowy_pairs = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'opp:o1'], 'tab-wowy')
             self.assertIn('5v5 overlaps', str(to_jsonable(wowy_pairs)))

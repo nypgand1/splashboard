@@ -30,7 +30,12 @@ from synergy_inbounder.settings import (
     selectable_seasons,
 )
 from synergy_reporter.rotation import period_label
-from synergy_reporter.shot_chart import COURT_IMAGE_STYLE, court_data_uri, season_zones
+from synergy_reporter.shot_chart import (
+    COURT_IMAGE_STYLE,
+    court_data_uri,
+    season_zones,
+    season_zones_with_coverage,
+)
 from synergy_reporter.team_lineups import (
     EMPTY_LINEUPS,
     EMPTY_MATCHUPS,
@@ -126,12 +131,32 @@ def _stamp(text):
     return last_update_line(text)
 
 
+def _pbp_coverage_caption(coverage, include_pace_note=False):
+    if not isinstance(coverage, dict):
+        return None
+    matched = int(coverage.get('matched') or 0)
+    ok = int(coverage.get('ok') or 0)
+    missing = int(coverage.get('missing') or max(0, matched - ok))
+    if matched <= 0 or missing <= 0:
+        return None
+    base = '{0} of {1} games · {2} unavailable'.format(ok, matched, missing)
+    if include_pace_note:
+        return base + ' (Pace uses box estimate)'
+    return base
+
+
 def _view(payload, sort=None):
     if not payload or not payload.get('ok'):
         return error_alert((payload or {}).get('message') or ERROR_GAME)
     if payload.get('empty') or not payload.get('cards'):
         return empty_state(payload.get('message') or '', payload.get('next_step') or '')
-    return _cards_view(order_team_cards(payload['cards'], sort), sort)
+    return _cards_view(
+        order_team_cards(payload['cards'], sort),
+        sort,
+        coverage_caption=_pbp_coverage_caption(
+            payload.get('pbp_coverage'), include_pace_note=True,
+        ),
+    )
 
 
 def _game_logs_pane():
@@ -1352,7 +1377,13 @@ def sync_show_opp_lock(team, tab, checked, disabled, memory):
 
 
 def _rotation_caption(aggregate):
-    parts = ['{0} games'.format(int(aggregate.get('n') or 0))]
+    n = int(aggregate.get('n') or 0)
+    matched = int(aggregate.get('games_matched') or n)
+    ok = int(aggregate.get('games_walked_ok') or n)
+    if matched > ok:
+        parts = ['{0} of {1} games · {2} unavailable'.format(ok, matched, matched - ok)]
+    else:
+        parts = ['{0} games'.format(n)]
     seen = set()
     for column, sample in zip(aggregate.get('columns') or [], aggregate.get('counts') or []):
         period = column.get('period')
@@ -1451,6 +1482,7 @@ def render_team_rotation(
     try:
         source = rotation_games(
             league, season_id, game_type, opponent, stadium, site, team,
+            allow_confirmed_summary=True, summary_kind='rotation',
         )
     except Exception:
         log_unexpected.exception('team rotation page load failed')
@@ -1513,6 +1545,7 @@ def render_team_shot_chart(
     try:
         source = rotation_games(
             league, season_id, game_type, opponent, stadium, site, team,
+            allow_confirmed_summary=True, summary_kind='shot',
         )
     except Exception:
         log_unexpected.exception('team shot chart page load failed')
@@ -1524,13 +1557,21 @@ def render_team_shot_chart(
     if source.get('empty') or not source.get('games'):
         return empty_state(EMPTY_TEAM_STATS, EMPTY_TEAM_STATS_NEXT)
     names = source.get('id_table') or {}
-    team_zones, opp_zones = season_zones(source.get('games'), source.get('team') or team, period or 'all')
-    return _shot_courts(
+    team_zones, opp_zones, games_ok, games_matched = season_zones_with_coverage(
+        source.get('games'), source.get('team') or team, period or 'all',
+    )
+    courts = _shot_courts(
         display_name(names, source.get('team') or team),
         team_zones,
         _opp_chart_name(source.get('opponent'), names),
         opp_zones,
     )
+    caption = _pbp_coverage_caption(
+        {'matched': games_matched, 'ok': games_ok, 'missing': games_matched - games_ok},
+    )
+    if caption:
+        return dmc.Stack([dmc.Text(caption, size='xs', c='dimmed'), courts], gap='xs')
+    return courts
 
 
 def _open_team_source(
@@ -1555,6 +1596,7 @@ def _open_team_source(
     try:
         source = rotation_games(
             league, season_id, game_type, opponent, stadium, site, team,
+            allow_confirmed_summary=True, summary_kind='lineup',
         )
     except Exception:
         log_unexpected.exception(failure)
@@ -1601,7 +1643,15 @@ def render_team_lineup(
         return error_alert(ERROR_GAME)
     if not records:
         return empty_state(EMPTY_LINEUPS, EMPTY_TEAM_STATS_NEXT)
-    return team_lineup_grid(records, size, show_opp)
+    grid = team_lineup_grid(records, size, show_opp)
+    games_matched = int(source.get('_games_matched') or 0)
+    games_ok = int(source.get('_walked_ok') or games_matched)
+    caption = _pbp_coverage_caption(
+        {'matched': games_matched, 'ok': games_ok, 'missing': max(0, games_matched - games_ok)},
+    )
+    if caption:
+        return dmc.Stack([dmc.Text(caption, size='xs', c='dimmed'), grid], gap='xs')
+    return grid
 
 
 @callback(
@@ -1635,7 +1685,15 @@ def render_team_matchups(
         return error_alert(ERROR_GAME)
     if not records:
         return empty_state(EMPTY_MATCHUPS, EMPTY_TEAM_STATS_NEXT)
-    return team_matchup_grid(records)
+    grid = team_matchup_grid(records)
+    games_matched = int(source.get('_games_matched') or 0)
+    games_ok = int(source.get('_walked_ok') or games_matched)
+    caption = _pbp_coverage_caption(
+        {'matched': games_matched, 'ok': games_ok, 'missing': max(0, games_matched - games_ok)},
+    )
+    if caption:
+        return dmc.Stack([dmc.Text(caption, size='xs', c='dimmed'), grid], gap='xs')
+    return grid
 
 
 def _game_logs_view(payload, sort=None):
@@ -1652,6 +1710,9 @@ def _game_logs_view(payload, sort=None):
         order_team_cards(payload['cards'], sort),
         sort,
         sort_type='ts-gl-sort-th',
+        coverage_caption=_pbp_coverage_caption(
+            payload.get('pbp_coverage'), include_pace_note=True,
+        ),
     )
 
 

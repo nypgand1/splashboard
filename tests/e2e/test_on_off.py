@@ -13,7 +13,7 @@ def _wait_tab1_ready(page):
     page.on('response', lambda res: errors.append(f'http {res.status} {res.url}') if res.status >= 400 else None)
     try:
         page.wait_for_function(
-            '''() => document.querySelectorAll('#oo-tab1-body .braves-clean-table').length === 7''',
+            '''() => document.querySelectorAll('#oo-tab1-body .braves-clean-table').length === 9''',
             timeout=20000,
         )
     except Exception as exc:
@@ -142,16 +142,25 @@ def test_on_off_desktop_and_mobile_layout_sort_played_in_and_zero_refetch(page, 
     team_val = page.locator('#oo-team').input_value()
     assert team_val == HOME
 
-    # 7 Tab 1 cards in exact order + Box Score # / PLAYER styling & full-name tooltip
+    # 9 Tab 1 cards in exact order + PACE header + Box Score # / PLAYER styling & full-name tooltip
     info = page.evaluate(
         '''() => {
             const titles = [...document.querySelectorAll('#oo-tab1-body .braves-card-wrapper > p')]
                 .map((p) => p.innerText.trim().toLowerCase());
+            const overviewGroups = [...document.querySelectorAll('#oo-card-overview thead tr:first-child th.braves-th-group')]
+                .map((th) => th.innerText.trim());
+            const basicOffGroups = [...document.querySelectorAll('#oo-card-basic_off thead tr:first-child th.braves-th-group')]
+                .map((th) => th.innerText.trim());
+            const basicDefGroups = [...document.querySelectorAll('#oo-card-basic_def thead tr:first-child th.braves-th-group')]
+                .map((th) => th.innerText.trim());
             const jerseyTd = document.querySelector('#oo-card-overview tbody td:first-child');
             const playerTd = document.querySelector('#oo-card-overview tbody td:nth-child(2)');
             const playerSpan = playerTd ? playerTd.querySelector('span[title]') : null;
             return {
                 titles,
+                overviewGroups,
+                basicOffGroups,
+                basicDefGroups,
                 jerseyText: jerseyTd ? jerseyTd.innerText.trim() : '',
                 jerseyColor: jerseyTd ? getComputedStyle(jerseyTd).color : '',
                 jerseyWeight: jerseyTd ? getComputedStyle(jerseyTd).fontWeight : '',
@@ -173,7 +182,12 @@ def test_on_off_desktop_and_mobile_layout_sort_played_in_and_zero_refetch(page, 
         'advanced — defense',
         'key stats — offense',
         'key stats — defense',
+        'basic — offense',
+        'basic — defense',
     ]
+    assert info['overviewGroups'][-1] == 'PACE'
+    assert info['basicOffGroups'] == ['2PT%', '3PT%', 'Opp ST%', 'Opp BS%']
+    assert info['basicDefGroups'] == ['Opp 2PT%', 'Opp 3PT%', 'ST%', 'BS%']
     assert not info['jerseyText'].startswith('#')
     assert info['jerseyColor'] == 'rgb(100, 116, 139)'  # #64748b
     assert int(info['jerseyWeight']) == 600
@@ -252,12 +266,12 @@ def test_on_off_desktop_and_mobile_layout_sort_played_in_and_zero_refetch(page, 
         }'''
     )
     assert 'Sorted by: # ↑' in jersey_sort['bar']
-    assert len(jersey_sort['cardJerseys']) == 7
+    assert len(jersey_sort['cardJerseys']) == 9
     assert all(order == jersey_sort['cardJerseys'][0] for order in jersey_sort['cardJerseys'])
     assert jersey_sort['cardJerseys'][0][0] == '1'
 
-    # Click Card 7 PLAYER sort -> canonical 'Sorted by: Player ↑', then Card 1 PLAYER advances to desc
-    page.locator('#oo-card-key_def thead th.oo-col-player button.ts-sort-hit').click()
+    # Click Card 9 PLAYER sort -> canonical 'Sorted by: Player ↑', then Card 1 PLAYER advances to desc
+    page.locator('#oo-card-basic_def thead th.oo-col-player button.ts-sort-hit').click()
     page.wait_for_function(
         '''() => (document.querySelector('.oo-sort-bar')?.innerText || '').includes('Sorted by: Player ↑')''',
         timeout=20000,
@@ -287,15 +301,16 @@ def test_on_off_desktop_and_mobile_layout_sort_played_in_and_zero_refetch(page, 
     assert page.locator('#oo-stamp').inner_text().strip() == initial_stamp
     assert not any('oo-scope-store' in out or 'oo-stamp' in out or 'oo-job' in out for out in dash_outputs)
 
-    # Desktop wide (>768px) dual-sticky check on wide card (Advanced — Offense)
-    page.set_viewport_size({'width': 900, 'height': 900})
+    # Desktop wide (>768px) dual-sticky check on widest card (Overview)
+    page.set_viewport_size({'width': 820, 'height': 900})
     page.wait_for_timeout(150)
     desktop_sticky = page.evaluate(
         '''() => {
-            const scroller = document.querySelector('#oo-card-adv_off .braves-table-scroll');
-            const c1 = document.querySelector('#oo-card-adv_off tbody td:first-child');
-            const c2 = document.querySelector('#oo-card-adv_off tbody td:nth-child(2)');
-            const c3 = document.querySelector('#oo-card-adv_off tbody td:nth-child(3)');
+            const scroller = document.querySelector('#oo-card-overview .braves-table-scroll');
+            scroller.scrollLeft = 0;
+            const c1 = document.querySelector('#oo-card-overview tbody td:first-child');
+            const c2 = document.querySelector('#oo-card-overview tbody td:nth-child(2)');
+            const c3 = document.querySelector('#oo-card-overview tbody td:nth-child(3)');
             const r1b = c1.getBoundingClientRect();
             const r2b = c2.getBoundingClientRect();
             const r3b = c3.getBoundingClientRect();
@@ -327,6 +342,7 @@ def test_on_off_desktop_and_mobile_layout_sort_played_in_and_zero_refetch(page, 
             const seasonFz = parseFloat(getComputedStyle(document.getElementById('oo-season')).fontSize);
             const teamFz = parseFloat(getComputedStyle(document.getElementById('oo-team')).fontSize);
             const scroller = document.querySelector('#oo-card-overview .braves-table-scroll');
+            scroller.scrollLeft = 0;
             const c1 = document.querySelector('#oo-card-overview tbody td:first-child');
             const c2 = document.querySelector('#oo-card-overview tbody td:nth-child(2)');
             const c3 = document.querySelector('#oo-card-overview tbody td:nth-child(3)');
@@ -414,16 +430,25 @@ def test_on_off_wowy_picker_2x2_grid_sorting_and_filter_switching(page, e2e_serv
     )
     wowy_pick_skel = _read_skeleton_observer(page)
     assert wowy_pick_skel['tab2'] is True
-    assert page.locator('#oo-tab2-body .braves-clean-table').count() == 4
+    assert page.locator('#oo-tab2-body .braves-clean-table').count() == 5
     assert page.locator('.oo-wowy-pairs-badge').count() == 0
     assert page.locator('#oo-wowy-card-overview tbody tr.oo-wowy-empty-row').count() >= 1
 
-    # Verify 2x2 desktop grid geometry, chip jersey/name styling, and low-sample neutral NetRtg color
+    # Verify 5-card desktop grid geometry (2x2 + full-width Basic), uppercase headers, uniform COMBINATION width,
+    # chip jersey/name styling, and low-sample neutral NetRtg color
     grid_info = page.evaluate(
         '''() => {
-            const cards = ['overview', 'ff', 'key', 'adv'].map((id) =>
+            const ids = ['overview', 'ff', 'adv', 'key', 'basic'];
+            const cards = ids.map((id) =>
                 document.getElementById('oo-wowy-card-' + id).getBoundingClientRect()
             );
+            const comboWidths = ids.map((id) =>
+                document.querySelector('#oo-wowy-card-' + id + ' tbody tr:first-child td.oo-wowy-combo-cell').getBoundingClientRect().width
+            );
+            const overviewCols = [...document.querySelectorAll('#oo-wowy-card-overview thead th')].map((th) => th.innerText.trim());
+            const ffGroups = [...document.querySelectorAll('#oo-wowy-card-ff thead th.braves-th-group')].map((th) => th.innerText.trim());
+            const basicGroups = [...document.querySelectorAll('#oo-wowy-card-basic thead th.braves-th-group')].map((th) => th.innerText.trim());
+            const basicSubs = [...document.querySelectorAll('#oo-wowy-card-basic thead th.braves-th-sub')].map((th) => th.innerText.trim());
             const jersey = document.querySelector('#oo-wowy-card-overview .oo-wowy-jersey');
             const name = document.querySelector('#oo-wowy-card-overview .oo-wowy-player-name');
             const firstRowTds = [...document.querySelectorAll('#oo-wowy-card-overview tbody tr:first-child td')];
@@ -432,6 +457,13 @@ def test_on_off_wowy_picker_2x2_grid_sorting_and_filter_switching(page, e2e_serv
                 row1SameTop: Math.abs(cards[0].top - cards[1].top) <= 4 && cards[0].right <= cards[1].left + 2,
                 row2SameTop: Math.abs(cards[2].top - cards[3].top) <= 4 && cards[2].right <= cards[3].left + 2,
                 row2BelowRow1: cards[2].top >= Math.min(cards[0].bottom, cards[1].bottom) - 2,
+                row3BelowRow2: cards[4].top >= Math.min(cards[2].bottom, cards[3].bottom) - 2,
+                basicFullWidth: Math.abs(cards[4].left - cards[0].left) <= 4 && Math.abs(cards[4].right - cards[1].right) <= 4,
+                comboWidths,
+                overviewCols,
+                ffGroups,
+                basicGroups,
+                basicSubs,
                 jerseyText: jersey ? jersey.innerText.trim() : '',
                 jerseyColor: jersey ? getComputedStyle(jersey).color : '',
                 nameColor: name ? getComputedStyle(name).color : '',
@@ -443,6 +475,14 @@ def test_on_off_wowy_picker_2x2_grid_sorting_and_filter_switching(page, e2e_serv
     assert grid_info['row1SameTop'] is True
     assert grid_info['row2SameTop'] is True
     assert grid_info['row2BelowRow1'] is True
+    assert grid_info['row3BelowRow2'] is True
+    assert grid_info['basicFullWidth'] is True
+    assert all(149 <= w <= 221 for w in grid_info['comboWidths']), grid_info['comboWidths']
+    assert max(grid_info['comboWidths']) - min(grid_info['comboWidths']) <= 4, grid_info['comboWidths']
+    assert grid_info['overviewCols'][-1] == 'PACE'
+    assert grid_info['ffGroups'] == ['OFFENSE', 'DEFENSE']
+    assert grid_info['basicGroups'] == ['OFFENSE', 'DEFENSE']
+    assert grid_info['basicSubs'] == ['2PT%', '3PT%', 'Opp ST%', 'Opp BS%', 'Opp 2PT%', 'Opp 3PT%', 'ST%', 'BS%']
     assert grid_info['jerseyText'].startswith('#')
     assert grid_info['jerseyColor'] == 'rgb(100, 116, 139)'  # #64748b
     assert grid_info['nameColor'] == 'rgb(30, 41, 59)'  # #1e293b
@@ -466,7 +506,7 @@ def test_on_off_wowy_picker_2x2_grid_sorting_and_filter_switching(page, e2e_serv
             const emptyFlags = rows.map((r) => r.classList.contains('oo-wowy-empty-row'));
             const firstEmpty = emptyFlags.indexOf(true);
             const nonEmptyAfterEmpty = firstEmpty >= 0 && emptyFlags.slice(firstEmpty).some((v) => !v);
-            const orders = ['overview', 'ff', 'key', 'adv'].map((id) =>
+            const orders = ['overview', 'ff', 'adv', 'key', 'basic'].map((id) =>
                 [...document.querySelectorAll('#oo-wowy-card-' + id + ' tbody tr td:first-child')].map((td) => td.innerText.trim())
             );
             return { nonEmptyAfterEmpty, allSynced: orders.every((o) => JSON.stringify(o) === JSON.stringify(orders[0])) };
@@ -485,7 +525,8 @@ def test_on_off_wowy_picker_2x2_grid_sorting_and_filter_switching(page, e2e_serv
     page.wait_for_function(
         '''() => {
             const hint = document.getElementById('oo-wowy-hint');
-            return hint && getComputedStyle(hint).display === 'none';
+            return hint && getComputedStyle(hint).display === 'none'
+                && document.querySelectorAll('#oo-tab2-body .mantine-Skeleton-root').length === 0;
         }''',
         timeout=15000,
     )
@@ -555,7 +596,7 @@ def test_on_off_wowy_picker_2x2_grid_sorting_and_filter_switching(page, e2e_serv
     assert page.locator('.oo-wowy-pairs-badge').count() == 0
     assert page.locator('#oo-tab2-body [role="alert"]').count() == 0
 
-    # At 375px: 2x2 WOWY cards stack to 1 column; when viewport is narrower than two team columns,
+    # At 375px: 5 WOWY cards stack to 1 column and COMBINATION caps at <= 155px; when viewport is narrower than two team columns,
     # the 2-team popover stacks to 1 column using the wider team column's width
     _select_mantine_option(page, '#oo-opponent', f'vs {AWAY}')
     page.wait_for_function(
@@ -568,10 +609,12 @@ def test_on_off_wowy_picker_2x2_grid_sorting_and_filter_switching(page, e2e_serv
         '''() => {
             const c0 = document.getElementById('oo-wowy-card-overview').getBoundingClientRect();
             const c1 = document.getElementById('oo-wowy-card-ff').getBoundingClientRect();
-            return c1.top >= c0.bottom - 2;
+            const comboW = document.querySelector('#oo-wowy-card-basic tbody tr:first-child td.oo-wowy-combo-cell').getBoundingClientRect().width;
+            return { stacked: c1.top >= c0.bottom - 2, comboW };
         }'''
     )
-    assert narrow_stack is True
+    assert narrow_stack['stacked'] is True
+    assert narrow_stack['comboW'] <= 156, narrow_stack['comboW']
     # Narrow below two-column combined width -> collapses to 1 stacked column
     page.set_viewport_size({'width': 220, 'height': 812})
     page.wait_for_timeout(200)

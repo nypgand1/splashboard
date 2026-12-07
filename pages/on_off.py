@@ -39,7 +39,8 @@ from ui_kit import empty_state, error_alert, filter_control, icon
 dash.register_page(__name__, name='Splashboard TFB | On/Off', top_nav=True, path='/on-off')
 
 
-def _skeleton_card(title_width):
+def _skeleton_card(title_width, full_width=False):
+    card_cls = 'braves-card-wrapper oo-wowy-card-full' if full_width else 'braves-card-wrapper'
     return dmc.Paper(
         dmc.Stack(
             [
@@ -55,7 +56,7 @@ def _skeleton_card(title_width):
         radius='md',
         p='sm',
         shadow='xs',
-        className='braves-card-wrapper',
+        className=card_cls,
     )
 
 
@@ -65,9 +66,9 @@ def on_off_skeleton():
 
 
 def wowy_skeleton():
-    """2x2 card-shaped loading skeleton for WOWY pane."""
+    """5-card loading skeleton for WOWY pane (2x2 + full-width Basic)."""
     return dmc.SimpleGrid(
-        [_skeleton_card(140) for _ in range(4)],
+        [_skeleton_card(140) for _ in range(4)] + [_skeleton_card(140, full_width=True)],
         cols={'base': 1, 'lg': 2},
         spacing='12px',
         className='oo-wowy-grid',

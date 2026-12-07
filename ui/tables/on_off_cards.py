@@ -191,7 +191,7 @@ def _roster_card_paper(card_spec, rows, sort_state):
 
 
 def render_roster_on_off_view(meta, rows, sort_state=None):
-    """Render Tab 1 (Roster On/Off): subtitle, coverage, active-sort bar, and 7 stacked cards."""
+    """Render Tab 1 (Roster On/Off): subtitle, coverage, active-sort bar, and 9 stacked cards."""
     children = [
         dmc.Group(
             [
@@ -241,7 +241,7 @@ def _wowy_chip_stack(chips):
                 align='center',
             )
         )
-    return dmc.Stack(items, gap=3)
+    return dmc.Stack(items, gap=3, className='oo-wowy-combo-stack')
 
 
 def _wowy_card_paper(card_spec, wowy_rows, sort_state=None):
@@ -255,7 +255,7 @@ def _wowy_card_paper(card_spec, wowy_rows, sort_state=None):
                 [
                     stat_th(
                         'COMBINATION',
-                        'braves-th-single',
+                        'braves-th-single oo-wowy-combo-th',
                         column='combination',
                         card_id=card_id,
                         sort_state=sort_state,
@@ -280,7 +280,7 @@ def _wowy_card_paper(card_spec, wowy_rows, sort_state=None):
         top_cells = [
             stat_th(
                 'COMBINATION',
-                'braves-th-span',
+                'braves-th-span oo-wowy-combo-th',
                 span=2,
                 column='combination',
                 card_id=card_id,
@@ -336,14 +336,15 @@ def _wowy_card_paper(card_spec, wowy_rows, sort_state=None):
 
     table = dmc.Table(
         [
+            html.Colgroup([html.Col(className='oo-wowy-combo-col')]),
             dmc.TableThead(header_rows),
             dmc.TableTbody(body_rows),
         ],
         withTableBorder=False,
         withColumnBorders=False,
-        className='braves-clean-table',
-        style={'width': '100%'},
+        className='braves-clean-table oo-wowy-table',
     )
+    card_cls = 'braves-card-wrapper oo-wowy-card-full' if card_spec.get('full_width') else 'braves-card-wrapper'
     return dmc.Paper(
         [
             dmc.Text(
@@ -360,13 +361,13 @@ def _wowy_card_paper(card_spec, wowy_rows, sort_state=None):
         radius='md',
         p='sm',
         shadow='xs',
-        className='braves-card-wrapper',
+        className=card_cls,
         id=f'oo-wowy-card-{card_id}',
     )
 
 
 def render_wowy_view(meta, selected_values, wowy_rows, source_kind='fives', sort_state=None):
-    """Render Tab 2 (WOWY): coverage, polarity caption, active-sort bar, and 2x2 desktop grid."""
+    """Render Tab 2 (WOWY): coverage, polarity caption, active-sort bar, and 5-card desktop grid."""
     header_items = [
         dmc.Text(_coverage_text(meta), size='xs', fw=600, c='dimmed', className='oo-coverage'),
     ]

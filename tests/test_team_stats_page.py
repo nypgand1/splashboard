@@ -1018,7 +1018,14 @@ class TeamStatsShotChartTests(unittest.TestCase):
                 {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR', 'ok': True},
                 'aces', 'all', 'all', 'all', '1', 'PLG', 's', 'REGULAR',
             )
-        self.assertIsInstance(view, dmc.SimpleGrid)
+        self.assertIsInstance(view, dmc.Stack)
+        captions = [
+            node.children for node in _walk(view)
+            if isinstance(node, dmc.Text) and isinstance(node.children, str)
+            and 'unavailable' in node.children
+        ]
+        self.assertEqual(captions, ['1 of 2 games · 1 unavailable'])
+        grid = next(node for node in _walk(view) if isinstance(node, dmc.SimpleGrid))
         self.assertFalse(any(isinstance(node, dmc.SegmentedControl) for node in _walk(view)))
         self.assertFalse(any(isinstance(node, dmc.Select) for node in _walk(view)))
         names = [
@@ -1031,7 +1038,7 @@ class TeamStatsShotChartTests(unittest.TestCase):
         self.assertIn('100.0', _svg(images[0].src))
         self.assertIn('0.0', _svg(images[1].src))
         self.assertEqual(images[0].style.get('width'), '100%')
-        columns = [node for node in view.children if getattr(node, 'style', None)]
+        columns = [node for node in grid.children if getattr(node, 'style', None)]
         self.assertEqual(columns[0].style.get('maxWidth'), '380px')
 
     def test_named_opponent_uses_the_bare_name(self):

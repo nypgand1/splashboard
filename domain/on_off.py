@@ -42,7 +42,7 @@ METRIC_SPECS = {
         'polarity': 'higher', 'poss_side': 'both',
     },
     'pace': {
-        'key': 'pace', 'header': 'Pace', 'wowy_header': 'Pace',
+        'key': 'pace', 'header': 'PACE', 'wowy_header': 'PACE',
         'format_kind': 'rate1', 'split_mode': 'on_off_diff', 'side': 'both',
         'polarity': 'neutral', 'poss_side': 'both',
     },
@@ -117,12 +117,12 @@ METRIC_SPECS = {
         'polarity': 'higher', 'poss_side': 'own',
     },
     'opp_two_pct': {
-        'key': 'opp_two_pct', 'header': 'Opp 2PT%', 'wowy_header': '2PT%',
+        'key': 'opp_two_pct', 'header': 'Opp 2PT%', 'wowy_header': 'Opp 2PT%',
         'format_kind': 'prop3', 'split_mode': 'on_off_diff', 'side': 'opp',
         'polarity': 'lower', 'poss_side': 'opp',
     },
     'opp_three_pct': {
-        'key': 'opp_three_pct', 'header': 'Opp 3PT%', 'wowy_header': '3PT%',
+        'key': 'opp_three_pct', 'header': 'Opp 3PT%', 'wowy_header': 'Opp 3PT%',
         'format_kind': 'prop3', 'split_mode': 'on_off_diff', 'side': 'opp',
         'polarity': 'lower', 'poss_side': 'opp',
     },
@@ -186,6 +186,26 @@ METRIC_SPECS = {
         'format_kind': 'rate1', 'split_mode': 'on_off_diff', 'side': 'opp',
         'polarity': 'lower', 'poss_side': 'opp',
     },
+    'opp_st_pct': {
+        'key': 'opp_st_pct', 'header': 'Opp ST%', 'wowy_header': 'Opp ST%',
+        'format_kind': 'pct1', 'split_mode': 'on_off_diff', 'side': 'own',
+        'polarity': 'lower', 'poss_side': 'own',
+    },
+    'opp_bs_pct': {
+        'key': 'opp_bs_pct', 'header': 'Opp BS%', 'wowy_header': 'Opp BS%',
+        'format_kind': 'pct1', 'split_mode': 'on_off_diff', 'side': 'own',
+        'polarity': 'lower', 'poss_side': 'own',
+    },
+    'st_pct': {
+        'key': 'st_pct', 'header': 'ST%', 'wowy_header': 'ST%',
+        'format_kind': 'pct1', 'split_mode': 'on_off_diff', 'side': 'opp',
+        'polarity': 'higher', 'poss_side': 'opp',
+    },
+    'bs_pct': {
+        'key': 'bs_pct', 'header': 'BS%', 'wowy_header': 'BS%',
+        'format_kind': 'pct1', 'split_mode': 'on_off_diff', 'side': 'opp',
+        'polarity': 'higher', 'poss_side': 'opp',
+    },
 }
 
 ROSTER_CARD_SPECS = (
@@ -207,12 +227,12 @@ ROSTER_CARD_SPECS = (
     {
         'id': 'adv_off',
         'title': 'Advanced — Offense',
-        'metrics': ('two_pct', 'three_pct', 'as_to', 'ast_pct', 'three_pr', 'ts_pct'),
+        'metrics': ('as_to', 'ast_pct', 'three_pr', 'ts_pct'),
     },
     {
         'id': 'adv_def',
         'title': 'Advanced — Defense',
-        'metrics': ('opp_two_pct', 'opp_three_pct', 'opp_as_to', 'opp_ast_pct', 'opp_three_pr', 'opp_ts_pct'),
+        'metrics': ('opp_as_to', 'opp_ast_pct', 'opp_three_pr', 'opp_ts_pct'),
     },
     {
         'id': 'key_off',
@@ -223,6 +243,16 @@ ROSTER_CARD_SPECS = (
         'id': 'key_def',
         'title': 'Key Stats — Defense',
         'metrics': ('opp_pip_100', 'opp_scp_100', 'opp_fbp_100', 'opp_pot_100'),
+    },
+    {
+        'id': 'basic_off',
+        'title': 'Basic — Offense',
+        'metrics': ('two_pct', 'three_pct', 'opp_st_pct', 'opp_bs_pct'),
+    },
+    {
+        'id': 'basic_def',
+        'title': 'Basic — Defense',
+        'metrics': ('opp_two_pct', 'opp_three_pct', 'st_pct', 'bs_pct'),
     },
 )
 
@@ -238,17 +268,8 @@ WOWY_CARD_SPECS = (
         'title': 'Four Factors',
         'grouped': True,
         'groups': (
-            ('Offense', ('efg', 'to_pct', 'orb_pct', 'ft_r')),
-            ('Defense', ('opp_efg', 'opp_to_pct', 'opp_orb_pct', 'opp_ft_r')),
-        ),
-    },
-    {
-        'id': 'key',
-        'title': 'Key Stats /100',
-        'grouped': True,
-        'groups': (
-            ('Offense', ('pip_100', 'scp_100', 'fbp_100', 'pot_100')),
-            ('Defense', ('opp_pip_100', 'opp_scp_100', 'opp_fbp_100', 'opp_pot_100')),
+            ('OFFENSE', ('efg', 'to_pct', 'orb_pct', 'ft_r')),
+            ('DEFENSE', ('opp_efg', 'opp_to_pct', 'opp_orb_pct', 'opp_ft_r')),
         ),
     },
     {
@@ -256,8 +277,27 @@ WOWY_CARD_SPECS = (
         'title': 'Advanced',
         'grouped': True,
         'groups': (
-            ('Offense', ('two_pct', 'three_pct', 'as_to', 'ast_pct', 'three_pr', 'ts_pct')),
-            ('Defense', ('opp_two_pct', 'opp_three_pct', 'opp_as_to', 'opp_ast_pct', 'opp_three_pr', 'opp_ts_pct')),
+            ('OFFENSE', ('as_to', 'ast_pct', 'three_pr', 'ts_pct')),
+            ('DEFENSE', ('opp_as_to', 'opp_ast_pct', 'opp_three_pr', 'opp_ts_pct')),
+        ),
+    },
+    {
+        'id': 'key',
+        'title': 'Key Stats /100',
+        'grouped': True,
+        'groups': (
+            ('OFFENSE', ('pip_100', 'scp_100', 'fbp_100', 'pot_100')),
+            ('DEFENSE', ('opp_pip_100', 'opp_scp_100', 'opp_fbp_100', 'opp_pot_100')),
+        ),
+    },
+    {
+        'id': 'basic',
+        'title': 'Basic',
+        'grouped': True,
+        'full_width': True,
+        'groups': (
+            ('OFFENSE', ('two_pct', 'three_pct', 'opp_st_pct', 'opp_bs_pct')),
+            ('DEFENSE', ('opp_two_pct', 'opp_three_pct', 'st_pct', 'bs_pct')),
         ),
     },
 )
@@ -299,6 +339,8 @@ def _side_rates(stats, other_stats):
     tov = as_nonneg_int(stats.get('TOV'))
     orb = as_nonneg_int(stats.get('OR'))
     other_drb = as_nonneg_int(other_stats.get('DR'))
+    other_stl = as_nonneg_int(other_stats.get('STL'))
+    other_blk = as_nonneg_int(other_stats.get('BLK'))
     pip = as_nonneg_int(stats.get('PIP'))
     scp = as_nonneg_int(stats.get('SCP'))
     fbp = as_nonneg_int(stats.get('FBP'))
@@ -320,6 +362,8 @@ def _side_rates(stats, other_stats):
         'scp_100': rate_text(scp, poss, 1, scale=100),
         'fbp_100': rate_text(fbp, poss, 1, scale=100),
         'pot_100': rate_text(pot, poss, 1, scale=100),
+        'other_st_pct': rate_text(other_stl, poss, 1, scale=100, suffix='%'),
+        'other_bs_pct': rate_text(other_blk, two_a, 1, scale=100, suffix='%'),
     }
 
 
@@ -399,6 +443,10 @@ def bucket_rates(duration, own_counts, opp_counts, reg_minutes):
         'opp_scp_100': def_r['scp_100'],
         'opp_fbp_100': def_r['fbp_100'],
         'opp_pot_100': def_r['pot_100'],
+        'opp_st_pct': off_r['other_st_pct'],
+        'opp_bs_pct': off_r['other_bs_pct'],
+        'st_pct': def_r['other_st_pct'],
+        'bs_pct': def_r['other_bs_pct'],
     }
     values = {}
     for key, text in display.items():

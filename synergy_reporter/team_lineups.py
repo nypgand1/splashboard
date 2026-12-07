@@ -80,7 +80,10 @@ def _starters_for(org_id, game):
     pbp = game.get('pbp')
     if not home or not away or pbp is None:
         return None
-    summary = get_rotation_summary(org_id, game.get('fixture_id'), id(pbp)) or {}
+    confirmed = normalize_status(game.get('status')) == 'CONFIRMED'
+    summary = get_rotation_summary(
+        org_id, game.get('fixture_id'), id(pbp), allow_confirmed=confirmed,
+    ) or {}
     seeded = dict(summary.get('starters') or {})
     for team in (home, away):
         if seeded.get(team):
@@ -206,14 +209,18 @@ def summary_for(org_id, game):
 
 
 def _prepare(source):
-    load_fixture_facts(source)
+    load_fixture_facts(source, allow_confirmed_summary=True)
     org_id = source.get('org_id')
+    games = list(source.get('games') or [])
     prepared = []
-    for game in source.get('games') or []:
+    for game in games:
         summary = summary_for(org_id, game)
         if summary is None:
             continue
         prepared.append(summary)
+    if isinstance(source, dict):
+        source['_games_matched'] = len(games)
+        source['_walked_ok'] = len(prepared)
     return prepared
 
 

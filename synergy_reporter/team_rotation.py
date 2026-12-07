@@ -443,14 +443,17 @@ def _absorb_facts(org_id, fixture_id, roster_payload, stats_rows):
 
 
 def _ensure_summary(org_id, game, selected):
+    from synergy_inbounder.game_status import normalize_status
+
     pbp = game.get('pbp')
     home = game.get('home')
     away = game.get('away')
-    if pbp is None or getattr(pbp, 'empty', True) or not home or not away:
-        return None
     fixture_id = game.get('fixture_id')
-    pbp_id = id(pbp)
-    current = get_rotation_summary(org_id, fixture_id, pbp_id)
+    confirmed = normalize_status(game.get('status')) == 'CONFIRMED'
+    pbp_id = id(pbp) if pbp is not None else None
+    current = get_rotation_summary(
+        org_id, fixture_id, pbp_id, allow_confirmed=confirmed,
+    )
     selected = str(selected)
 
     def usable(payload):
@@ -459,6 +462,8 @@ def _ensure_summary(org_id, game, selected):
     if current and usable(current.get('payload')):
         return current
     if current and current.get('official_tried'):
+        return None
+    if pbp is None or getattr(pbp, 'empty', True) or not home or not away:
         return None
     facts = get_fixture_facts(org_id, fixture_id) or []
     if current is None:
@@ -474,18 +479,18 @@ def _ensure_summary(org_id, game, selected):
                 'starters': seeded,
                 'official_tried': False,
             }
-            set_rotation_summary(org_id, fixture_id, pbp_id, saved)
+            set_rotation_summary(org_id, fixture_id, pbp_id, saved, confirmed=confirmed)
             set_fixture_starters(org_id, fixture_id, seeded)
             return saved
         current = {'payload': payload, 'starters': seeded, 'official_tried': False}
     official = Parser.starter_dict_from_rows(facts) if facts else {}
     if not official:
         current['official_tried'] = True
-        set_rotation_summary(org_id, fixture_id, pbp_id, current)
+        set_rotation_summary(org_id, fixture_id, pbp_id, current, confirmed=confirmed)
         return None
     payload = _walk_payload(pbp, official, home, away)
     saved = {'payload': payload, 'starters': official, 'official_tried': True}
-    set_rotation_summary(org_id, fixture_id, pbp_id, saved)
+    set_rotation_summary(org_id, fixture_id, pbp_id, saved, confirmed=confirmed)
     if usable(payload):
         set_fixture_starters(org_id, fixture_id, official)
         return saved
@@ -516,10 +521,21 @@ def load_fixture_facts(
             org_id, game.get('fixture_id'), allow_confirmed=True,
         ) is not None
 
+    def _has_source(game):
+        pbp = game.get('pbp')
+        if pbp is not None and not getattr(pbp, 'empty', True):
+            return True
+        if normalize_status(game.get('status')) != 'CONFIRMED':
+            return False
+        fid = game.get('fixture_id')
+        return (
+            get_rotation_summary(org_id, fid, allow_confirmed=True) is not None
+            or get_lineup_summary(org_id, fid, allow_confirmed=True) is not None
+        )
+
     pending = [
         game for game in games
-        if game.get('pbp') is not None
-        and not getattr(game.get('pbp'), 'empty', True)
+        if _has_source(game)
         and not _skip_confirmed(game)
         and not is_fact_attempted(org_id, game.get('fixture_id'))
     ]
@@ -572,7 +588,7 @@ def season_aggregate(source, fetch_starters=None, fetch_roster=None, fetch_playe
             'summary': summary,
         })
     shirts = snapshot_all_shirts()
-    return aggregate_games(
+    result = aggregate_games(
         prepared,
         selected,
         source.get('opponent'),
@@ -580,3 +596,6 @@ def season_aggregate(source, fetch_starters=None, fetch_roster=None, fetch_playe
         source.get('id_table') or {},
         shirts,
     )
+    result['games_matched'] = len(games)
+    result['games_walked_ok'] = len(prepared)
+    return result
