@@ -5,7 +5,7 @@ import unittest
 import pandas as pd
 
 from domain.clocks import clock_sort_seconds, clock_to_seconds, minutes_to_mmss, sum_clocks
-from domain.ids import same_id, shirt_label, shirt_sort_key
+from domain.ids import player_sort_key, same_id, shirt_label, shirt_sort_key
 from domain.periods import (
     build_period_chips,
     chip_spec,
@@ -148,10 +148,15 @@ class FrameStoreLRUTests(unittest.TestCase):
         self.assertIsNone(get_lineup_summary('org-1', 'f1', id(pbp), allow_confirmed=True))
         self.assertIsNotNone(get_lineup_summary('org-1', 'c1', allow_confirmed=True))
 
-        # mark_stale & invalidate_piece purge even when frame is None, and clear _on_off_scopes.
+        # mark_stale & invalidate_piece purge only the affected org's _on_off_scopes.
+        set_on_off_scope(('org-2', 's1', 'REGULAR', 't', 'all', 'all', 'all'), 'stamp-2', {'ok': True})
         mark_stale('org-1', 'c1')
         self.assertIsNone(get_lineup_summary('org-1', 'c1', allow_confirmed=True))
         self.assertIsNone(get_on_off_scope(('org-1', 's1', 'REGULAR', 't', 'all', 'all', 'all')))
+        self.assertEqual(
+            get_on_off_scope(('org-2', 's1', 'REGULAR', 't', 'all', 'all', 'all')),
+            {'ok': True},
+        )
 
         # Re-insert unpinned CONFIRMED summary and verify invalidate_piece purges it.
         set_lineup_summary('org-1', 'c2', None, {'fives': {}, 'pairs': []}, confirmed=True)
@@ -246,7 +251,17 @@ class DomainLayerTests(unittest.TestCase):
         self.assertEqual(sum_clocks(['PT1M30S', 'PT2M30S']), 'PT4M0S')
         self.assertEqual(clock_sort_seconds('01:30'), 90.0)
         self.assertTrue(same_id('abc', 'abc'))
+        self.assertFalse(same_id(None, 'abc'))
+        self.assertFalse(same_id(float('nan'), float('nan')))
+        self.assertFalse(same_id(pd.NA, pd.NA))
         self.assertEqual(shirt_sort_key('00'), (0, 0, ''))
+        self.assertEqual(shirt_sort_key('   '), (2, 0, ''))
+        self.assertEqual(shirt_sort_key(''), (2, 0, ''))
+        self.assertEqual(shirt_sort_key(None), (2, 0, ''))
+        self.assertEqual(shirt_sort_key(' 7 '), (0, 7, ''))
+        self.assertEqual(shirt_sort_key(' 7A '), (1, 0, '7A'))
+        self.assertLess(player_sort_key('A.Chen'), player_sort_key('J.Lee'))
+        self.assertLess(player_sort_key('J.Lee'), player_sort_key('K.Lee'))
         self.assertEqual(
             shirt_label('p1', {'p1': 'Lin'}, {'p1': {'shirtNumber': '7'}}),
             '#7 Lin',
@@ -306,16 +321,20 @@ class DomainLayerTests(unittest.TestCase):
         import ast
         from pathlib import Path
 
-        tree = ast.parse(Path('domain/on_off.py').read_text(encoding='utf-8'))
-        imported = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imported.add(alias.name.split('.')[0])
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module.split('.')[0])
-        forbidden = {'dash', 'dash_mantine_components', 'dash_ag_grid', 'requests', 'urllib', 'httpx', 'flask', 'starlette'}
-        self.assertEqual(imported & forbidden, set())
+        for path in ('domain/on_off.py', 'domain/ids.py'):
+            tree = ast.parse(Path(path).read_text(encoding='utf-8'))
+            imported = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported.add(alias.name.split('.')[0])
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported.add(node.module.split('.')[0])
+            forbidden = {
+                'dash', 'dash_mantine_components', 'dash_ag_grid',
+                'pandas', 'requests', 'urllib', 'httpx', 'flask', 'starlette',
+            }
+            self.assertEqual(imported & forbidden, set(), msg=path)
 
 
 class UiLayerTests(unittest.TestCase):

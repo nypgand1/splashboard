@@ -100,7 +100,11 @@ class AuthGateTests(unittest.TestCase):
                     self.assertEqual(resp.json(), {'error': 'auth'})
                     self.assertEqual(resp.headers.get('cache-control'), 'no-store')
 
-            post_resp = client.post('/_dash-update-component', json={})
+            post_resp = client.post(
+                '/_dash-update-component',
+                json={},
+                headers={'Origin': self.base_url},
+            )
             self.assertEqual(post_resp.status_code, 401)
             self.assertEqual(post_resp.json(), {'error': 'auth'})
             self.assertEqual(post_resp.headers.get('cache-control'), 'no-store')
@@ -177,7 +181,7 @@ class AuthGateTests(unittest.TestCase):
     def test_unauthenticated_websocket_closes_with_4401(self):
         with TestClient(app.server, base_url=self.base_url) as client:
             with self.assertRaises(WebSocketDisconnect) as ctx:
-                with client.websocket_connect('/_dash-ws-callback'):
+                with client.websocket_connect('/_dash-ws-callback', headers={'Origin': self.base_url}):
                     pass
             self.assertEqual(ctx.exception.code, 4401)
 
@@ -195,7 +199,7 @@ class AuthGateTests(unittest.TestCase):
                 self.assertEqual(resp.json(), {'error': 'unavailable'})
 
                 with self.assertRaises(WebSocketDisconnect) as ctx:
-                    with client.websocket_connect('/_dash-ws-callback'):
+                    with client.websocket_connect('/_dash-ws-callback', headers={'Origin': self.base_url}):
                         pass
                 self.assertEqual(ctx.exception.code, 4503)
 
@@ -224,6 +228,15 @@ class AuthGateTests(unittest.TestCase):
             )
             self.assertEqual(bad_fetch.status_code, 403)
             self.assertEqual(bad_fetch.json(), {'error': 'forbidden'})
+
+            missing_headers = client.post('/_dash-update-component', json={})
+            self.assertEqual(missing_headers.status_code, 403)
+            self.assertEqual(missing_headers.json(), {'error': 'forbidden'})
+
+            with self.assertRaises(WebSocketDisconnect) as ws_missing:
+                with client.websocket_connect('/_dash-ws-callback'):
+                    pass
+            self.assertEqual(ws_missing.exception.code, 4403)
 
             with self.assertRaises(WebSocketDisconnect) as ws_ctx:
                 with client.websocket_connect(

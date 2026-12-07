@@ -66,19 +66,11 @@ def _lineup_controls():
 def _lineup_wrap(hidden=True):
     style = {'display': 'none'} if hidden else {}
     pane = html.Div(id='pane-lineup', children=loading_skeleton('table'))
-    if os.environ.get('SPLASHBOARD_E2E'):
-        body = pane
-    else:
-        body = dcc.Loading(
-            delay_show=1000,
-            custom_spinner=loading_skeleton('table'),
-            children=pane,
-        )
     return html.Div(
         [
             html.Div(id='lineup-last-update', children=_last_update_span()),
             _lineup_controls(),
-            body,
+            pane,
         ],
         id='wrap-lineup',
         style=style,

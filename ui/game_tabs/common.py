@@ -81,13 +81,7 @@ def _error_view(payload=None):
 def _pane(wrap_id, pane_id, kind, hidden=False):
     body = html.Div(id=pane_id, children=loading_skeleton(kind))
     style = {'display': 'none'} if hidden else {}
-    if os.environ.get('SPLASHBOARD_E2E'):
-        return html.Div(body, id=wrap_id, style=style)
-    return html.Div(
-        dcc.Loading(custom_spinner=loading_skeleton(kind), children=body),
-        id=wrap_id,
-        style=style,
-    )
+    return html.Div(body, id=wrap_id, style=style)
 
 
 def _pbp_split_text(pbp_store):

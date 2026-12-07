@@ -1,6 +1,9 @@
 .env
 .auth/
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 docs/api_reference/
 scratch/
 .codebase-memory/

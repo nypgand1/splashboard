@@ -27,6 +27,8 @@ def live_route(url):
     path = (url or '').split('?', 1)[0]
     if not path.endswith('/live'):
         return None
+    if path.endswith('/summary/live'):
+        return 'summary'
     if path.endswith('/playbyplay/live'):
         return 'pbp'
     if '/for/person/' in path and path.endswith('/periods/live'):
@@ -58,6 +60,7 @@ class LiveBudget:
         self._last_bundle = {}
         self._last_fetch = {}
         self._cooldown_until = {}
+        self._summary_cooldown_until = {}
         self._holds = {}
 
     def clear(self):
@@ -67,6 +70,7 @@ class LiveBudget:
             self._last_bundle.clear()
             self._last_fetch.clear()
             self._cooldown_until.clear()
+            self._summary_cooldown_until.clear()
             self._holds.clear()
 
     def forget(self, org, game_id):
@@ -105,7 +109,10 @@ class LiveBudget:
     def try_spend(self, org, route, now=None):
         with self._lock:
             moment = time.monotonic() if now is None else now
-            if self._cooling(org, moment):
+            if route == 'summary':
+                if moment < self._summary_cooldown_until.get(org, 0.0):
+                    return False
+            elif self._cooling(org, moment):
                 return False
             if self._count(org, route, moment) >= LIVE_ROUTE_LIMIT:
                 return False
@@ -121,14 +128,15 @@ class LiveBudget:
             if stamps:
                 stamps.pop()
 
-    def note_429(self, org, retry_after, now=None):
+    def note_429(self, org, retry_after, now=None, route=None):
         with self._lock:
             moment = time.monotonic() if now is None else now
             pause = parse_retry_after(retry_after)
             until = moment + pause
-            current = self._cooldown_until.get(org, 0.0)
+            target = self._summary_cooldown_until if route == 'summary' else self._cooldown_until
+            current = target.get(org, 0.0)
             if until > current:
-                self._cooldown_until[org] = until
+                target[org] = until
 
     def _note_poll(self, org, game_id, now):
         polls = self._polls.setdefault(org, {})

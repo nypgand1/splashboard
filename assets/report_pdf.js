@@ -1065,8 +1065,12 @@
         return Promise.race([raster, timed]).then(function (dataUrl) {
             if (dataUrl) {
                 pdf.addImage(dataUrl, 'PNG', box.x, box.y, box.w, Math.min(box.h, A4_HEIGHT_MM - box.y));
+            } else {
+                state.skippedShotCharts = (state.skippedShotCharts || 0) + 1;
+                console.warn('shot chart image timed out and was skipped');
             }
         }).catch(function (err) {
+            state.skippedShotCharts = (state.skippedShotCharts || 0) + 1;
             console.warn('shot chart image skipped', err);
         });
     }
@@ -1194,6 +1198,7 @@
             registerReportFont(pdf);
             state.pdfMeasurer = pdf;
             state.pdfHeaderPxCache = {};
+            state.skippedShotCharts = 0;
             if (R.PAIR_WIDTHS && R.syncPairColumnWidths) {
                 R.PAIR_WIDTHS.forEach(R.syncPairColumnWidths);
             }
@@ -1219,6 +1224,12 @@
                 var nameEl = document.getElementById('report-pdf-filename');
                 var filename = (nameEl && (nameEl.textContent || '').trim()) || 'splashboard-report.pdf';
                 pdf.save(filename);
+                if (state.skippedShotCharts > 0 && typeof R.askAlert === 'function') {
+                    R.askAlert(
+                        'PDF exported, but ' + state.skippedShotCharts
+                        + ' shot chart(s) timed out and were skipped.'
+                    );
+                }
             });
         }).catch(function (err) {
             console.warn('PDF export failed, using print()', err && (err.message || String(err)));

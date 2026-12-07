@@ -484,6 +484,75 @@ tr.braves-summary-end > td {
     }
 }
 
+.braves-clean-table.oo-roster-table {
+    --oo-jersey-w: 42px;
+    border-collapse: separate;
+    border-spacing: 0;
+}
+
+.braves-clean-table.oo-roster-table col.oo-col-jersey-col {
+    width: var(--oo-jersey-w);
+}
+
+.braves-clean-table.oo-roster-table th.oo-col-jersey,
+.braves-clean-table.oo-roster-table td.oo-col-jersey {
+    width: var(--oo-jersey-w);
+    min-width: var(--oo-jersey-w);
+    max-width: var(--oo-jersey-w);
+    padding-inline: 4px;
+    overflow: hidden;
+    box-sizing: border-box;
+}
+
+.braves-clean-table.oo-roster-table thead tr:first-child > th:nth-child(2) {
+    position: sticky;
+    left: var(--oo-jersey-w);
+    z-index: 3;
+    background-color: #f8fafc;
+    min-width: 95px;
+    box-sizing: border-box;
+}
+
+.braves-clean-table.oo-roster-table thead tr:first-child > th:nth-child(2).is-header-stuck {
+    position: sticky;
+    left: var(--oo-jersey-w);
+    z-index: 6;
+    background-color: #f8fafc;
+}
+
+.braves-clean-table.oo-roster-table tbody td:nth-child(2) {
+    position: sticky;
+    left: var(--oo-jersey-w);
+    z-index: 2;
+    background-color: #ffffff;
+    min-width: 95px;
+    box-sizing: border-box;
+}
+
+.braves-clean-table.oo-roster-table tbody td:nth-child(2).braves-group-end {
+    border-right: 0;
+    box-shadow: inset -1px 0 0 #cbd5e1;
+}
+
+.braves-clean-table.oo-roster-table tbody tr.braves-clean-row:hover td:first-child,
+.braves-clean-table.oo-roster-table tbody tr.braves-clean-row:hover td:nth-child(2) {
+    background-color: var(--row-hover) !important;
+}
+
+@media (max-width: 768px) {
+    .braves-clean-table.oo-roster-table td.oo-col-player > span {
+        display: inline-block;
+        max-width: 100px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        vertical-align: middle;
+    }
+}
+
+.oo-wowy-grid {
+    align-items: start;
+}
+
 .braves-clean-table td.oo-wowy-combo-cell {
     white-space: normal;
     vertical-align: middle;
@@ -494,6 +563,18 @@ tr.braves-summary-end > td {
         max-width: 160px;
     }
     .braves-clean-table td.oo-wowy-combo-cell .oo-wowy-player-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+    }
+}
+
+@media (min-width: 1200px) and (max-width: 1440px) {
+    .oo-wowy-grid .braves-clean-table td.oo-wowy-combo-cell {
+        max-width: 160px;
+    }
+    .oo-wowy-grid .braves-clean-table td.oo-wowy-combo-cell .oo-wowy-player-name {
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;

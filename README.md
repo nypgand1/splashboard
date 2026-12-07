@@ -1,6 +1,6 @@
 # Splashboard
 
-A game dashboard for Taipei Fubon Braves. It reads Sportradar DataCore / Synergy basketball REST API for PLG (`b1vqz`) and EASL (`b1e0z`), lists the selected league and season on Home (`/`), aggregates season statistics on Team Stats (`/team-stats`), shows Box Score, Rotation, Shot Chart, Lineup Stats, Matchups, Play-By-Play, and Report on the Game page (`/game/<league>/<game_id>`), and manages access on Admin (`/admin`).
+A game dashboard for Taipei Fubon Braves. It reads Sportradar DataCore / Synergy basketball REST API for PLG (`b1vqz`) and EASL (`b1e0z`), lists the selected league and season on Home (`/`), aggregates season statistics on Team Stats (`/team-stats`), computes roster On/Off and WOWY splits on On/Off (`/on-off`), shows Box Score, Rotation, Shot Chart, Lineup Stats, Matchups, Play-By-Play, and Report on the Game page (`/game/<league>/<game_id>`), and manages access on Admin (`/admin`).
 
 ## Requirements
 
@@ -38,7 +38,7 @@ python3 -m playwright install chromium
 python3 -m pytest tests/e2e -q
 ```
 
-Smoke drives a local app with fixtures. It does not call live Synergy. `tests/e2e` covers Home, Team Stats, Game, Auth, and Report (first-paint, delete page, reorder, notes, PDF, sticky). When Report PDF or font code changes, also run the PDF text-extraction check: `python3 -m pytest tests/e2e -q -m pdf_text -o addopts='-q --tb=short'`.
+Smoke drives a local app with fixtures. It does not call live Synergy. `tests/e2e` covers Home, Team Stats, On/Off & WOWY, Game, Auth, and Report (first-paint, delete page, reorder, notes, PDF, sticky). When Report PDF or font code changes, also run the PDF text-extraction check: `python3 -m pytest tests/e2e -q -m pdf_text -o addopts='-q --tb=short'`.
 
 ## Environment variables
 
@@ -55,7 +55,6 @@ Smoke drives a local app with fixtures. It does not call live Synergy. `tests/e2
 | `AUTH_BOOTSTRAP_ADMINS` | Comma-separated extra permanent admins |
 | `PUBLIC_BASE_URL` | `http://localhost:8050` locally, `https://splashboard.fly.dev` on Fly |
 | `AUTH_DB_PATH` | Optional SQLite path; default off Fly is `.auth/auth.db` (must be `/data/auth.db` on Fly) |
-| `SPLASHBOARD_E2E` | Set by the Playwright harness to omit `dcc.Loading` wrappers around Game panes during browser tests |
 
 Hosts, organization ids, and both season tables live in `synergy_inbounder/settings.py`. They are committed in git. Do **not** put credentials in `fly.toml` `[env]`.
 
@@ -72,7 +71,7 @@ fly secrets set \
 fly deploy
 ```
 
-Set secrets before the first deploy. Subsequent `fly deploy` runs preserve existing secrets. On Fly, the `splashboard_auth` 1 GB volume must be mounted at `/data` (resolving `AUTH_DB_PATH` to `/data/auth.db`) and `fly.toml` uses `strategy = "immediate"` because the volume attaches to a single machine (see [Authentication](docs/spec.md#authentication)).
+Set secrets before the first deploy. Subsequent `fly deploy` runs preserve existing secrets. On Fly, the `splashboard_auth` 1 GB volume must be mounted at `/data` (resolving `AUTH_DB_PATH` to `/data/auth.db`), `fly.toml` uses `strategy = "immediate"` (single machine) with `min_machines_running = 0` (`auto_stop`) and `--workers 1`, and FastAPI compresses responses (`GZipMiddleware`, `minimum_size=1000`). See [Authentication](docs/spec.md#authentication).
 
 Dash links each file in `assets/` with `?m=` set to a content hash (`asset_url.py`), not the file mtime. The Paketo buildpack freezes mtimes at 1980-01-01, so an mtime query never changes and a mobile browser would keep previous CSS and JS.
 
@@ -81,7 +80,7 @@ Dash links each file in `assets/` with `?m=` set to a content hash (`asset_url.p
 - `inbound/` & `synergy_inbounder/`: Synergy HTTP client, parallel wave runner, repository facades (`inbound/repository.py`), priority publisher (`synergy_inbounder/publisher.py`), and 3-module cache (`inbound/cache/catalog_cache.py`, `inbound/cache/frame_store.py`, `inbound/cache/live_cache.py`) with `SingleflightGroup` (`inbound/cache/singleflight.py`).
 - `domain/`: Pure basketball calculation and domain rules (`clocks.py`, `periods.py`, `rates.py`, `ids.py`, `lineups.py`, `schedule_filters.py`, `shot_zones.py`). `synergy_reporter/` orchestrates post-game reports, rotation timelines, and season aggregations over `domain/`.
 - `ui/`: Design tokens (`ui/tokens.py`), shared DMC components (`ui/components.py`), shared 4-card DMC and AG Grid table builders (`ui/tables/stat_cards.py`, `ui/tables/ag_grid.py`), Plotly/SVG chart renderers (`ui/charts/rotation_fig.py`, `ui/charts/shot_svg.py`), and Game tab controllers (`ui/game_tabs/`).
-- `pages/`: Dash `use_pages` route entrypoints (`pages/home.py`, `pages/game.py`, `pages/team_stats.py`, `pages/admin.py`).
+- `pages/`: Dash `use_pages` route entrypoints (`pages/home.py`, `pages/game.py`, `pages/team_stats.py`, `pages/on_off.py`, `pages/admin.py`).
 - `auth/`: Login policy, SQLite allowlist, Google OIDC, and the ASGI gate. It does not import `domain/`, `inbound/`, `synergy_inbounder/`, `synergy_reporter/`, or `pages/`.
 
 Documentation map: [Product spec](docs/spec.md) · [Synergy contract](docs/synergy.md) · [Domain glossary](CONTEXT.md) · [Agent entry](AGENTS.md).

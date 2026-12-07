@@ -9,8 +9,6 @@ if str(ROOT) not in sys.path:
 
 
 def apply_patches():
-    os.environ['SPLASHBOARD_E2E'] = '1'
-
     from tests.e2e.fixtures import FakeReport, id_table, season_df, status_for
     from synergy_inbounder import communicator, parser, runtime_cache
 
@@ -144,7 +142,27 @@ def apply_patches():
     ]
 
     def _roster_payload(fixture_id):
-        if str(fixture_id) == FINISHED_2_ID:
+        fid = str(fixture_id)
+        if fid.startswith('easl-'):
+            opp_id = 'easl-eastern' if fid == 'easl-eastern' else 'easl-away'
+            rows = []
+            for idx in range(1, 7):
+                rows.append({
+                    'personId': f'ep-h{idx}',
+                    'entityId': 'easl-home',
+                    'starter': idx <= 5,
+                    'participated': True,
+                    'bib': str(idx),
+                })
+                rows.append({
+                    'personId': f'ep-a{idx}',
+                    'entityId': opp_id,
+                    'starter': idx <= 5,
+                    'participated': True,
+                    'bib': str(10 + idx),
+                })
+            return {'data': rows}
+        if fid == FINISHED_2_ID:
             home_starters = {'p-h2', 'p-h3', 'p-h4', 'p-h5', 'p-h6'}
         else:
             home_starters = {'p-home', 'p-h2', 'p-h3', 'p-h4', 'p-h5'}
@@ -155,7 +173,7 @@ def apply_patches():
                 'personId': pid,
                 'entityId': HOME_ID,
                 'starter': pid in home_starters,
-                'participated': (str(fixture_id) != FINISHED_2_ID) or (pid != 'p-home'),
+                'participated': (fid != FINISHED_2_ID) or (pid != 'p-home'),
                 'bib': num,
             })
         for pid, num in _away_all:
@@ -169,7 +187,20 @@ def apply_patches():
         return {'data': rows}
 
     def _pbp_for(fixture_id):
-        if str(fixture_id) == FINISHED_2_ID:
+        fid = str(fixture_id)
+        if fid.startswith('easl-'):
+            opp_id = 'easl-eastern' if fid == 'easl-eastern' else 'easl-away'
+            return {
+                'data': [
+                    {'periodId': 1, 'clock': 'PT10M00S', 'eventType': 'period', 'subType': 'start', 'entityId': None, 'personId': None, 'success': 0, 'options': None},
+                    {'periodId': 1, 'clock': 'PT08M00S', 'eventType': '2pt', 'subType': 'jump', 'entityId': 'easl-home', 'personId': 'ep-h1', 'success': 1, 'options': None},
+                    {'periodId': 1, 'clock': 'PT05M00S', 'eventType': 'substitution', 'subType': 'out', 'entityId': 'easl-home', 'personId': 'ep-h1', 'success': 0, 'options': None},
+                    {'periodId': 1, 'clock': 'PT05M00S', 'eventType': 'substitution', 'subType': 'in', 'entityId': 'easl-home', 'personId': 'ep-h6', 'success': 0, 'options': None},
+                    {'periodId': 1, 'clock': 'PT03M00S', 'eventType': '3pt', 'subType': 'jump', 'entityId': opp_id, 'personId': 'ep-a1', 'success': 1, 'options': None},
+                    {'periodId': 1, 'clock': 'PT00M00S', 'eventType': 'period', 'subType': 'end', 'entityId': None, 'personId': None, 'success': 0, 'options': None},
+                ],
+            }
+        if fid == FINISHED_2_ID:
             # Game 2: p-home does NOT play; p-h2..p-h6 play full 12:00, away subs p-a6 for p-away at 6:00
             return {
                 'data': [

@@ -243,13 +243,14 @@ def cached_fixture_status(organization_id, game_id):
 
 
 def cached_regulation_minutes(organization_id, game_id):
-    """Season-id minutes when that season list is already cached, else 48."""
-    from synergy_inbounder.settings import regulation_minutes
+    """Season-id minutes when that season list is already cached, else org default (40 EASL, 48 PLG)."""
+    from synergy_inbounder.settings import SYNERGY_EASL_ORGANIZATION_ID, regulation_minutes
+    fallback = 40 if str(organization_id or '') == str(SYNERGY_EASL_ORGANIZATION_ID) else 48
     season_id, row = _cached_fixture_match(organization_id, game_id)
     if row is None:
-        return 48
+        return fallback
     minutes = regulation_minutes(season_id)
-    return minutes if minutes else 48
+    return minutes if minutes else fallback
 
 
 def get_cached_report(game_id, organization_id=None, pin=None):

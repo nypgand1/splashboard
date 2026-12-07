@@ -14,8 +14,8 @@ Product behavior is in [docs/spec.md](spec.md). Related docs: [Domain Glossary](
 Organization ids and both season tables live in `synergy_inbounder/settings.py`.
 
 - PLG is `b1vqz`. `SYNERGY_SEASON_ID` is the `2026-27` season. Game status lookup searches the PLG default season first, then the rest of that table.
-- EASL is `b1e0z`. `EASL_SEASON_ID` is the `2026-27` season. Champions Week 2023 is excluded from the regular-season table. Home does not call a seasons catalog. Game status lookup searches the EASL default season first, then the rest of that table.
-- There is no cross-organization fallback.
+- EASL is `b1e0z`. `EASL_SEASON_ID` is the `2026-27` season. Champions Week 2023 is excluded from the regular-season table. Season ids and regulation minutes are maintained in `synergy_inbounder/settings.py` (rather than fetching a seasons catalog on Home) as an intentional low-complexity choice for a two-league dashboard. Game status lookup searches the EASL default season first, then the rest of that table.
+- There is no cross-organization fallback. When a game is not found in a cached season table, `cached_regulation_minutes` falls back to `40` for EASL and `48` for PLG.
 
 ## Token
 
@@ -42,21 +42,27 @@ Finished-game detection is in [Fixture status buckets](spec.md#fixture-status-bu
 | season fixtures | always official | same |
 | fixture live summary | — | `.../fixtures/{fixtureId}/summary/live` |
 
-Documented `/live` routes enforce a **2 requests per minute** rate limit per route. PLG and EASL have separate budgets. One live bundle is one generation of the five `LIVE_ROUTES`: `playbyplay/live`, team stats `/live`, team period stats `/live`, player stats `/live`, and player period stats `/live`. `summary/live` is not in that bundle: `live_route()` classifies it as `live`, so it has its own 2-per-minute counter, `acquire()` does not reserve it, `in_hold(org, route)` does not exempt it while a Game live bundle is in flight, and `drop_cached_live_urls` leaves `summary/live` intact. A 429 on `summary/live` still pauses every live route for that organization.
+Documented `/live` routes enforce a **2 requests per minute** rate limit per route. PLG and EASL have separate budgets. One live bundle is one generation of the five `LIVE_ROUTES`: `playbyplay/live`, team stats `/live`, team period stats `/live`, player stats `/live`, and player period stats `/live`. `summary/live` is not in that bundle: `live_route()` classifies it as `summary`, so it has its own 2-per-minute counter and isolated 429 cooldown (`_summary_cooldown_until`), `acquire()` does not reserve it, `in_hold(org, route)` does not exempt it while a Game live bundle is in flight, and `drop_cached_live_urls` leaves `summary/live` intact. A 429 on `summary/live` pauses only `summary` and does not pause the five live Game routes.
+
+### Pagination & soft-deleted events
+
+- DataCore REST caps `limit` at **1000** rows per response and returns `links.next` when more rows exist.
+- All list endpoints (`playbyplay`, `playbyplay/live`, season fixtures, season team totals/periods, player totals/periods, fixture roster, and org `persons`/`entities`/`venues`) paginate through `Communicator._paged_payload` or `_paged_rows` with `limit <= 1000`, following `links.next` (or `offset` + `meta.count`) up to a 25-page safety cap (`MAX_DATACORE_PAGES = 25`).
+- Play-by-play parsing (`Parser._pbp_df_from_json`) filters out rows whose `status` is `deleted` before downstream possession, lineup, rotation, and shot-chart walks.
 
 Home calls `summary/live` only for `IN_PROGRESS` fixtures visible under the active league, Show, Game Type, and Team filters, ordered least-recently-attempted first (breaking ties by earliest `startTimeLocal`) and coalesced per `(org_id, fixture_id)` via `SingleflightGroup` so three or more simultaneous live games rotate instead of starving later ones; budget- or 429-rejected attempts do not advance a fixture's attempt timestamp. It reads `status.periodId` and `clock.main`, ignores `clock.running`, and does not call `acquire()`. A remembered clock is dropped only when the rows being rendered list that fixture with a non-`IN_PROGRESS` status; fixtures absent from those rows (another season or filter) keep their clocks. When the local window is full, the rest of that list is not sent. The game banner does not call this route; it uses the play-by-play already loaded for that game.
 
 ## Response envelope
 
 - Success: JSON has `data`.
-- HTTP 5xx, or 200 without `data`: treat as an error. Callbacks must not raise unhandled; UI renders the page's English error copy defined in [Scope](spec.md#scope) (`Failed to load this view. Please try again later.` on Game/Team Stats; `Failed to load games. Please try again later.` on Home).
+- HTTP 5xx, or 200 without `data`: treat as an error. Callbacks must not raise unhandled; UI renders the page's English error copy defined in [Scope](spec.md#scope) (`Failed to load this view. Please try again later.` on Game/Team Stats/On/Off; `Failed to load games. Please try again later.` on Home).
 - `payload_from_response` is the entry point for that rule.
 
 ## Roster and jersey
 
 - Fixture roster `bib` wins over player-stats `shirtNumber`.
 - Starters come from the fixture roster (fall back to stats when roster is missing).
-- `participated` comes from stats. Roster-only rows default to participated.
+- `participated` comes from player stats. In `Parser._merge_roster`, roster-only rows with no entry in a non-empty stats payload default to `false` (DNP); when the stats payload is empty (pre-tipoff or stats fetch failure), roster rows default to `true`.
 
 ## periodId
 
@@ -68,9 +74,16 @@ Home calls `summary/live` only for `IN_PROGRESS` fixtures visible under the acti
 
 ## Rate limits, caching, and scheduler
 
-### Cache layers and TTLs
+### Cache layers, data abstractions, and TTLs
 
-Process-local caches live in RAM; HTTP response caching (`requests_cache`) uses an ephemeral local SQLite file (`synergy_communicator_cache.sqlite`) on container disk (no Fly volume). A Fly `auto_stop` wake starts a cold process (empty memos, drawer, watches, and live budget); treat container-disk cache files as ephemeral and do not rely on them surviving a Fly stop/start. Parallel HTTP waves (`run_wave`) share one `Session` capped at `MAX_WAVE_WORKERS = 12` workers and pooled connections.
+Core process-local abstractions referenced by the app:
+- **`id table`**: Per-org dictionary merging `persons` (`personId -> name`), `entities` (`entityId -> nameFullLocal`), and `venues` (`venueId -> name`).
+- **`shirt map`**: Process map `team_id -> {person_id -> bib}` preferring fixture roster `bib` over player-stats `shirtNumber`.
+- **`FixtureFrame` (`frame_store`)**: Per-fixture container holding parsed `playbyplay_df`, `team_df`, `periods_df`, `roster`, `starters`, and piece timestamps. Unpinned `CONFIRMED` raw `playbyplay_df` frames are capped by `RAW_PBP_LRU_LIMIT = 24` in RAM (preserving open-game and Home hotspot pins as well as compact summaries).
+- **`PostGameReport`**: Single-game domain facade assembled from the 7-call game bundle (`playbyplay`, team totals, team periods, player totals, player periods, fixture roster, plus org `id table`).
+- **Game drawer (`_game_snaps`, `read_game_drawer`)**: In-memory publisher map holding serialized JSON payloads for the 6 Game Dash stores (`bs`, `pbp`, `lineup`, `matchup`, `rotation`, `info`) plus fingerprint.
+
+Process-local caches live in RAM; HTTP response caching (`requests_cache`) uses an ephemeral local SQLite file (`synergy_communicator_cache.sqlite`) on container disk with `wal=True`, `busy_timeout=5000`, and `timeout=30.0` (no Fly volume). A Fly `auto_stop` wake starts a cold process (empty memos, drawer, watches, and live budget); treat container-disk cache files as ephemeral and do not rely on them surviving a Fly stop/start. Parallel HTTP waves (`run_wave`) allocate one isolated `requests.Session` per worker thread (capped at `MAX_WAVE_WORKERS = 12`, closed on wave exit).
 
 | Resource | Layer(s) | TTL / Retention | Invalidation & Notes |
 |---|---|---|---|
@@ -106,7 +119,7 @@ Game and Team Stats polling callbacks (`read_game_drawer`, `read_team_stats_draw
 - **P3**: Cross-page Team Stats incremental season warmup, enqueued by both Home (initial/league/season) and Team Stats (`team_stats_payload` on scope/game-type loads): season bundle totals + periods, then play-by-play in batches of 4, then fixture facts and rotation/lineup summaries in batches of 4.
 - **`/on-off` isolation & auth fail-closed**: `/on-off` does not enqueue P1 watched-season polling or P3 background warmup. It calls `schedule_chrome(..., pin=False, honor_ttl=True)` (honoring the 30s `SHORT_CACHE_SECONDS` TTL without evicting another season's pinned frames), `rotation_games(..., allow_confirmed_summary=True)` (skipping unused totals/periods, skipping PBP downloads for `CONFIRMED` games with warm lineup summaries, and calling `pin_season()` only when raw PBP frames are downloaded), and `load_fixture_facts(..., allow_confirmed_summary=True)`. Existing Rotation and Shot Chart callers keep `allow_confirmed_summary=False`. Both `team_season._download_pbp()` and `team_rotation.load_fixture_facts._one()` re-raise `SynergyAuthError` so 401/403 responses always fail closed.
 
-A watch drops after 70 seconds without a note. The same key does not start a second job while one is running.
+- A watch drops after 70 seconds without a note. The same key does not start a second job while one is running. After a watched game completes its first attempt (`last_run` set), `game_pending()` returns `False` even if no snapshot was stored (preventing perpetual 2-second polling on permanent 404/upstream errors). Browser tabs also disable `home-interval`, `ts-interval`, and `interval-component` while `document.hidden` is `true` (`assets/visibility_pause.js`).
 
 ## Diagnostics: player minutes log
 

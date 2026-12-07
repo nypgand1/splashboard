@@ -497,10 +497,11 @@ dialog::backdrop {
         flex-shrink: 0 !important;
         white-space: nowrap !important;
     }
-    /* 16px computed size stops iOS Safari from zooming a focused Select or MultiSelect. */
+    /* 16px computed size stops iOS Safari from zooming a focused Select or WOWY picker. */
     .mantine-Select-input,
     .mantine-MultiSelect-input,
-    .mantine-MultiSelect-inputField {
+    .mantine-MultiSelect-inputField,
+    .oo-wowy-trigger {
         font-size: max(1rem, 1em) !important;
     }
     .select-sizer-probe {
@@ -796,11 +797,159 @@ a.home-schedule-row {
     color: #64748b;
 }
 
-.oo-wowy-player-name {
+.oo-wowy-jersey {
     font-size: 12px;
     font-weight: 600;
+    color: #64748b;
+    line-height: 1.25;
+    flex-shrink: 0;
+}
+
+.oo-wowy-player-name {
+    font-size: 12px;
+    font-weight: 700;
     color: var(--text-main);
     line-height: 1.25;
+}
+
+.oo-wowy-picker-wrap {
+    max-width: 100%;
+    min-width: 0;
+}
+
+.oo-wowy-trigger {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 30px;
+    padding: 3px 8px;
+    box-sizing: border-box;
+    border: 1px solid #ced4da;
+    border-radius: 4px;
+    background-color: #ffffff;
+    color: var(--text-main);
+    font-size: var(--mantine-font-size-xs);
+    line-height: 1.35;
+    cursor: pointer;
+    user-select: none;
+    transition: border-color 0.12s ease;
+}
+
+.oo-wowy-trigger:hover {
+    border-color: #94a3b8;
+}
+
+.oo-wowy-trigger:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 1px;
+    border-color: var(--brand);
+}
+
+.oo-wowy-trigger.is-disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+    background-color: #f1f5f9;
+}
+
+.oo-wowy-trigger-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.oo-wowy-placeholder {
+    color: #94a3b8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.oo-wowy-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background-color: #eef2f6;
+    color: var(--text-main);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: nowrap;
+    max-width: 100%;
+}
+
+.oo-wowy-pill-remove,
+.oo-wowy-clear {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: #64748b;
+    padding: 0 2px;
+    margin: 0;
+    cursor: pointer;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.oo-wowy-pill-remove {
+    font-size: 13px;
+}
+
+.oo-wowy-clear {
+    font-size: 14px;
+    flex-shrink: 0;
+}
+
+.oo-wowy-pill-remove:hover,
+.oo-wowy-clear:hover {
+    color: #0f172a;
+}
+
+.oo-wowy-chevron {
+    color: #64748b;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    pointer-events: none;
+}
+
+.oo-wowy-popover-dropdown {
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 8px 10px;
+    box-sizing: border-box;
+}
+
+.oo-wowy-popover-dropdown .oo-wowy-group-title,
+.oo-wowy-popover-dropdown .mantine-Checkbox-label {
+    white-space: nowrap;
+}
+
+.oo-wowy-popover-dropdown.is-clamped .oo-wowy-group-title,
+.oo-wowy-popover-dropdown.is-clamped .mantine-Checkbox-label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.oo-wowy-popover-grid.oo-wowy-cols-2 {
+    grid-template-columns: var(--oo-wowy-col-1, auto) var(--oo-wowy-col-2, auto) !important;
+    column-gap: 16px !important;
+}
+
+.oo-wowy-popover-grid.oo-wowy-cols-1 {
+    grid-template-columns: minmax(0, 1fr) !important;
+}
+
+.oo-wowy-group-title {
+    margin-bottom: 4px;
+    letter-spacing: 0.02em;
 }
 
 .oo-wowy-empty-row {

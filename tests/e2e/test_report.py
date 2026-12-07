@@ -1494,6 +1494,23 @@ def test_report_page_list_drag_reorders_pages_and_papers(page, e2e_server):
     assert 'Player Stats' in after['firstText']
     assert all(h > 40 for h in after['minHeights']), after
 
+    # Deleting a drag-reordered page (page-3 now at visual index 0) removes page-3, not React's old index 0 (page-1)
+    page.locator('#report-paper-page-3 .report-page-delete').click()
+    page.locator('#report-dialog-ok').wait_for(state='visible', timeout=5000)
+    page.locator('#report-dialog-ok').click()
+    page.wait_for_function(
+        '() => document.querySelectorAll("#report-papers .report-paper").length === 3',
+        timeout=10000,
+    )
+    remaining_ids = page.evaluate(
+        '() => [...document.querySelectorAll("#report-papers .report-paper")].map(el => el.id)'
+    )
+    assert remaining_ids == [
+        'report-paper-page-1',
+        'report-paper-page-2',
+        'report-paper-page-4',
+    ]
+
 
 def test_report_sanitizes_note_html_and_image_src(page, e2e_server):
     _open_report(page, e2e_server)

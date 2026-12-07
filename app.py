@@ -124,6 +124,7 @@ clientside_callback(
 # clears the global callback list tests read. Copy it back. The flag stays
 # set, so a later request does not register those callbacks twice.
 import dash._callback as _dash_callback
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
 from auth.config import load_config, prepare_storage
@@ -147,6 +148,7 @@ server.add_middleware(
     https_only=_auth_config.https_only,
     path='/',
 )
+server.add_middleware(GZipMiddleware, minimum_size=1000)
 
 app._setup_server()
 _dash_callback.GLOBAL_CALLBACK_LIST.extend(app._callback_list)

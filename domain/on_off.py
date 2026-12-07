@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Pure On/Off and WOWY basketball calculations. No Dash and no HTTP."""
 from domain.clocks import minutes_to_mmss
+from domain.ids import player_sort_key, shirt_sort_key
 from domain.lineups import add_sides, empty_side
 from domain.rates import (
     as_nonneg_int,
@@ -242,15 +243,6 @@ WOWY_CARD_SPECS = (
         ),
     },
     {
-        'id': 'adv',
-        'title': 'Advanced',
-        'grouped': True,
-        'groups': (
-            ('Offense', ('two_pct', 'three_pct', 'as_to', 'ast_pct', 'three_pr', 'ts_pct')),
-            ('Defense', ('opp_two_pct', 'opp_three_pct', 'opp_as_to', 'opp_ast_pct', 'opp_three_pr', 'opp_ts_pct')),
-        ),
-    },
-    {
         'id': 'key',
         'title': 'Key Stats /100',
         'grouped': True,
@@ -259,9 +251,19 @@ WOWY_CARD_SPECS = (
             ('Defense', ('opp_pip_100', 'opp_scp_100', 'opp_fbp_100', 'opp_pot_100')),
         ),
     },
+    {
+        'id': 'adv',
+        'title': 'Advanced',
+        'grouped': True,
+        'groups': (
+            ('Offense', ('two_pct', 'three_pct', 'as_to', 'ast_pct', 'three_pr', 'ts_pct')),
+            ('Defense', ('opp_two_pct', 'opp_three_pct', 'opp_as_to', 'opp_ast_pct', 'opp_three_pr', 'opp_ts_pct')),
+        ),
+    },
 )
 
 _CARD_BY_ID = {spec['id']: spec for spec in ROSTER_CARD_SPECS}
+_WOWY_CARD_BY_ID = {spec['id']: spec for spec in WOWY_CARD_SPECS}
 
 
 def _parse_display_float(text):
@@ -435,7 +437,20 @@ def _diff_tone(diff_val, polarity, on_poss, off_poss, low_sample_threshold=LOW_S
     return 'neutral'
 
 
+def _normalize_player_identity(player_id, raw):
+    if isinstance(raw, dict):
+        jersey = str(raw.get('jersey') or '').strip()
+        name = str(raw.get('player_name') or player_id).strip() or str(player_id)
+        full = str(raw.get('player_full') or name).strip() or name
+        explicit_label = str(raw.get('label') or '').strip()
+        label = explicit_label or (f'#{jersey} {name}' if jersey else name)
+        return jersey, name, full, label
+    label = str(raw if raw not in (None, '') else player_id)
+    return '', label, label, label
+
+
 def _build_player_row(player_id, label, on_acc, off_acc, reg_minutes):
+    jersey, player_name, player_full, player_label = _normalize_player_identity(player_id, label)
     on_rates = bucket_rates(on_acc['duration'], on_acc['own'], on_acc['opp'], reg_minutes)
     off_rates = bucket_rates(off_acc['duration'], off_acc['own'], off_acc['opp'], reg_minutes)
 
@@ -463,7 +478,10 @@ def _build_player_row(player_id, label, on_acc, off_acc, reg_minutes):
 
     return {
         'player_id': str(player_id),
-        'player_label': str(label),
+        'jersey': jersey,
+        'player_name': player_name,
+        'player_full': player_full,
+        'player_label': player_label,
         'on_duration': on_rates['duration'],
         'off_duration': off_rates['duration'],
         'on_own_poss': on_rates['own_poss'],
@@ -567,13 +585,12 @@ def aggregate_roster_on_off(per_game_fives, team_id, reg_minutes, player_label_f
     return sort_roster_rows(roster_all, None), sort_roster_rows(roster_played_in, None)
 
 
-def next_on_off_sort(current, card_id, column):
-    """Advance sort state for Tab 1: metrics desc->asc->None, player asc->desc->None."""
+def next_sort_state(current, card_id, column, asc_first=False):
+    """Advance sort state: asc->desc->None when asc_first, else desc->asc->None."""
     if not card_id or not column:
         return None
-    is_player = str(column).endswith('.player') or str(column) == 'player'
-    first = 'asc' if is_player else 'desc'
-    second = 'desc' if is_player else 'asc'
+    first = 'asc' if asc_first else 'desc'
+    second = 'desc' if asc_first else 'asc'
     if isinstance(current, dict) and current.get('column') == column:
         direction = current.get('direction')
         if direction == first:
@@ -583,15 +600,29 @@ def next_on_off_sort(current, card_id, column):
     return {'card': card_id, 'column': column, 'direction': first}
 
 
+def next_on_off_sort(current, card_id, column):
+    """Advance sort state for Tab 1: metrics desc->asc->None, # and player asc->desc->None."""
+    col = str(column or '')
+    asc_first = col in ('jersey', 'player') or col.endswith('.jersey') or col.endswith('.player')
+    return next_sort_state(current, card_id, column, asc_first=asc_first)
+
+
+def next_wowy_sort(current, card_id, column):
+    """Advance sort state for Tab 2: combination and metrics desc->asc->None."""
+    return next_sort_state(current, card_id, column, asc_first=False)
+
+
 def sort_label_for(sort_state):
-    """Human-readable label for the active-sort bar (e.g. 'Overview · NetRtg Diff')."""
+    """Human-readable label for the Tab 1 active-sort bar (e.g. 'Overview · NetRtg Diff')."""
     if not isinstance(sort_state, dict):
         return ''
     card_id = sort_state.get('card') or ''
     column = str(sort_state.get('column') or '')
+    if column == 'jersey' or column.endswith('.jersey'):
+        return '#'
+    if column == 'player' or column.endswith('.player'):
+        return 'Player'
     card_title = _CARD_BY_ID.get(card_id, {}).get('title') or card_id
-    if column.endswith('.player') or column == 'player':
-        return f'{card_title} · Player'
     parts = column.split('.')
     if len(parts) == 3:
         _c, metric, split = parts
@@ -604,41 +635,93 @@ def sort_label_for(sort_state):
     return f'{card_title} · {metric_label} {split_label}'
 
 
+def wowy_sort_label_for(sort_state):
+    """Human-readable label for the Tab 2 active-sort bar (e.g. 'Four Factors · Opp eFG%')."""
+    if not isinstance(sort_state, dict):
+        return ''
+    card_id = sort_state.get('card') or ''
+    column = str(sort_state.get('column') or '')
+    if column == 'combination' or column.endswith('.combination'):
+        return 'Combination'
+    card_title = _WOWY_CARD_BY_ID.get(card_id, {}).get('title') or card_id
+    parts = column.split('.')
+    if len(parts) == 2:
+        _c, metric = parts
+    elif len(parts) == 1 and parts[0]:
+        metric = parts[0]
+    else:
+        return card_title
+    metric_label = METRIC_SPECS.get(metric, {}).get('header') or metric
+    return f'{card_title} · {metric_label}'
+
+
+def _row_jersey(row):
+    return str(row.get('jersey') or '').strip()
+
+
+def _row_name(row):
+    name = row.get('player_name')
+    if name not in (None, ''):
+        return str(name)
+    return str(row.get('player_label') or '')
+
+
 def sort_roster_rows(rows, sort_state):
     """Return a newly sorted list of roster rows, pinning blanks last."""
     items = list(rows or ())
     if not items:
         return []
+
+    def _default_key(r):
+        return (-float(r.get('on_duration') or 0.0), player_sort_key(_row_name(r)), str(r.get('player_label') or '').lower())
+
     if not isinstance(sort_state, dict) or not sort_state.get('column'):
-        return sorted(
-            items,
-            key=lambda r: (-float(r.get('on_duration') or 0.0), str(r.get('player_label') or '').lower()),
-        )
+        return sorted(items, key=_default_key)
     column = str(sort_state.get('column') or '')
     direction = sort_state.get('direction')
     if direction not in ('asc', 'desc'):
-        return sorted(
-            items,
-            key=lambda r: (-float(r.get('on_duration') or 0.0), str(r.get('player_label') or '').lower()),
-        )
-    if column.endswith('.player') or column == 'player':
+        return sorted(items, key=_default_key)
+
+    if column == 'jersey' or column.endswith('.jersey'):
+        present = []
+        missing = []
+        for r in items:
+            skey = shirt_sort_key(_row_jersey(r))
+            if skey[0] == 2:
+                missing.append(r)
+            else:
+                present.append(r)
+        missing.sort(key=lambda r: (-float(r.get('on_duration') or 0.0), player_sort_key(_row_name(r))))
+        if direction == 'asc':
+            present.sort(
+                key=lambda r: (
+                    shirt_sort_key(_row_jersey(r)),
+                    _row_jersey(r),
+                    -float(r.get('on_duration') or 0.0),
+                    player_sort_key(_row_name(r)),
+                ),
+            )
+        else:
+            present.sort(key=lambda r: (-float(r.get('on_duration') or 0.0), player_sort_key(_row_name(r))))
+            present.sort(
+                key=lambda r: (shirt_sort_key(_row_jersey(r)), _row_jersey(r)),
+                reverse=True,
+            )
+        return present + missing
+
+    if column == 'player' or column.endswith('.player'):
         ordered = sorted(
             items,
-            key=lambda r: (str(r.get('player_label') or '').lower(), -float(r.get('on_duration') or 0.0)),
+            key=lambda r: (
+                -float(r.get('on_duration') or 0.0),
+                shirt_sort_key(_row_jersey(r)),
+                _row_jersey(r),
+            ),
         )
-        if direction == 'desc':
-            ordered.sort(
-                key=lambda r: (str(r.get('player_label') or '').lower(),),
-                reverse=True,
-            )
-            # Re-apply deterministic On Min tie-breaker for identical labels.
-            ordered.sort(
-                key=lambda r: (-float(r.get('on_duration') or 0.0),),
-            )
-            ordered.sort(
-                key=lambda r: str(r.get('player_label') or '').lower(),
-                reverse=True,
-            )
+        ordered.sort(
+            key=lambda r: player_sort_key(_row_name(r)),
+            reverse=(direction == 'desc'),
+        )
         return ordered
 
     parts = column.split('.')
@@ -647,25 +730,19 @@ def sort_roster_rows(rows, sort_state):
     elif len(parts) == 2:
         metric, split = parts
     else:
-        return sorted(
-            items,
-            key=lambda r: (-float(r.get('on_duration') or 0.0), str(r.get('player_label') or '').lower()),
-        )
+        return sorted(items, key=_default_key)
     bucket_key = {'on': 'on_values', 'off': 'off_values', 'diff': 'diff_values'}.get(split)
     if not bucket_key or metric not in METRIC_SPECS:
-        return sorted(
-            items,
-            key=lambda r: (-float(r.get('on_duration') or 0.0), str(r.get('player_label') or '').lower()),
-        )
+        return sorted(items, key=_default_key)
 
     def _key(row):
         val = (row.get(bucket_key) or {}).get(metric)
         on_dur = float(row.get('on_duration') or 0.0)
-        label = str(row.get('player_label') or '').lower()
+        pkey = player_sort_key(_row_name(row))
         if val is None:
-            return (1, 0.0, -on_dur, label)
+            return (1, 0.0, -on_dur, pkey)
         num_val = float(val)
-        return (0, num_val if direction == 'asc' else -num_val, -on_dur, label)
+        return (0, num_val if direction == 'asc' else -num_val, -on_dur, pkey)
 
     return sorted(items, key=_key)
 
@@ -766,20 +843,32 @@ def aggregate_wowy_combinations(
     for mask, acc in states.items():
         rates = bucket_rates(acc['duration'], acc['own'], acc['opp'], reg_minutes)
         on_count = bin(mask).count('1')
+        own_poss = rates['own_poss']
+        opp_poss = rates['opp_poss']
+        net_rtg_tone = _diff_tone(rates['values'].get('net_rtg'), 'higher', own_poss, opp_poss)
         chips = []
         for idx, (side, pid, tok) in enumerate(parsed):
             is_on = bool(mask & (1 << (k - 1 - idx)))
+            chip_jersey, chip_name, chip_full, chip_label = _normalize_player_identity(
+                pid, labels.get(tok, pid),
+            )
             chips.append({
                 'token': tok,
                 'side': side,
                 'person_id': pid,
-                'label': labels.get(tok, pid),
+                'label': chip_label,
+                'jersey': chip_jersey,
+                'player_name': chip_name,
+                'player_full': chip_full,
                 'on': is_on,
             })
         rows.append({
             'bitmask': mask,
             'on_count': on_count,
             'duration': rates['duration'],
+            'own_poss': own_poss,
+            'opp_poss': opp_poss,
+            'net_rtg_tone': net_rtg_tone,
             'empty': rates['duration'] <= 0.0,
             'chips': chips,
             'display': rates['display'],
@@ -788,3 +877,61 @@ def aggregate_wowy_combinations(
 
     rows.sort(key=lambda r: (-r['duration'], -r['on_count'], -r['bitmask']))
     return rows
+
+
+def sort_wowy_rows(rows, sort_state):
+    """Return a newly sorted list of WOWY rows, pinning 0:00 rows at the bottom."""
+    items = list(rows or ())
+    if not items:
+        return []
+
+    def _default_key(r):
+        return (-float(r.get('duration') or 0.0), -int(r.get('on_count') or 0), -int(r.get('bitmask') or 0))
+
+    if not isinstance(sort_state, dict) or not sort_state.get('column'):
+        return sorted(items, key=_default_key)
+    direction = sort_state.get('direction')
+    if direction not in ('asc', 'desc'):
+        return sorted(items, key=_default_key)
+
+    active = [r for r in items if not r.get('empty') and float(r.get('duration') or 0.0) > 0.0]
+    empty_rows = [r for r in items if r.get('empty') or float(r.get('duration') or 0.0) <= 0.0]
+    empty_rows.sort(key=_default_key)
+
+    column = str(sort_state.get('column') or '')
+    if column == 'combination' or column.endswith('.combination'):
+        if direction == 'desc':
+            active.sort(
+                key=lambda r: (-int(r.get('on_count') or 0), -int(r.get('bitmask') or 0), -float(r.get('duration') or 0.0)),
+            )
+        else:
+            active.sort(
+                key=lambda r: (int(r.get('on_count') or 0), int(r.get('bitmask') or 0), -float(r.get('duration') or 0.0)),
+            )
+        return active + empty_rows
+
+    parts = column.split('.')
+    if len(parts) == 2:
+        _card, metric = parts
+    elif len(parts) == 1:
+        metric = parts[0]
+    else:
+        return sorted(items, key=_default_key)
+    if metric not in METRIC_SPECS:
+        return sorted(items, key=_default_key)
+
+    def _metric_key(r):
+        val = (r.get('values') or {}).get(metric)
+        if val is None:
+            return (1, 0.0, -float(r.get('duration') or 0.0), -int(r.get('on_count') or 0), -int(r.get('bitmask') or 0))
+        num_val = float(val)
+        return (
+            0,
+            num_val if direction == 'asc' else -num_val,
+            -float(r.get('duration') or 0.0),
+            -int(r.get('on_count') or 0),
+            -int(r.get('bitmask') or 0),
+        )
+
+    active.sort(key=_metric_key)
+    return active + empty_rows

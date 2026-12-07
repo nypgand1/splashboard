@@ -175,6 +175,50 @@
         window.requestAnimationFrame(function () { syncSelectDropdown(input); });
     }
 
+    function syncWowyPopoverMaxHeight() {
+        var trigger = document.getElementById('oo-wowy-trigger');
+        var dropdown = document.querySelector('.oo-wowy-popover-dropdown');
+        if (!trigger || !dropdown) {
+            return;
+        }
+        var cs = window.getComputedStyle(dropdown);
+        if (cs.display === 'none' || cs.visibility === 'hidden') {
+            return;
+        }
+        var tRect = trigger.getBoundingClientRect();
+        var dRect = dropdown.getBoundingClientRect();
+        var pos = dropdown.getAttribute('data-position') || '';
+        var placedTop = pos.indexOf('top') === 0 || (!pos && dRect.bottom <= tRect.top + 4);
+        var space = placedTop
+            ? (tRect.top - GAP)
+            : (window.innerHeight - tRect.bottom - GAP);
+        var avail = Math.max(0, Math.floor(space));
+        var maxH = avail < 128 ? avail : Math.max(128, avail);
+        dropdown.style.maxHeight = maxH + 'px';
+    }
+
+    function scheduleWowyPopoverSync(event) {
+        var target = event && event.target;
+        if (!target || !target.closest) {
+            return;
+        }
+        if (target.closest('.oo-wowy-pill-remove, #oo-wowy-clear')) {
+            return;
+        }
+        if (!target.closest('#oo-wowy-trigger')) {
+            return;
+        }
+        window.requestAnimationFrame(function () {
+            syncWowyPopoverMaxHeight();
+            window.requestAnimationFrame(syncWowyPopoverMaxHeight);
+        });
+        window.setTimeout(syncWowyPopoverMaxHeight, 50);
+        window.setTimeout(syncWowyPopoverMaxHeight, 120);
+    }
+
     document.addEventListener('pointerdown', scheduleSelectDropdownSync, true);
     document.addEventListener('keydown', scheduleSelectDropdownSync, true);
+    document.addEventListener('pointerdown', scheduleWowyPopoverSync, true);
+    document.addEventListener('keydown', scheduleWowyPopoverSync, true);
+    window.addEventListener('resize', syncWowyPopoverMaxHeight);
 })();

@@ -20,12 +20,16 @@ OPEN_PIN_LRU_LIMIT = 8
 PIN_OPEN_LIMIT = OPEN_PIN_LRU_LIMIT
 HOME_PIN_LRU_LIMIT = 4
 REPORT_CACHE_LIMIT = OPEN_PIN_LRU_LIMIT + HOME_PIN_LRU_LIMIT
+RAW_PBP_LRU_LIMIT = 24
 LINEUP_SUMMARY_LRU_LIMIT = 120
+PBP_SUMMARY_LRU_LIMIT = 200
+ROTATION_SUMMARY_LRU_LIMIT = 200
 ON_OFF_SCOPE_LRU_LIMIT = 8
 
 _lock = threading.Lock()
 _singleflight = SingleflightGroup()
 _frames = {}
+_raw_pbp_lru = OrderedDict()
 _open_pins = {}
 _home_pins = {}
 _season_pins = {}
@@ -80,6 +84,7 @@ def clear():
     """Clear all fixture frames, pins, season bundles, and rotation facts."""
     with _lock:
         _frames.clear()
+        _raw_pbp_lru.clear()
         _open_pins.clear()
         _home_pins.clear()
         _season_pins.clear()
@@ -117,10 +122,12 @@ def clear_rotation_cache():
 
 
 def _purge_lineup_summary_locked(organization_id, fixture_id):
-    """Unconditionally drop one fixture's lineup summary and clear compiled On/Off scopes."""
-    lkey = (str(organization_id), str(fixture_id))
+    """Unconditionally drop one fixture's lineup summary and org-scoped On/Off scopes."""
+    org_str = str(organization_id)
+    lkey = (org_str, str(fixture_id))
     _lineup_summaries.pop(lkey, None)
-    _on_off_scopes.clear()
+    for skey in [k for k in _on_off_scopes if k and str(k[0]) == org_str]:
+        _on_off_scopes.pop(skey, None)
 
 
 def _purge_summaries_locked(organization_id, fixture_id, drop_confirmed=True):
@@ -156,9 +163,49 @@ def _summary_matches_frame_locked(org_id, fixture_id, pbp_id):
     return id(frame.playbyplay_df) == pbp_id
 
 
+def _protected_report_ids_locked(organization_id):
+    pinned = set()
+    open_lru = _open_pins.get(organization_id)
+    if isinstance(open_lru, OrderedDict):
+        pinned.update(open_lru.keys())
+    elif open_lru:
+        pinned.add(str(open_lru))
+    home_lru = _home_pins.get(organization_id)
+    if isinstance(home_lru, OrderedDict):
+        pinned.update(home_lru.keys())
+    elif home_lru:
+        pinned.update(home_lru)
+    return pinned
+
+
+def _evict_raw_pbp_locked():
+    """Cap raw playbyplay_df DataFrames in RAM to RAW_PBP_LRU_LIMIT on CONFIRMED unpinned fixtures."""
+    if len(_raw_pbp_lru) <= RAW_PBP_LRU_LIMIT:
+        return
+    for key in list(_raw_pbp_lru.keys()):
+        if len(_raw_pbp_lru) <= RAW_PBP_LRU_LIMIT:
+            break
+        org_id, fid = key
+        if fid in _protected_report_ids_locked(org_id):
+            continue
+        frame = _frames.get(key)
+        if frame is None:
+            _raw_pbp_lru.pop(key, None)
+            continue
+        if normalize_status(frame.status) != 'CONFIRMED':
+            continue
+        frame.playbyplay_df = None
+        frame.times.pop('playbyplay_df', None)
+        _raw_pbp_lru.pop(key, None)
+
+
 def peek(organization_id, fixture_id):
+    key = _key(organization_id, fixture_id)
     with _lock:
-        return _frames.get(_key(organization_id, fixture_id))
+        frame = _frames.get(key)
+        if frame is not None and frame.playbyplay_df is not None and key in _raw_pbp_lru:
+            _raw_pbp_lru.move_to_end(key)
+        return frame
 
 
 def invalidate_piece(organization_id, fixture_id, piece):
@@ -173,6 +220,7 @@ def invalidate_piece(organization_id, fixture_id, piece):
         frame.times.pop(piece, None)
         if piece == 'playbyplay_df':
             frame.pbp_failed = False
+            _raw_pbp_lru.pop(_key(organization_id, fixture_id), None)
             _purge_summaries_locked(organization_id, fixture_id, drop_confirmed=True)
 
 
@@ -188,6 +236,7 @@ def mark_stale(organization_id, fixture_id):
         if frame is None:
             return
         frame.playbyplay_df = None
+        _raw_pbp_lru.pop(_key(organization_id, fixture_id), None)
         frame.team_df = None
         frame.periods_df = None
         frame.roster = None
@@ -238,10 +287,14 @@ def store(organization_id, fixture_id, status=None, playbyplay_df=None, team_df=
             frame.pbp_failed = False
             if 'playbyplay_df' in touched:
                 frame.times['playbyplay_df'] = now
+            _raw_pbp_lru[key] = True
+            _raw_pbp_lru.move_to_end(key)
+            _evict_raw_pbp_locked()
         if pbp_failed:
             _purge_summaries_locked(organization_id, fixture_id, drop_confirmed=True)
             frame.pbp_failed = True
             frame.playbyplay_df = None
+            _raw_pbp_lru.pop(key, None)
             if 'playbyplay_df' in touched:
                 frame.times['playbyplay_df'] = now
         if team_df is not None:
@@ -285,6 +338,7 @@ def _drop_released(organization_id, released):
         fid = str(fixture_id)
         if fid not in pinned:
             _frames.pop(_key(organization_id, fid), None)
+            _raw_pbp_lru.pop(_key(organization_id, fid), None)
             _released_frames.add((org_str, fid))
             fkey = _fact_key(organization_id, fid)
             _starters.pop(fkey, None)

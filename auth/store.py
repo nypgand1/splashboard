@@ -38,6 +38,7 @@ _SCHEMA = (
 )
 
 _store = None
+MAX_LOGIN_EVENTS = 10000
 
 
 class StoreUnavailable(Exception):
@@ -163,6 +164,15 @@ class Store:
             conn.execute(
                 'INSERT INTO login_events (at, email, result) VALUES (?, ?, ?)',
                 (int(time.time()), norm, result),
+            )
+            conn.execute(
+                '''
+                DELETE FROM login_events
+                WHERE id NOT IN (
+                    SELECT id FROM login_events ORDER BY id DESC LIMIT ?
+                )
+                ''',
+                (MAX_LOGIN_EVENTS,),
             )
 
         self._immediate(run)

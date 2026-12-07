@@ -3,11 +3,26 @@
 from dash import html
 import dash_mantine_components as dmc
 
-from domain.on_off import METRIC_SPECS, ROSTER_CARD_SPECS, WOWY_CARD_SPECS, sort_label_for
+from domain.on_off import (
+    METRIC_SPECS,
+    ROSTER_CARD_SPECS,
+    WOWY_CARD_SPECS,
+    sort_label_for,
+    wowy_sort_label_for,
+)
 from ui.tables.stat_cards import boundary_columns, stat_th
-from ui.tokens import AWAY_DOT, HOME_DOT, INK_MUTED, OPP_BEST_STYLE, WINNER_STYLE
+from ui.tokens import (
+    AWAY_DOT,
+    HOME_DOT,
+    INK_MUTED,
+    INK_PRIMARY,
+    JERSEY_MUTED,
+    OPP_BEST_STYLE,
+    WINNER_STYLE,
+)
 
 ROSTER_SUBTITLE = 'Team stats with player ON vs OFF · Diff = On − Off (Blue = favorable, Red = unfavorable)'
+WOWY_POLARITY_NOTE = 'NetRtg: Blue > 0, Red < 0 (≥ 20 poss)'
 
 
 def _coverage_text(meta):
@@ -29,23 +44,52 @@ def _diff_cell_style(tone):
     return {'color': INK_MUTED}
 
 
+def _sort_bar(label, direction, reset_type):
+    arrow = '↓' if direction == 'desc' else '↑'
+    return dmc.Group(
+        [
+            dmc.Text(f'Sorted by: {label} {arrow}', size='xs', fw=600),
+            dmc.Button(
+                'Reset',
+                id={'type': reset_type, 'index': 0},
+                size='compact-xs',
+                variant='subtle',
+                color='gray',
+                n_clicks=0,
+            ),
+        ],
+        className='oo-sort-bar',
+        gap='xs',
+        align='center',
+    )
+
+
 def _roster_card_paper(card_spec, rows, sort_state):
     card_id = card_spec['id']
     metrics = card_spec['metrics']
 
     top_cells = [
         stat_th(
-            'PLAYER',
-            'braves-th-span',
+            '#',
+            'braves-th-span oo-col-jersey',
             span=2,
-            column=f'{card_id}.player',
+            column='jersey',
             card_id=card_id,
             sort_state=sort_state,
             sort_type='oo-sort-th',
-        )
+        ),
+        stat_th(
+            'PLAYER',
+            'braves-th-span oo-col-player',
+            span=2,
+            column='player',
+            card_id=card_id,
+            sort_state=sort_state,
+            sort_type='oo-sort-th',
+        ),
     ]
     sub_cells = []
-    segments = [('single', ('player',))]
+    segments = [('single', ('jersey', 'player'))]
     leaf_keys = []
 
     for metric in metrics:
@@ -78,18 +122,23 @@ def _roster_card_paper(card_spec, rows, sort_state):
         off_disp = row.get('off_display') or {}
         diff_disp = row.get('diff_display') or {}
         diff_tones = row.get('diff_tones') or {}
-        tooltip = (
-            f"On: {on_disp.get('min', '0:00')} ({row.get('on_own_poss', 0)} poss) | "
-            f"Off: {off_disp.get('min', '0:00')} ({row.get('off_own_poss', 0)} poss)"
-        )
-        player_kwargs = {'style': {'textAlign': 'left', 'fontWeight': 600}}
+        jersey_text = str(row.get('jersey') or '').strip()
+        player_name = str(row.get('player_name') or row.get('player_label') or '')
+        player_full = str(row.get('player_full') or player_name)
+        player_classes = ['oo-col-player']
         if 'player' in edges:
-            player_kwargs['className'] = 'braves-group-end'
+            player_classes.append('braves-group-end')
         cells = [
             dmc.TableTd(
-                html.Span(row.get('player_label') or '', title=tooltip),
-                **player_kwargs,
-            )
+                jersey_text,
+                className='oo-col-jersey',
+                style={'textAlign': 'center', 'fontWeight': 600, 'color': JERSEY_MUTED},
+            ),
+            dmc.TableTd(
+                html.Span(player_name, title=player_full),
+                className=' '.join(player_classes),
+                style={'textAlign': 'center', 'fontWeight': 700, 'color': INK_PRIMARY},
+            ),
         ]
         for metric, split_key, col_key in leaf_keys:
             if split_key == 'on':
@@ -111,12 +160,13 @@ def _roster_card_paper(card_spec, rows, sort_state):
 
     table = dmc.Table(
         [
+            html.Colgroup([html.Col(className='oo-col-jersey-col')]),
             dmc.TableThead(header_rows),
             dmc.TableTbody(body_rows),
         ],
         withTableBorder=False,
         withColumnBorders=False,
-        className='braves-clean-table',
+        className='braves-clean-table oo-roster-table',
         style={'width': '100%'},
     )
     return dmc.Paper(
@@ -155,25 +205,7 @@ def render_roster_on_off_view(meta, rows, sort_state=None):
         ),
     ]
     if isinstance(sort_state, dict) and sort_state.get('column') and sort_state.get('direction') in ('asc', 'desc'):
-        arrow = '↓' if sort_state['direction'] == 'desc' else '↑'
-        children.append(
-            dmc.Group(
-                [
-                    dmc.Text(f'Sorted by: {sort_label_for(sort_state)} {arrow}', size='xs', fw=600),
-                    dmc.Button(
-                        'Reset',
-                        id={'type': 'oo-sort-reset', 'index': 0},
-                        size='compact-xs',
-                        variant='subtle',
-                        color='gray',
-                        n_clicks=0,
-                    ),
-                ],
-                className='oo-sort-bar',
-                gap='xs',
-                align='center',
-            )
-        )
+        children.append(_sort_bar(sort_label_for(sort_state), sort_state['direction'], 'oo-sort-reset'))
     for card_spec in ROSTER_CARD_SPECS:
         children.append(_roster_card_paper(card_spec, rows, sort_state))
     return dmc.Stack(children, gap='sm')
@@ -184,20 +216,26 @@ def _wowy_chip_stack(chips):
     for chip in chips or ():
         dot_color = HOME_DOT if chip.get('side') == 'own' else AWAY_DOT
         is_on = bool(chip.get('on'))
+        jersey = str(chip.get('jersey') or '').strip()
+        name = str(chip.get('player_name') or chip.get('label') or '')
+        full_name = str(chip.get('player_full') or name)
+        row_children = [
+            html.Span(
+                className='oo-wowy-dot',
+                style={'backgroundColor': dot_color},
+                **{'aria-hidden': 'true'},
+            ),
+            html.Span(
+                'ON' if is_on else 'OFF',
+                className='oo-wowy-chip-on' if is_on else 'oo-wowy-chip-off',
+            ),
+        ]
+        if jersey:
+            row_children.append(html.Span(f'#{jersey}', className='oo-wowy-jersey'))
+        row_children.append(html.Span(name, className='oo-wowy-player-name', title=full_name))
         items.append(
             dmc.Group(
-                [
-                    html.Span(
-                        className='oo-wowy-dot',
-                        style={'backgroundColor': dot_color},
-                        **{'aria-hidden': 'true'},
-                    ),
-                    html.Span(
-                        'ON' if is_on else 'OFF',
-                        className='oo-wowy-chip-on' if is_on else 'oo-wowy-chip-off',
-                    ),
-                    html.Span(chip.get('label') or '', className='oo-wowy-player-name'),
-                ],
+                row_children,
                 gap=5,
                 wrap='nowrap',
                 align='center',
@@ -206,7 +244,7 @@ def _wowy_chip_stack(chips):
     return dmc.Stack(items, gap=3)
 
 
-def _wowy_card_paper(card_spec, wowy_rows):
+def _wowy_card_paper(card_spec, wowy_rows, sort_state=None):
     card_id = card_spec['id']
     grouped = bool(card_spec.get('grouped'))
 
@@ -214,20 +252,58 @@ def _wowy_card_paper(card_spec, wowy_rows):
         metrics = list(card_spec['metrics'])
         header_rows = [
             dmc.TableTr(
-                [stat_th('COMBINATION', 'braves-th-single')]
-                + [stat_th(METRIC_SPECS[m]['wowy_header'], 'braves-th-single') for m in metrics]
+                [
+                    stat_th(
+                        'COMBINATION',
+                        'braves-th-single',
+                        column='combination',
+                        card_id=card_id,
+                        sort_state=sort_state,
+                        sort_type='oo-wowy-sort-th',
+                    )
+                ]
+                + [
+                    stat_th(
+                        METRIC_SPECS[m]['wowy_header'],
+                        'braves-th-single',
+                        column=f'{card_id}.{m}',
+                        card_id=card_id,
+                        sort_state=sort_state,
+                        sort_type='oo-wowy-sort-th',
+                    )
+                    for m in metrics
+                ]
             )
         ]
         edges = {'combination'}
     else:
-        top_cells = [stat_th('COMBINATION', 'braves-th-span', span=2)]
+        top_cells = [
+            stat_th(
+                'COMBINATION',
+                'braves-th-span',
+                span=2,
+                column='combination',
+                card_id=card_id,
+                sort_state=sort_state,
+                sort_type='oo-wowy-sort-th',
+            )
+        ]
         sub_cells = []
         segments = [('single', ('combination',))]
         metrics = []
         for group_label, group_metrics in card_spec['groups']:
             top_cells.append(stat_th(group_label, 'braves-th-group', cols=len(group_metrics)))
             for m in group_metrics:
-                sub_cells.append(stat_th(METRIC_SPECS[m]['wowy_header'], 'braves-th-sub'))
+                sub_cells.append(
+                    stat_th(
+                        METRIC_SPECS[m]['wowy_header'],
+                        'braves-th-sub',
+                        column=f'{card_id}.{m}',
+                        card_id=card_id,
+                        sort_state=sort_state,
+                        sort_type='oo-wowy-sort-th',
+                    )
+                )
                 metrics.append(m)
             segments.append(('group', tuple(group_metrics)))
         header_rows = [dmc.TableTr(top_cells), dmc.TableTr(sub_cells)]
@@ -236,6 +312,7 @@ def _wowy_card_paper(card_spec, wowy_rows):
     body_rows = []
     for row in wowy_rows or ():
         disp = row.get('display') or {}
+        is_empty = bool(row.get('empty'))
         combo_classes = ['oo-wowy-combo-cell']
         if 'combination' in edges:
             combo_classes.append('braves-group-end')
@@ -247,11 +324,14 @@ def _wowy_card_paper(card_spec, wowy_rows):
             )
         ]
         for metric in metrics:
+            text = disp.get(metric, '')
             kwargs = {}
             if metric in edges:
                 kwargs['className'] = 'braves-group-end'
-            cells.append(dmc.TableTd(disp.get(metric, ''), **kwargs))
-        row_cls = 'braves-clean-row oo-wowy-empty-row' if row.get('empty') else 'braves-clean-row'
+            if metric == 'net_rtg' and not is_empty and text:
+                kwargs['style'] = _diff_cell_style(row.get('net_rtg_tone', 'neutral'))
+            cells.append(dmc.TableTd(text, **kwargs))
+        row_cls = 'braves-clean-row oo-wowy-empty-row' if is_empty else 'braves-clean-row'
         body_rows.append(dmc.TableTr(cells, className=row_cls))
 
     table = dmc.Table(
@@ -285,8 +365,8 @@ def _wowy_card_paper(card_spec, wowy_rows):
     )
 
 
-def render_wowy_view(meta, selected_values, wowy_rows, source_kind='fives'):
-    """Render Tab 2 (Combinations / WOWY): coverage (+ 5v5 badge for pairs) and 4 cards."""
+def render_wowy_view(meta, selected_values, wowy_rows, source_kind='fives', sort_state=None):
+    """Render Tab 2 (WOWY): coverage, polarity caption, active-sort bar, and 2x2 desktop grid."""
     header_items = [
         dmc.Text(_coverage_text(meta), size='xs', fw=600, c='dimmed', className='oo-coverage'),
     ]
@@ -301,9 +381,20 @@ def render_wowy_view(meta, selected_values, wowy_rows, source_kind='fives'):
                 className='oo-wowy-pairs-badge',
             )
         )
+    header_items.append(
+        dmc.Text(WOWY_POLARITY_NOTE, size='xs', c='dimmed', className='oo-wowy-polarity-note')
+    )
     children = [
         dmc.Group(header_items, gap='xs', align='center', wrap='wrap'),
     ]
-    for card_spec in WOWY_CARD_SPECS:
-        children.append(_wowy_card_paper(card_spec, wowy_rows))
+    if isinstance(sort_state, dict) and sort_state.get('column') and sort_state.get('direction') in ('asc', 'desc'):
+        children.append(_sort_bar(wowy_sort_label_for(sort_state), sort_state['direction'], 'oo-wowy-sort-reset'))
+    children.append(
+        dmc.SimpleGrid(
+            [_wowy_card_paper(card_spec, wowy_rows, sort_state=sort_state) for card_spec in WOWY_CARD_SPECS],
+            cols={'base': 1, 'lg': 2},
+            spacing='12px',
+            className='oo-wowy-grid',
+        )
+    )
     return dmc.Stack(children, gap='sm')

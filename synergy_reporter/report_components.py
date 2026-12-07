@@ -527,7 +527,7 @@ def render_toolbar():
         html.Div([
             html.Div(className="report-toolbar-divider"),
             rte_btn("tabler:bold", "bold", "Bold"),
-            rte_btn("tabler:italic", "italic", "Italic"),
+            rte_btn("tabler:italic", "italic", "Italic (screen only; PDF uses regular font)"),
             rte_btn("tabler:underline", "underline", "Underline"),
             rte_btn("tabler:strikethrough", "strikethrough", "Strikethrough"),
             rte_btn("tabler:list", "bulletList", "Bullet List"),

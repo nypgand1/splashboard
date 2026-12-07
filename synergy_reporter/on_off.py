@@ -2,14 +2,14 @@
 """Reporter orchestration for the standalone On/Off & WOWY tool."""
 import time
 
-from domain.ids import shirt_label, shirt_sort_key
+from domain.ids import shirt_sort_key
 from domain.lineups import add_buckets, sum_matchups
 from domain.on_off import aggregate_roster_on_off
 from inbound.cache import frame_store
 from synergy_inbounder.communicator import SynergyAuthError
 from synergy_inbounder.game_status import normalize_status
 from synergy_inbounder.logs import auth as log_auth, data as log_data, unexpected as log_unexpected
-from synergy_inbounder.names import display_name
+from synergy_inbounder.names import display_name, person_full_name, person_name, shirt_text
 from synergy_inbounder.settings import organization_for_league
 from synergy_reporter import team_lineups
 from synergy_reporter.team_lineups import EMPTY_LINEUPS, summary_for
@@ -59,44 +59,80 @@ def _option_label(options, value):
 
 def _active_player_options(person_ids, side_prefix, team_id, id_table):
     shirts = frame_store.get_team_shirts(str(team_id))
-    roster_by_id = {str(pid): {'shirtNumber': sh} for pid, sh in shirts.items()}
-    unique_ids = sorted(
-        {str(pid) for pid in (person_ids or ()) if pid not in (None, '')},
-        key=lambda pid: (
-            shirt_sort_key(shirts.get(pid)),
-            shirt_label(pid, id_table, roster_by_id).lower(),
+    entries = []
+    for pid in {str(p) for p in (person_ids or ()) if p not in (None, '')}:
+        jersey = shirt_text(shirts.get(pid))
+        name = person_name(id_table, pid)
+        full = person_full_name(id_table, pid)
+        label = f'#{jersey} {name}' if jersey else name
+        entries.append({
+            'value': f'{side_prefix}:{pid}',
+            'label': label,
+            'jersey': jersey,
+            'player_name': name,
+            'player_full': full,
+        })
+    entries.sort(
+        key=lambda item: (
+            shirt_sort_key(item['jersey']),
+            item['jersey'],
+            item['label'].lower(),
         ),
     )
-    return [
-        {
-            'value': f'{side_prefix}:{pid}',
-            'label': shirt_label(pid, id_table, roster_by_id),
-        }
-        for pid in unique_ids
-    ]
+    return entries
+
+
+def error_scope_store(chrome=None, message=ERROR_GAME):
+    return {
+        'scope_key': None,
+        'meta': {
+            'status': 'error',
+            'message': message,
+            'next_step': '',
+            'stamp': (chrome or {}).get('stamp') or 'Last Update: —',
+            'games_matched': 0,
+            'games_walked_ok': 0,
+            'games_skipped': 0,
+        },
+        'players_own': [],
+        'players_opp': [],
+    }
+
+
+def empty_team_scope_store(chrome_out):
+    return {
+        'scope_key': None,
+        'meta': {
+            'status': 'empty',
+            'message': EMPTY_TEAM_STATS,
+            'next_step': EMPTY_TEAM_STATS_NEXT,
+            'stamp': (chrome_out or {}).get('stamp') or 'Last Update: —',
+            'league': (chrome_out or {}).get('league'),
+            'season_id': (chrome_out or {}).get('season_id'),
+            'game_type': (chrome_out or {}).get('game_type'),
+            'team': None,
+            'team_name': '',
+            'opponent': OPPONENT_ALL,
+            'opponent_name': '',
+            'stadium': STADIUM_ALL,
+            'site': SITE_ALL,
+            'games_matched': 0,
+            'games_walked_ok': 0,
+            'games_skipped': 0,
+        },
+        'players_own': [],
+        'players_opp': [],
+    }
 
 
 def _error_result(chrome, message=ERROR_GAME):
     return {
         'chrome': chrome,
-        'scope_store': {
-            'scope_key': None,
-            'meta': {
-                'status': 'error',
-                'message': message,
-                'next_step': '',
-                'stamp': (chrome or {}).get('stamp') or 'Last Update: —',
-                'games_matched': 0,
-                'games_walked_ok': 0,
-                'games_skipped': 0,
-            },
-            'players_own': [],
-            'players_opp': [],
-        },
+        'scope_store': error_scope_store(chrome, message=message),
     }
 
 
-def build_on_off_scope(
+def on_off_chrome(
     league,
     season_id=None,
     game_type=None,
@@ -105,9 +141,9 @@ def build_on_off_scope(
     stadium=STADIUM_ALL,
     site=SITE_ALL,
     reset=False,
+    honor_ttl=True,
 ):
-    """Compile one On/Off + WOWY scope, cache full aggregates in frame_store, return ~2KB store."""
-    total_start = time.monotonic()
+    """Resolve On/Off schedule chrome and team selection with zero PBP fetches or walks."""
     req_team = TEAM_ALL if (reset or not team or team == TEAM_ALL) else team
     chrome = schedule_chrome(
         league,
@@ -119,14 +155,22 @@ def build_on_off_scope(
         stadium=stadium or STADIUM_ALL,
         site=site or SITE_ALL,
         pin=False,
-        honor_ttl=True,
+        honor_ttl=honor_ttl,
     )
     if not chrome.get('ok'):
         chrome_out = dict(chrome)
         chrome_out['team_options'] = []
         chrome_out['team'] = None
         chrome_out['team_visible'] = False
-        return _error_result(chrome_out, message=chrome.get('message') or ERROR_GAME)
+        return {
+            'ok': False,
+            'chrome': chrome_out,
+            'chosen_team': None,
+            'scope_key': None,
+            'stamp': chrome_out.get('stamp') or 'Last Update: —',
+            'cached_scope_store': None,
+            'message': chrome.get('message') or ERROR_GAME,
+        }
 
     team_opts = named_team_options(chrome.get('team_options'))
     team_values = [item['value'] for item in team_opts]
@@ -155,33 +199,57 @@ def build_on_off_scope(
     chrome_out['team_options'] = team_opts
     chrome_out['team'] = chosen_team
     chrome_out['team_visible'] = len(team_opts) >= 2
+    stamp = chrome_out.get('stamp') or 'Last Update: —'
 
     if chosen_team is None:
-        empty_store = {
+        return {
+            'ok': True,
+            'chrome': chrome_out,
+            'chosen_team': None,
             'scope_key': None,
-            'meta': {
-                'status': 'empty',
-                'message': EMPTY_TEAM_STATS,
-                'next_step': EMPTY_TEAM_STATS_NEXT,
-                'stamp': chrome_out.get('stamp') or 'Last Update: —',
-                'league': chrome_out.get('league'),
-                'season_id': chrome_out.get('season_id'),
-                'game_type': chrome_out.get('game_type'),
-                'team': None,
-                'team_name': '',
-                'opponent': OPPONENT_ALL,
-                'opponent_name': '',
-                'stadium': STADIUM_ALL,
-                'site': SITE_ALL,
-                'games_matched': 0,
-                'games_walked_ok': 0,
-                'games_skipped': 0,
-            },
-            'players_own': [],
-            'players_opp': [],
+            'stamp': stamp,
+            'cached_scope_store': None,
+            'message': '',
         }
-        return {'chrome': chrome_out, 'scope_store': empty_store}
 
+    key = chrome_out['league']
+    org_id = organization_for_league(key)
+    scope_key = (
+        str(org_id),
+        str(chrome_out['season_id']),
+        str(chrome_out['game_type'] or ''),
+        str(chosen_team),
+        str(chrome_out.get('opponent') or OPPONENT_ALL),
+        str(chrome_out.get('stadium') or STADIUM_ALL),
+        str(chrome_out.get('site') or SITE_ALL),
+    )
+    cached = frame_store.get_on_off_scope(scope_key, expected_stamp=stamp)
+    cached_store = (
+        dict(cached['scope_store'])
+        if cached is not None and isinstance(cached.get('scope_store'), dict)
+        else None
+    )
+    return {
+        'ok': True,
+        'chrome': chrome_out,
+        'chosen_team': chosen_team,
+        'scope_key': scope_key,
+        'stamp': stamp,
+        'cached_scope_store': cached_store,
+        'message': '',
+    }
+
+
+def _compile_from_chrome(resolved, total_start):
+    chrome_out = resolved['chrome']
+    if not resolved.get('ok'):
+        return _error_result(chrome_out, message=resolved.get('message') or ERROR_GAME)
+
+    chosen_team = resolved.get('chosen_team')
+    if chosen_team is None:
+        return {'chrome': chrome_out, 'scope_store': empty_team_scope_store(chrome_out)}
+
+    team_opts = chrome_out.get('team_options') or []
     key = chrome_out['league']
     org_id = organization_for_league(key)
     selected_season = chrome_out['season_id']
@@ -189,21 +257,12 @@ def build_on_off_scope(
     chosen_opponent = chrome_out.get('opponent') or OPPONENT_ALL
     chosen_stadium = chrome_out.get('stadium') or STADIUM_ALL
     chosen_site = chrome_out.get('site') or SITE_ALL
-    stamp = chrome_out.get('stamp') or 'Last Update: —'
-
-    scope_key = (
-        str(org_id),
-        str(selected_season),
-        str(chosen_type or ''),
-        str(chosen_team),
-        str(chosen_opponent),
-        str(chosen_stadium),
-        str(chosen_site),
-    )
+    stamp = resolved['stamp']
+    scope_key = resolved['scope_key']
 
     cached = frame_store.get_on_off_scope(scope_key, expected_stamp=stamp)
     if cached is not None and isinstance(cached.get('scope_store'), dict):
-        return {'chrome': chrome_out, 'scope_store': cached['scope_store']}
+        return {'chrome': chrome_out, 'scope_store': dict(cached['scope_store'])}
 
     try:
         source = rotation_games(
@@ -280,7 +339,7 @@ def build_on_off_scope(
                 'pairs_buckets': None,
             },
         )
-        return {'chrome': chrome_out, 'scope_store': empty_store}
+        return {'chrome': chrome_out, 'scope_store': dict(empty_store)}
 
     facts_start = time.monotonic()
     try:
@@ -373,12 +432,15 @@ def build_on_off_scope(
         players_opp = []
 
     own_shirts = frame_store.get_team_shirts(str(chosen_team))
-    own_roster = {str(pid): {'shirtNumber': sh} for pid, sh in own_shirts.items()}
     roster_all, roster_played_in = aggregate_roster_on_off(
         per_game_fives,
         str(chosen_team),
         reg_minutes,
-        player_label_fn=lambda pid: shirt_label(pid, id_table, own_roster),
+        player_label_fn=lambda pid: {
+            'jersey': shirt_text(own_shirts.get(str(pid))),
+            'player_name': person_name(id_table, pid),
+            'player_full': person_full_name(id_table, pid),
+        },
     )
     agg_ms = round((time.monotonic() - agg_start) * 1000.0, 1)
 
@@ -455,7 +517,58 @@ def build_on_off_scope(
             pbp_ms, facts_ms, walk_ms, agg_ms, total_ms,
         )
 
-    return {'chrome': chrome_out, 'scope_store': scope_store}
+    return {'chrome': chrome_out, 'scope_store': dict(scope_store)}
+
+
+def compile_on_off_scope(
+    league,
+    season_id,
+    game_type,
+    team,
+    opponent=OPPONENT_ALL,
+    stadium=STADIUM_ALL,
+    site=SITE_ALL,
+):
+    """Compile one On/Off + WOWY scope from validated scalar filter keys only."""
+    total_start = time.monotonic()
+    resolved = on_off_chrome(
+        league,
+        season_id=season_id,
+        game_type=game_type,
+        team=team,
+        opponent=opponent,
+        stadium=stadium,
+        site=site,
+        reset=False,
+        honor_ttl=False,
+    )
+    return _compile_from_chrome(resolved, total_start)
+
+
+def build_on_off_scope(
+    league,
+    season_id=None,
+    game_type=None,
+    team=None,
+    opponent=OPPONENT_ALL,
+    stadium=STADIUM_ALL,
+    site=SITE_ALL,
+    reset=False,
+):
+    """Compile one On/Off + WOWY scope, cache full aggregates in frame_store, return ~2KB store."""
+    total_start = time.monotonic()
+    resolved = on_off_chrome(
+        league,
+        season_id=season_id,
+        game_type=game_type,
+        team=team,
+        opponent=opponent,
+        stadium=stadium,
+        site=site,
+        reset=reset,
+        honor_ttl=True,
+    )
+    return _compile_from_chrome(resolved, total_start)
 
 
 def get_scope_data(scope_store):

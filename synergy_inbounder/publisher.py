@@ -273,7 +273,7 @@ def peek_game(org, game_id):
 
 
 def game_pending(org, game_id):
-    """True while a build is running or the open game has never produced a snapshot."""
+    """True while a build is running or the open game has not completed its first attempt."""
     key = (org, str(game_id))
     with _LOCK:
         slot = _games.get(key)
@@ -281,6 +281,8 @@ def game_pending(org, game_id):
             return False
         if slot.get('pending'):
             return True
+        if slot.get('last_run') is not None:
+            return False
         return key not in _game_snaps
 
 
