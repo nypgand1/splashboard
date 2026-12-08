@@ -5,6 +5,7 @@
 *.sqlite-shm
 *.sqlite-journal
 docs/api_reference/
+docs/designs/
 scratch/
 .codebase-memory/
 .agents/

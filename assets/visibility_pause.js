@@ -1,16 +1,32 @@
-/* Pause background dcc.Interval polling when the browser tab is hidden. */
+/* Pause background dcc.Interval polling when the browser tab is hidden.
+ * Respects server-controlled data-*-poll-active="0" flags so returning a tab
+ * to the foreground never re-enables an interval that the page disabled.
+ */
 (function () {
-    var INTERVAL_IDS = ['home-interval', 'ts-interval', 'interval-component'];
+    var INTERVAL_ATTRS = {
+        'home-interval': 'data-home-poll-active',
+        'ts-interval': null,
+        'interval-component': 'data-game-poll-active'
+    };
+
+    function isPollActive(attrName) {
+        if (!attrName || !document.body) {
+            return true;
+        }
+        return document.body.getAttribute(attrName) !== '0';
+    }
 
     function syncVisibility() {
         if (!window.dash_clientside || typeof window.dash_clientside.set_props !== 'function') {
             return;
         }
         var hidden = Boolean(document.hidden);
-        for (var i = 0; i < INTERVAL_IDS.length; i += 1) {
-            var id = INTERVAL_IDS[i];
+        var ids = Object.keys(INTERVAL_ATTRS);
+        for (var i = 0; i < ids.length; i += 1) {
+            var id = ids[i];
+            var disabled = hidden || !isPollActive(INTERVAL_ATTRS[id]);
             try {
-                window.dash_clientside.set_props(id, {disabled: hidden});
+                window.dash_clientside.set_props(id, {disabled: disabled});
             } catch (_err) {
                 // Interval is not mounted on the current page.
             }

@@ -15,12 +15,17 @@ from synergy_inbounder.logs import auth as log_auth
 from synergy_inbounder.logs import data as log_data
 from synergy_inbounder.logs import payload as log_payload
 from synergy_inbounder.logs import unexpected as log_unexpected
-from synergy_inbounder.live_clock import scoreboard_from_pbp_frame
+from synergy_inbounder.live_clock import probe_pregame_period_id, scoreboard_from_pbp_frame
 from synergy_inbounder.names import display_name
-from synergy_inbounder.settings import organization_for_league, season_ids_for_organization
+from synergy_inbounder.settings import (
+    SYNERGY_EASL_ORGANIZATION_ID,
+    organization_for_league,
+    season_ids_for_organization,
+)
 from synergy_inbounder.parser import Parser
 from synergy_inbounder.frame_store import mark_stale
 from synergy_inbounder.publisher import (
+    PREGAME_CADENCE_SECONDS,
     READER_WAIT_MS,
     game_pending,
     note_game,
@@ -45,6 +50,8 @@ def _open_report(*args, **kwargs):
 from synergy_inbounder.game_status import (
     is_finished_status,
     is_live_play_status,
+    is_pre_tipoff_status,
+    normalize_status,
     status_bucket,
 )
 from synergy_reporter.column_winners import winning_indexes
@@ -141,6 +148,11 @@ from ui.game_tabs.pbp_report import (
     render_pbp_children,
     render_report_children,
 )
+from ui.game_tabs.pregame import (
+    build_pregame_roster_payload,
+    pregame_roster_skeleton,
+    render_pregame_roster_view,
+)
 from ui.game_tabs.rotation import (
     DEFAULT_ROTATION_VIEW,
     ROTATION_GRAPH_CONFIG,
@@ -217,45 +229,54 @@ def layout(game_id=None, league='plg'):
         # Game Info Banner Card (visible across all tabs)
         html.Div(id='game-info-banner-wrap'),
 
-        dmc.Tabs(
+        # Pre-tipoff Minimal Roster view (visible only while pre-tipoff)
+        html.Div(id='wrap-pregame', children=pregame_roster_skeleton(), style={'display': 'none'}),
+
+        html.Div(
             [
-                dmc.TabsList(
+                dmc.Tabs(
                     [
-                        dmc.TabsTab("Box Score", value="tab-bs", leftSection=icon("tabler:table", width=14)),
-                        dmc.TabsTab("Rotation", value="tab-rotation", leftSection=icon("tabler:chart-bar", width=14)),
-                        dmc.TabsTab("Shot Chart", value="tab-shot-chart", leftSection=icon("tabler:ball-basketball", width=14)),
-                        dmc.TabsTab("Lineup Stats", value="tab-lineup", leftSection=icon("tabler:users", width=14)),
-                        dmc.TabsTab("Matchups", value="tab-matchups", leftSection=icon("tabler:users-group", width=14)),
-                        dmc.TabsTab("Play-By-Play", value="tab-pbp", leftSection=icon("tabler:list-numbers", width=14)),
-                        dmc.TabsTab(
-                            "Report",
-                            value="tab-report",
-                            id="report-tab",
-                            leftSection=icon("tabler:file-text", width=14),
-                            style={"display": "none"},
-                        ),
+                        dmc.TabsList(
+                            [
+                                dmc.TabsTab("Box Score", value="tab-bs", leftSection=icon("tabler:table", width=14)),
+                                dmc.TabsTab("Rotation", value="tab-rotation", leftSection=icon("tabler:chart-bar", width=14)),
+                                dmc.TabsTab("Shot Chart", value="tab-shot-chart", leftSection=icon("tabler:ball-basketball", width=14)),
+                                dmc.TabsTab("Lineup Stats", value="tab-lineup", leftSection=icon("tabler:users", width=14)),
+                                dmc.TabsTab("Matchups", value="tab-matchups", leftSection=icon("tabler:users-group", width=14)),
+                                dmc.TabsTab("Play-By-Play", value="tab-pbp", leftSection=icon("tabler:list-numbers", width=14)),
+                                dmc.TabsTab(
+                                    "Report",
+                                    value="tab-report",
+                                    id="report-tab",
+                                    leftSection=icon("tabler:file-text", width=14),
+                                    style={"display": "none"},
+                                ),
+                            ],
+                        )
                     ],
-                )
+                    id="tabs",
+                    value="tab-bs",
+                    variant="default",
+                    className="braves-clean-tabs",
+                    style={
+                        "margin": "0 0 16px 0",
+                        "padding": "0",
+                        "borderBottom": "none",
+                    }
+                ),
+                _box_score_wrap(),
+                _rotation_wrap(hidden=True),
+                _shot_chart_wrap(hidden=True),
+                _pane('wrap-pbp', 'pane-pbp', 'table', hidden=True),
+                _lineup_wrap(hidden=True),
+                _matchup_wrap(hidden=True),
+                _pane('wrap-report', 'pane-report', 'table', hidden=True),
+                html.Div(id='pbp_table', style={'display': 'block'}),
             ],
-            id="tabs",
-            value="tab-bs",
-            variant="default",
-            className="braves-clean-tabs",
-            style={
-                "margin": "0 0 16px 0",
-                "padding": "0",
-                "borderBottom": "none",
-            }
+            id='game-tabs-shell',
+            style={'display': 'block'},
         ),
-        
-        _box_score_wrap(),
-        _rotation_wrap(hidden=True),
-        _shot_chart_wrap(hidden=True),
-        _pane('wrap-pbp', 'pane-pbp', 'table', hidden=True),
-        _lineup_wrap(hidden=True),
-        _matchup_wrap(hidden=True),
-        _pane('wrap-report', 'pane-report', 'table', hidden=True),
-        html.Div(id='pbp_table', style={'display': 'block'}),
+        dcc.Store(id='game-poll-active-sync'),
         
         # Background Stores & Intervals
         dcc.Interval(
@@ -500,9 +521,16 @@ def _info_dict(org, game_id):
         season_missing = season_raw is None or pd.isna(season_raw)
     except (TypeError, ValueError):
         season_missing = False
+    utc_raw = row.get('startTimeUTC')
+    try:
+        utc_missing = utc_raw is None or pd.isna(utc_raw)
+    except (TypeError, ValueError):
+        utc_missing = False
     return {
         'date': date_display,
         'time': time_display,
+        'start_time_local': dt_str,
+        'start_time_utc': '' if utc_missing else str(utc_raw),
         'venue': display_name(id_table, row.get('venueId')),
         'home_team': display_name(id_table, home_id),
         'away_team': display_name(id_table, away_id),
@@ -779,14 +807,65 @@ def render_game_info_banner(match_info_store):
     Input('match_info_store', 'data'),
 )
 def set_interval_disabled(match_info_store):
-    """Keep the reader on until a snapshot names an unplayed or void status."""
+    """Keep polling on for live-play and unconfirmed FINISHED; stop on CONFIRMED/unplayed/void."""
     info = safe_loads(match_info_store)
     if not info or info.get('_ui') == 'error':
         return False
-    status = info.get('status')
-    if is_live_play_status(status) or is_finished_status(status):
+    status = normalize_status(info.get('status'))
+    if status == 'CONFIRMED':
+        return True
+    if is_live_play_status(status) or status == 'FINISHED':
         return False
     return True
+
+
+@callback(
+    Output('wrap-pregame', 'children'),
+    Input('match_info_store', 'data'),
+)
+def render_pregame_pane(match_info_store):
+    info = safe_loads(match_info_store)
+    if not info or info.get('_ui') == 'error' or not info.get('pregame'):
+        return no_update
+    return render_pregame_roster_view(info.get('roster'), info)
+
+
+clientside_callback(
+    """
+    function(match_info_store) {
+        var info = {};
+        if (typeof match_info_store === 'string' && match_info_store) {
+            try { info = JSON.parse(match_info_store) || {}; } catch (_err) { info = {}; }
+        } else if (match_info_store && typeof match_info_store === 'object') {
+            info = match_info_store;
+        }
+        var status = String(info.status || '').trim();
+        var active = (
+            !status
+            || info._ui === 'error'
+            || status === 'PENDING'
+            || status === 'ABOUT_TO_START'
+            || status === 'WARM_UP'
+            || status === 'ON_PITCH'
+            || status === 'IN_PROGRESS'
+            || status === 'FINISHED'
+        );
+        if (document.body) {
+            document.body.setAttribute('data-game-poll-active', active ? '1' : '0');
+        }
+        var pregame = Boolean(info.pregame && info._ui !== 'error');
+        return [
+            pregame ? {display: 'none'} : {display: 'block'},
+            pregame ? {display: 'block'} : {display: 'none'},
+            active
+        ];
+    }
+    """,
+    Output('game-tabs-shell', 'style'),
+    Output('wrap-pregame', 'style'),
+    Output('game-poll-active-sync', 'data'),
+    Input('match_info_store', 'data'),
+)
 
 
 def _auth_storage_active():
@@ -1085,29 +1164,146 @@ def _snapshot_kind(status, stores):
     return 'idle'
 
 
+def _parse_tipoff_utc(info, org):
+    raw_utc = str((info or {}).get('start_time_utc') or '').strip()
+    if raw_utc:
+        try:
+            dt = pd.to_datetime(raw_utc, utc=True)
+            if not pd.isna(dt):
+                return dt.to_pydatetime()
+        except Exception:
+            pass
+    raw_local = str((info or {}).get('start_time_local') or '').strip()
+    if raw_local:
+        try:
+            dt = pd.to_datetime(raw_local)
+            if not pd.isna(dt):
+                py_dt = dt.to_pydatetime()
+                if py_dt.tzinfo is None:
+                    offset_hours = 9 if str(org) == SYNERGY_EASL_ORGANIZATION_ID else 8
+                    py_dt = py_dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=offset_hours)))
+                return py_dt.astimezone(datetime.timezone.utc)
+        except Exception:
+            pass
+    return None
+
+
+def _pregame_summary_probe_allowed(status, info, org, now_utc=None):
+    norm = normalize_status(status)
+    if norm in ('ABOUT_TO_START', 'WARM_UP', 'ON_PITCH'):
+        return True
+    if norm != 'PENDING':
+        return False
+    tipoff = _parse_tipoff_utc(info, org)
+    if tipoff is None:
+        return True
+    moment = datetime.datetime.now(tz=datetime.timezone.utc) if now_utc is None else now_utc
+    return moment >= (tipoff - datetime.timedelta(minutes=10))
+
+
+def _build_pregame_snapshot(org, game_id, status, shared_info):
+    import hashlib
+
+    from synergy_inbounder.communicator import Communicator
+
+    info = dict(shared_info) if isinstance(shared_info, dict) else {
+        'status': status,
+        'organization_id': org,
+    }
+    roster_error = False
+    roster_rows = []
+    try:
+        payload = Communicator.get_fixture_roster_synergy(org, game_id, fixture_status=status)
+        if isinstance(payload, dict) and isinstance(payload.get('data'), list):
+            roster_rows = payload['data']
+    except SynergyAuthError:
+        raise
+    except Exception as exc:
+        log_data.debug('pregame roster fetch failed game=%s: %s', game_id, exc)
+        roster_error = True
+    try:
+        id_table = Parser.parse_id_tables(org)
+    except SynergyAuthError:
+        raise
+    except Exception:
+        id_table = {}
+    info['pregame'] = True
+    info['roster'] = build_pregame_roster_payload(
+        roster_rows,
+        id_table,
+        away_id=info.get('away_team_id'),
+        away_name=info.get('away_team'),
+        home_id=info.get('home_team_id'),
+        home_name=info.get('home_team'),
+        error=roster_error,
+    )
+    serialized = json.dumps(info, ensure_ascii=False)
+    digest = hashlib.sha256(serialized.encode('utf-8')).hexdigest()
+    return {'stores': {'info': serialized}, 'kind': 'pregame', 'fingerprint': digest}
+
+
 def background_game_snapshot(org, game_id, league, previous, fingerprint, prefetch=False):
     """Build one game off the request. A matching fingerprint skips the payload."""
     try:
         status = lookup_game_status(game_id, org)
+    except SynergyAuthError:
+        log_auth.exception('publisher status auth failed game=%s', game_id)
+        err = _error_store(game_id=game_id)
+        return {
+            'stores': {key: err for key in _GAME_STORE_KEYS},
+            'kind': 'official',
+            'fingerprint': fingerprint,
+        }
     except Exception:
         log_unexpected.exception('publisher status failed game=%s', game_id)
         return {'unchanged': True, 'kind': 'live', 'fingerprint': fingerprint}
+    shared_info = None
+    if is_pre_tipoff_status(status):
+        if prefetch:
+            return {'unchanged': True, 'kind': 'pregame', 'fingerprint': fingerprint}
+        try:
+            shared_info = _info_dict(org, game_id)
+            if _pregame_summary_probe_allowed(status, shared_info, org):
+                probed_period = probe_pregame_period_id(
+                    org, game_id, min_interval_seconds=PREGAME_CADENCE_SECONDS,
+                )
+            else:
+                probed_period = None
+            if probed_period is not None and probed_period >= 1:
+                status = 'IN_PROGRESS'
+                if isinstance(shared_info, dict):
+                    shared_info = dict(shared_info)
+                    shared_info['status'] = 'IN_PROGRESS'
+            else:
+                return _build_pregame_snapshot(org, game_id, status, shared_info)
+        except SynergyAuthError:
+            log_auth.exception('pregame auth failed game=%s', game_id)
+            err = _error_store(game_id=game_id)
+            return {
+                'stores': {key: err for key in _GAME_STORE_KEYS},
+                'kind': 'official',
+                'fingerprint': fingerprint,
+            }
+        except Exception:
+            log_unexpected.exception('pregame snapshot failed game=%s', game_id)
+            return {'unchanged': True, 'kind': 'pregame', 'fingerprint': fingerprint}
     if is_live_play_status(status):
         if prefetch:
             return {'unchanged': True, 'kind': 'live', 'fingerprint': fingerprint}
         prev = previous or {}
-        shared_info = None
-        try:
-            shared_info = _info_dict(org, game_id)
-        except Exception:
-            shared_info = None
+        if shared_info is None:
+            try:
+                shared_info = _info_dict(org, game_id)
+            except Exception:
+                shared_info = None
+        prev_info = None if safe_loads(prev.get('info')).get('pregame') else prev.get('info')
         values = (
             update_bs_store(1, game_id, league, prev.get('bs'), _status=status),
             update_pbp_store(1, game_id, league, prev.get('pbp'), _status=status),
             update_lineup_store(1, game_id, league, prev.get('lineup'), _status=status),
             update_matchup_store(1, game_id, league, prev.get('matchup'), _status=status, _info=shared_info),
             update_rotation_store(1, game_id, league, prev.get('rotation'), _status=status, _info=shared_info),
-            update_match_info_store(1, game_id, league, prev.get('info'), _info=shared_info),
+            update_match_info_store(1, game_id, league, prev_info, _info=shared_info),
         )
         stores = _merge_game_stores(previous, values)
         return {'stores': stores, 'fingerprint': fingerprint, 'kind': 'live'}
@@ -1135,8 +1331,13 @@ def background_game_snapshot(org, game_id, league, previous, fingerprint, prefet
     }
 
 
-def _reader_interval(current, pending):
-    want = READER_WAIT_MS if pending else LIVE_CADENCE_SECONDS * 1000
+def _reader_interval(current, pending, pregame=False):
+    if pending:
+        want = READER_WAIT_MS
+    elif pregame:
+        want = PREGAME_CADENCE_SECONDS * 1000
+    else:
+        want = LIVE_CADENCE_SECONDS * 1000
     if current == want:
         return no_update
     return want
@@ -1176,7 +1377,9 @@ def read_game_drawer(n, game_id, league, bs, pbp, lineup, matchup, rotation, inf
     note_game(org, game_id, league)
     snap = peek_game(org, game_id)
     pending = game_pending(org, game_id)
-    interval_out = _reader_interval(interval, pending or snap is None)
+    snap_info = safe_loads((snap.get('stores') or {}).get('info')) if snap is not None else {}
+    is_pregame = bool(snap is not None and (snap.get('kind') == 'pregame' or snap_info.get('pregame')))
+    interval_out = _reader_interval(interval, pending or snap is None, pregame=is_pregame)
     if snap is None:
         return hold + (interval_out,)
     stores = snap.get('stores') or {}

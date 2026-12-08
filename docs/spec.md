@@ -149,12 +149,14 @@ Source enum: DataCore `FixturesModel.status` (14 values, stripped; unknown/empty
 | Bucket | Statuses | Uses `/live` | Game polling | Report tab | Home score / link |
 |---|---|---|---|---|---|
 | Unplayed | `SCHEDULED`, `IF_NEEDED`, `DRAFT`, `POSTPONED`, unknown, empty | No | Off | Hidden | `@` (static) |
-| Live-play | `PENDING`, `ABOUT_TO_START`, `WARM_UP`, `ON_PITCH`, `IN_PROGRESS` | Yes | 2s until first load completes, then 35s | Hidden | Link: `A : H` or `@` |
-| Finished | `FINISHED`, `CONFIRMED` | No | 2s until first load completes, then 35s (catches `FINISHED → CONFIRMED` stat corrections) | Shown (`admin`, `>= 1280px`) | Link: `A : H` or `@` |
+| Live-play (Pre-tipoff) | `PENDING`, `ABOUT_TO_START`, `WARM_UP`, `ON_PITCH` | `summary/live` only near tip-off (no 5-route `/live`) | 2s until first load, then 60s | Hidden (6 live tabs hidden; shows Minimal Roster view) | Link: `A : H` or `@` |
+| Live-play (`IN_PROGRESS`) | `IN_PROGRESS` | Yes (5 `LIVE_ROUTES`) | 2s until first load completes, then 35s | Hidden | Link: `A : H` or `@` |
+| Finished (`FINISHED`) | `FINISHED` | No | 2s until first load completes, then 35s (catches `FINISHED → CONFIRMED` stat corrections) | Shown (`admin`, `>= 1280px`) | Link: `A : H` or `@` |
+| Finished (`CONFIRMED`) | `CONFIRMED` | No | Off after first load | Shown (`admin`, `>= 1280px`) | Link: `A : H` or `@` |
 | Void | `CANCELLED`, `BYE` | No | Off | Hidden | `@` (static) |
 | Void (`ABANDONED`) | `ABANDONED` | No | Off | Hidden | Link: `A : H` or `@` |
 
-- **Adaptive polling & failure bounds**: Browser intervals (`home-interval`, `ts-interval`, `interval-component`) disable automatically while `document.hidden` is `true` (`assets/visibility_pause.js`). On Game pages, `read_game_drawer` polls at 2s only until the first attempt completes (`pending` clears after a failed attempt so bad/404 fixture IDs back off to 35s instead of looping at 2s). Leaving live-play switches banner, tabs, and interval together after the official bundle succeeds. Partial live stats failure keeps Box Score on its last success with `Refresh delayed. Showing the last update.` while PBP tabs advance.
+- **Adaptive polling & failure bounds**: Browser intervals (`home-interval`, `ts-interval`, `interval-component`) disable automatically while `document.hidden` is `true`, and `assets/visibility_pause.js` checks server-controlled `data-*-poll-active` flags so returning a tab to the foreground never re-enables an interval that was disabled for `CONFIRMED` or idle views. On Game pages, `read_game_drawer` polls at 2s only until the first attempt completes (`pending` clears after a failed attempt so bad/404 fixture IDs back off to 35s/60s instead of looping at 2s). Leaving live-play switches banner, tabs, and interval together after the official bundle succeeds. Partial live stats failure keeps Box Score on its last success with `Refresh delayed. Showing the last update.` while PBP tabs advance.
 
 ## Pages
 
@@ -289,6 +291,7 @@ Standalone player On/Off and With-or-Without-You (WOWY) analysis for authenticat
 **Route:** `/game/<league>/<game_id>` (`league` in `plg`/`easl`; `game_id` matches `^[A-Za-z0-9_-]{1,64}$`; invalid inputs show `Failed to load this view. Please try again later.` without calling Synergy; `/game/<fixtureId>` is not redirected).
 
 - **Game banner**: Score line (same 2-line narrow wrapping as Home) + `YYYY-MM-DD | HH:MM | Venue` + status badge `size="md"`. For `IN_PROGRESS`, time and score come from the loaded play-by-play's latest clock event (falling back to nearest earlier complete scoreboard and ignoring post-clock scoreless rows; `PENDING`/`ABOUT_TO_START`/`WARM_UP`/`ON_PITCH` stay tip-off `HH:MM` and `@`). The banner never calls `summary/live` so its score and clock stay synchronized with the loaded PBP tabs without spending extra live requests.
+- **Pre-tipoff Minimal Roster view (`PENDING`, `ABOUT_TO_START`, `WARM_UP`, `ON_PITCH`)**: Before tip-off (while no `summary/live` `periodId >= 1` is observed), `#game-tabs-shell` (all 7 tabs) stays hidden and `#wrap-pregame` displays a dimmed status note (`Tip-off pending — live stats will appear automatically once the game starts.`) plus two responsive `dmc.Paper` Game-Day Roster cards (Away then Home) grouping **Starters** and **Bench** from official `/roster` (or `Game-day roster not published yet.` when empty). Pre-tipoff polling runs every 60s without reserving the 5 `LIVE_ROUTES`; once `IN_PROGRESS` or `summary/live` `periodId >= 1` is observed, the page switches automatically to the 6-tab live view.
 - **7 Tabs (left to right, `dmc.Tabs`, default `tab-bs`, all panes use `dmc.Skeleton` with no `dcc.Loading`)**:
   1. [Box Score](#box-score-period-slices) (`tab-bs`)
   2. [Rotation](#rotation) (`tab-rotation`)

@@ -18,6 +18,8 @@ from inbound.cache.frame_store import REPORT_CACHE_LIMIT, report_pinned_ids
 from synergy_inbounder.live_budget import LIVE_CADENCE_SECONDS, WATCH_SECONDS
 
 OFFICIAL_REFRESH_SECONDS = 120
+PREGAME_CADENCE_SECONDS = 60
+PREGAME_WATCH_SECONDS = 150
 READER_WAIT_MS = 2000
 CONFIRMED_BATCH = 4
 PREFETCH_PBP_BATCH = 4
@@ -238,12 +240,13 @@ def active_watched_game_ids(org):
         }
 
 
-def _store_game_snap_locked(key, stores, fingerprint):
+def _store_game_snap_locked(key, stores, fingerprint, kind=None):
     if key in _game_snaps:
         del _game_snaps[key]
     _game_snaps[key] = {
         'stores': dict(stores),
         'fingerprint': fingerprint,
+        'kind': kind,
     }
     org = key[0]
     org_keys = [k for k in _game_snaps.keys() if k[0] == org]
@@ -269,6 +272,7 @@ def peek_game(org, game_id):
         return {
             'stores': dict(snap.get('stores') or {}),
             'fingerprint': snap.get('fingerprint'),
+            'kind': snap.get('kind'),
         }
 
 
@@ -302,7 +306,9 @@ def peek_season(org, season_id):
 def _expire(now):
     stale_games = [
         key for key, slot in _games.items()
-        if now - slot.get('seen', now) >= WATCH_SECONDS
+        if now - slot.get('seen', now) >= (
+            PREGAME_WATCH_SECONDS if slot.get('kind') == 'pregame' else WATCH_SECONDS
+        )
     ]
     for key in stale_games:
         _games.pop(key, None)
@@ -327,6 +333,20 @@ def _soon_game(now):
         return None
     due.sort()
     return due[0][2]
+
+
+def _pregame_game(now):
+    due = []
+    for key, slot in _games.items():
+        if slot.get('pending') or slot.get('kind') != 'pregame':
+            continue
+        last = slot.get('last_run')
+        if last is None or now - last >= PREGAME_CADENCE_SECONDS:
+            due.append((last or 0, key))
+    if not due:
+        return None
+    due.sort()
+    return due[0][1]
 
 
 def _official_game(now):
@@ -381,6 +401,9 @@ def _pick(now):
     game_key = _soon_game(now)
     if game_key is not None and _game_builder is not None:
         return ('game', game_key)
+    pregame_key = _pregame_game(now)
+    if pregame_key is not None and _game_builder is not None:
+        return ('game', pregame_key)
     season_key = _season_job(now)
     if season_key is not None and _season_step is not None:
         cycle = (_seasons.get(season_key) or {}).get('cycle') or {}
@@ -455,7 +478,9 @@ def _execute_game(key, now, epoch):
             slot['fingerprint'] = result.get('fingerprint')
         stores = result.get('stores')
         if stores and any(value is not None for value in stores.values()):
-            _store_game_snap_locked(key, stores, result.get('fingerprint'))
+            _store_game_snap_locked(
+                key, stores, result.get('fingerprint'), kind=slot['kind'],
+            )
 
 
 def _execute_prefetch_game(key, now, epoch):

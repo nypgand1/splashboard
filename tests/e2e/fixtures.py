@@ -8,6 +8,8 @@ VENUE_ID = 'venue-id'
 VENUE = 'Taipei Arena'
 
 LIVE_ID = 'live-regular'
+PENDING_ID = 'pending-regular'
+PENDING_LIVE_ID = 'pending-tipoff'
 UPCOMING_ID = 'up-playoff'
 FINISHED_ID = 'fin-regular'
 FINISHED_2_ID = 'fin-regular-2'
@@ -47,6 +49,8 @@ def id_table():
 def status_for(game_id):
     return {
         LIVE_ID: 'IN_PROGRESS',
+        PENDING_ID: 'PENDING',
+        PENDING_LIVE_ID: 'PENDING',
         UPCOMING_ID: 'SCHEDULED',
         FINISHED_ID: 'FINISHED',
         FINISHED_2_ID: 'CONFIRMED',
@@ -134,6 +138,28 @@ def season_df():
             'teamScoreHome': 90,
             'teamIdAway': AWAY_ID,
             'teamScoreAway': 85,
+        },
+        {
+            'startTimeLocal': '2026-03-01T21:00:00',
+            'fixtureId': PENDING_ID,
+            'fixtureType': 'REGULAR',
+            'venueId': VENUE_ID,
+            'status': 'PENDING',
+            'teamIdHome': HOME_ID,
+            'teamScoreHome': None,
+            'teamIdAway': AWAY_ID,
+            'teamScoreAway': None,
+        },
+        {
+            'startTimeLocal': '2026-03-01T22:00:00',
+            'fixtureId': PENDING_LIVE_ID,
+            'fixtureType': 'REGULAR',
+            'venueId': VENUE_ID,
+            'status': 'PENDING',
+            'teamIdHome': HOME_ID,
+            'teamScoreHome': None,
+            'teamIdAway': AWAY_ID,
+            'teamScoreAway': None,
         },
     ]
     return pd.DataFrame(rows)

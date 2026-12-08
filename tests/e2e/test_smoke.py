@@ -5,9 +5,12 @@ import time
 from tests.e2e.fixtures import (
     AWAY,
     CANCELLED_ID,
+    FINISHED_2_ID,
     FINISHED_ID,
     HOME,
     LIVE_ID,
+    PENDING_ID,
+    PENDING_LIVE_ID,
     UPCOMING_ID,
 )
 
@@ -2060,3 +2063,34 @@ def test_team_stats_game_logs_tab(page, e2e_server):
     # Clicking DATE navigates to the game page
     page.locator('#ts-game-logs a.ts-game-log-date-link').first.click()
     page.wait_for_url(f'**/game/plg/{FINISHED_ID}', timeout=15000)
+
+
+def test_pregame_pending_roster_view_transition_and_confirmed_poll_stop(page, e2e_server):
+    page.set_viewport_size({'width': 1280, 'height': 900})
+
+    # 1. Pre-tipoff PENDING fixture shows Minimal Roster view and hides all 7 game tab wrappers
+    page.goto(e2e_server + f'/game/plg/{PENDING_ID}', wait_until='domcontentloaded')
+    page.locator('#wrap-pregame .pregame-roster-card').first.wait_for(state='visible', timeout=20000)
+    assert page.locator('#wrap-pregame .pregame-roster-card').count() == 2
+    assert page.locator('#game-tabs-shell').is_visible() is False
+    pregame_text = page.locator('#wrap-pregame').inner_text()
+    assert 'Tip-off pending' in pregame_text
+    assert 'STARTERS' in pregame_text.upper()
+    assert 'BENCH' in pregame_text.upper()
+    assert '#None' not in pregame_text
+    assert page.evaluate("() => document.body.getAttribute('data-game-poll-active')") == '1'
+
+    # 2. PENDING fixture whose summary/live reports periodId >= 1 transitions to 6-tab live view
+    page.goto(e2e_server + f'/game/plg/{PENDING_LIVE_ID}', wait_until='domcontentloaded')
+    page.locator('#pane-bs table').first.wait_for(state='visible', timeout=20000)
+    assert page.locator('#game-tabs-shell').is_visible() is True
+    assert page.locator('#wrap-pregame').is_visible() is False
+    assert page.locator('#report-tab').is_visible() is False
+
+    # 3. Settled CONFIRMED game disables polling (data-game-poll-active="0")
+    page.goto(e2e_server + f'/game/plg/{FINISHED_2_ID}', wait_until='domcontentloaded')
+    page.locator('#pane-bs table').first.wait_for(state='visible', timeout=20000)
+    page.wait_for_function(
+        "() => document.body.getAttribute('data-game-poll-active') === '0'",
+        timeout=10000,
+    )

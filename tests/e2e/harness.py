@@ -81,7 +81,14 @@ def apply_patches():
             if callable(attr):
                 setattr(communicator.Communicator, name, staticmethod(_blocked))
 
-    from tests.e2e.fixtures import AWAY_ID, FINISHED_2_ID, FINISHED_ID, FINISHED_PLAYOFF_ID, HOME_ID
+    from tests.e2e.fixtures import (
+        AWAY_ID,
+        FINISHED_2_ID,
+        FINISHED_ID,
+        FINISHED_PLAYOFF_ID,
+        HOME_ID,
+        PENDING_LIVE_ID,
+    )
 
     def _stats_dict(pts, two_m, two_a, three_m, three_a, ftm, fta, ast, tov, mins='PT200M'):
         return {
@@ -245,6 +252,13 @@ def apply_patches():
     )
     communicator.Communicator.get_game_player_stats_synergy = staticmethod(
         lambda _org_id, fixture_id, *_a, **_k: _roster_payload(fixture_id)
+    )
+    communicator.Communicator.get_fixture_live_summary = staticmethod(
+        lambda _org_id, fixture_id, *_a, **_k: (
+            {'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT11M50S'}}]}
+            if str(fixture_id) == PENDING_LIVE_ID
+            else {'data': []}
+        )
     )
 
 

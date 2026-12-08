@@ -2,13 +2,13 @@
 """Fixture status buckets shared by Home, Game, and live/official routing."""
 
 FINISHED_STATUSES = frozenset({'FINISHED', 'CONFIRMED'})
-LIVE_PLAY_STATUSES = frozenset({
+PRE_TIPOFF_STATUSES = frozenset({
     'PENDING',
     'ABOUT_TO_START',
     'WARM_UP',
     'ON_PITCH',
-    'IN_PROGRESS',
 })
+LIVE_PLAY_STATUSES = PRE_TIPOFF_STATUSES | frozenset({'IN_PROGRESS'})
 UNPLAYED_STATUSES = frozenset({'SCHEDULED', 'IF_NEEDED', 'DRAFT', 'POSTPONED'})
 VOID_STATUSES = frozenset({'CANCELLED', 'BYE'})
 ABANDONED_STATUSES = frozenset({'ABANDONED'})
@@ -69,6 +69,10 @@ def is_finished_status(status):
 
 def is_live_play_status(status):
     return status_bucket(status) == BUCKET_LIVE
+
+
+def is_pre_tipoff_status(status):
+    return normalize_status(status) in PRE_TIPOFF_STATUSES
 
 
 def score_is_clickable(status):

@@ -15,6 +15,7 @@ from synergy_reporter.rotation import _parse_scores
 _LOCK = threading.Lock()
 _CLOCKS = {}
 _LAST_ATTEMPT = {}
+_PREGAME_ATTEMPT = {}
 _SUMMARY_FLIGHT = SingleflightGroup()
 
 
@@ -22,6 +23,7 @@ def clear_live_clocks():
     with _LOCK:
         _CLOCKS.clear()
         _LAST_ATTEMPT.clear()
+        _PREGAME_ATTEMPT.clear()
 
 
 def format_period_clock(period_id, clock):
@@ -236,6 +238,69 @@ def _summary_clock(payload):
     elif isinstance(data, dict):
         item = data
     return _clock_pair(item)
+
+
+def summary_period_id(payload):
+    """Extract a positive integer periodId from a summary/live response, or None."""
+    status, _clock = _summary_clock(payload)
+    if not isinstance(status, dict):
+        return None
+    raw = status.get('periodId')
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 1 else None
+
+
+def probe_pregame_period_id(org_id, fixture_id, min_interval_seconds=60.0, now_fn=time.monotonic):
+    """Probe summary/live at most once per interval for a pre-tipoff fixture.
+
+    Skips when this organization already has active IN_PROGRESS live clocks so
+    Home live clocks are not starved of the 2 req/min summary quota.
+    Re-raises SynergyAuthError fail-closed.
+    """
+    from synergy_inbounder.communicator import (
+        Communicator,
+        SynergyApiError,
+        SynergyAuthError,
+    )
+
+    if not org_id or not fixture_id:
+        return None
+    org = str(org_id)
+    fid = str(fixture_id)
+    now = now_fn()
+    with _LOCK:
+        if any(o == org for o, _ in _CLOCKS.keys()):
+            return None
+        last = _PREGAME_ATTEMPT.get((org, fid))
+        if last is not None and (now - last) < float(min_interval_seconds):
+            return None
+    try:
+        payload = _SUMMARY_FLIGHT.do(
+            (org, fid),
+            lambda: Communicator.get_fixture_live_summary(org_id, fixture_id),
+        )
+    except SynergyAuthError:
+        raise
+    except SynergyApiError as exc:
+        text = str(exc).lower()
+        if 'budget' not in text and '429' not in text:
+            with _LOCK:
+                _PREGAME_ATTEMPT[(org, fid)] = now_fn()
+        return None
+    except Exception as exc:
+        from synergy_inbounder.logs import data as log_data
+        log_data.debug('pregame summary probe unavailable fixture=%s: %s', fid, exc)
+        with _LOCK:
+            _PREGAME_ATTEMPT[(org, fid)] = now_fn()
+        return None
+    with _LOCK:
+        _PREGAME_ATTEMPT[(org, fid)] = now_fn()
+    return summary_period_id(payload)
 
 
 def _clock_pair(item):
