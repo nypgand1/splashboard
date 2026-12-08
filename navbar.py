@@ -132,8 +132,13 @@ def create_navbar(user=None):
         [brand_link, credit],
         className='app-navbar-brand',
     )
+    is_admin = getattr(user, 'role', None) == 'admin'
+    visible_links = [
+        page for page in PAGE_LINKS
+        if page.get('section') != 'on-off' or is_admin
+    ]
     links = dmc.Group(
-        [_page_anchor(page) for page in PAGE_LINKS],
+        [_page_anchor(page) for page in visible_links],
         className='app-page-links',
         gap=6,
         align='center',

@@ -1216,38 +1216,141 @@ class OnOffPageAndAuthTests(unittest.TestCase):
             self.assertEqual(rot_mock.call_count, 0)
             self.assertEqual(http_mock.call_count, 0)
 
-    def test_auth_gate_protects_on_off_for_anonymous_and_allows_member_and_admin(self):
+    def test_auth_gate_restricts_on_off_to_admin_and_blocks_member_and_demoted(self):
         import os
         import tempfile
         import time
 
+        from dash import no_update
+        from dash.exceptions import PreventUpdate
         from starlette.testclient import TestClient
 
         import app
+        import pages.on_off as on_off_page
         from auth.config import load_config
         from auth.cookie import COOKIE_NAME, sign_session
+        from auth.current import Principal, reset, set_principal
         from auth.gate import is_public_path
+        from auth.guard import DENIAL_MESSAGE, is_admin
         from auth.policy import LOCKED_ADMIN
         from auth.store import connect_path
+        from synergy_inbounder.communicator import Communicator
+        from synergy_reporter import on_off as reporter_on_off
+        from ui.components import to_jsonable
 
         self.assertFalse(is_public_path('/on-off'))
         cfg = load_config()
         with tempfile.TemporaryDirectory() as tmp:
-            store = connect_path(os.path.join(tmp, 'auth.db'), bootstrap={LOCKED_ADMIN})
+            db_path = os.path.join(tmp, 'auth.db')
+            store = connect_path(db_path, bootstrap={LOCKED_ADMIN})
             store.add_user(LOCKED_ADMIN, 'member@example.com', 'member')
+
+            # Direct layout and all 5 server callbacks fail closed for member
+            member_tok = set_principal(Principal('member@example.com', 'member', int(time.time())))
+            try:
+                self.assertFalse(is_admin())
+                denied_layout = str(to_jsonable(on_off_page.layout()))
+                self.assertIn(DENIAL_MESSAGE, denied_layout)
+                self.assertNotIn('oo-tabs', denied_layout)
+                self.assertNotIn('oo-scope-store', denied_layout)
+
+                with patch.object(reporter_on_off, 'on_off_chrome', side_effect=AssertionError('must not run')), \
+                        patch.object(reporter_on_off, 'compile_on_off_scope', side_effect=AssertionError('must not run')), \
+                        patch.object(Communicator, 'get_synergy', side_effect=AssertionError('must not call Synergy')):
+                    chrome_cand = on_off_page.apply_on_off_chrome(
+                        {'nonce': 3}, 'PLG', None, None, None, 'all', 'all', 'all', None,
+                    )
+                    self.assertEqual(chrome_cand['nonce'], 3)
+                    self.assertEqual(chrome_cand['scope_candidate']['scope_store']['meta']['status'], 'error')
+                    self.assertEqual(chrome_cand['scope_candidate']['scope_store']['meta']['message'], DENIAL_MESSAGE)
+                    self.assertEqual(chrome_cand['scope_candidate']['scope_store']['players_own'], [])
+
+                    job_cand = on_off_page.run_on_off_job({'nonce': 4, 'league': 'PLG'}, intent={'nonce': 4})
+                    self.assertEqual(job_cand['nonce'], 4)
+                    self.assertEqual(job_cand['scope_store']['meta']['status'], 'error')
+                    self.assertEqual(job_cand['scope_store']['meta']['message'], DENIAL_MESSAGE)
+
+                    with self.assertRaises(PreventUpdate):
+                        on_off_page.sync_scope_chrome({'meta': {'status': 'ok'}})
+
+                    s1, b1 = on_off_page.render_tab1_roster({'meta': {'status': 'ok'}}, False, 'tab-roster', [], [], None)
+                    self.assertIs(s1, no_update)
+                    self.assertIn(DENIAL_MESSAGE, str(to_jsonable(b1)))
+
+                    s2, b2 = on_off_page.render_tab2_wowy({'meta': {'status': 'ok'}}, ['own:p1', 'own:p2'], 'tab-wowy')
+                    self.assertIs(s2, no_update)
+                    self.assertIn(DENIAL_MESSAGE, str(to_jsonable(b2)))
+            finally:
+                reset(member_tok)
+
+            # Missing principal with configured AUTH_DB_PATH fails closed
+            none_tok = set_principal(None)
+            try:
+                configured = type(cfg)(
+                    cfg.session_secret, cfg.public_base_url, cfg.https_only,
+                    cfg.bootstrap, db_path, False,
+                )
+                with patch('auth.guard.load_config', return_value=configured):
+                    self.assertFalse(is_admin())
+                    self.assertIn(DENIAL_MESSAGE, str(to_jsonable(on_off_page.layout())))
+            finally:
+                reset(none_tok)
+
+            # End-to-end ASGI: anonymous 303, member hidden from navbar + denied on forged POST,
+            # mid-session demotion takes effect immediately, admin allowed.
             with patch('auth.gate.get_store', return_value=store):
                 with TestClient(app.server, base_url=cfg.public_base_url, follow_redirects=False) as client:
                     anon = client.get('/on-off')
                     self.assertEqual(anon.status_code, 303)
                     self.assertEqual(anon.headers.get('location'), '/login?next=%2Fon-off')
 
-                    for email, role in (('member@example.com', 'member'), (LOCKED_ADMIN, 'admin')):
-                        cookie = sign_session(
-                            {'email': email, 'role': role, 'issued_at': int(time.time())},
-                            cfg.session_secret,
-                        )
-                        resp = client.get('/on-off', cookies={COOKIE_NAME: cookie})
-                        self.assertEqual(resp.status_code, 200)
+                    # Cookie claims role='admin' but live auth.db says 'member' (mid-session demotion)
+                    demoted_cookie = sign_session(
+                        {'email': 'member@example.com', 'role': 'admin', 'issued_at': int(time.time())},
+                        cfg.session_secret,
+                    )
+                    layout_resp = client.get('/_dash-layout', cookies={COOKIE_NAME: demoted_cookie})
+                    self.assertEqual(layout_resp.status_code, 200)
+                    self.assertNotIn('app-section-on-off', layout_resp.text)
+
+                    # Forged POST /_dash-update-component targeting apply_on_off_chrome returns denial, zero data
+                    forged = client.post(
+                        '/_dash-update-component',
+                        cookies={COOKIE_NAME: demoted_cookie},
+                        headers={'Origin': cfg.public_base_url, 'Sec-Fetch-Site': 'same-origin'},
+                        json={
+                            'output': 'oo-chrome-candidate.data',
+                            'outputs': {'id': 'oo-chrome-candidate', 'property': 'data'},
+                            'inputs': [{'id': 'oo-intent', 'property': 'data', 'value': {'nonce': 1}}],
+                            'changedPropIds': ['oo-intent.data'],
+                            'state': [
+                                {'id': 'oo-league', 'property': 'value', 'value': 'PLG'},
+                                {'id': 'oo-season', 'property': 'value', 'value': None},
+                                {'id': 'oo-game-type', 'property': 'value', 'value': None},
+                                {'id': 'oo-team', 'property': 'value', 'value': None},
+                                {'id': 'oo-opponent', 'property': 'value', 'value': 'all'},
+                                {'id': 'oo-stadium', 'property': 'value', 'value': 'all'},
+                                {'id': 'oo-site', 'property': 'value', 'value': 'all'},
+                                {'id': 'oo-applied', 'property': 'data', 'value': None},
+                            ],
+                        },
+                    )
+                    self.assertEqual(forged.status_code, 200)
+                    body = forged.json()
+                    cand = body['response']['oo-chrome-candidate']['data']
+                    self.assertEqual(cand['scope_candidate']['scope_store']['meta']['status'], 'error')
+                    self.assertEqual(cand['scope_candidate']['scope_store']['meta']['message'], DENIAL_MESSAGE)
+                    self.assertEqual(cand['scope_candidate']['scope_store']['players_own'], [])
+
+                    admin_cookie = sign_session(
+                        {'email': LOCKED_ADMIN, 'role': 'admin', 'issued_at': int(time.time())},
+                        cfg.session_secret,
+                    )
+                    admin_layout = client.get('/_dash-layout', cookies={COOKIE_NAME: admin_cookie})
+                    self.assertEqual(admin_layout.status_code, 200)
+                    self.assertIn('app-section-on-off', admin_layout.text)
+                    admin_page = client.get('/on-off', cookies={COOKIE_NAME: admin_cookie})
+                    self.assertEqual(admin_page.status_code, 200)
 
 
 if __name__ == '__main__':

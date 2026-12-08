@@ -133,3 +133,4 @@ def test_member_hides_report_tab_on_desktop(context, page, e2e_server):
     page.locator('#pane-bs table').first.wait_for(state='attached', timeout=20000)
     page.wait_for_timeout(600)
     assert page.locator('#report-tab').is_visible() is False
+    assert page.locator('.app-page-link.app-section-on-off').count() == 0

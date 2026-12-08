@@ -1547,8 +1547,12 @@ class NavbarDmcContractTests(unittest.TestCase):
         self.assertEqual(logout_icons[0]['props'].get('width'), 16)
         self.assertEqual(logout_icons[0]['props'].get('height'), 16)
         self.assertNotIn('Admin', str(spec))
+        self.assertNotIn('On/Off', str(spec))
+        self.assertNotIn('app-section-on-off', str(spec))
 
         admin_spec = to_jsonable(create_navbar(SimpleNamespace(email='admin@example.com', role='admin')))
+        self.assertIn('On/Off', str(admin_spec))
+        self.assertIn('app-section-on-off', str(admin_spec))
         admin_icons = [
             node for node in _walk_layout(admin_spec)
             if node.get('props', {}).get('icon') == 'tabler:settings'

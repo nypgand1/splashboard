@@ -7,6 +7,7 @@ from dash import ALL, Input, Output, State, callback, clientside_callback, ctx, 
 from dash.exceptions import PreventUpdate
 import dash_mantine_components as dmc
 
+from auth.guard import DENIAL_MESSAGE as _DENIAL, is_admin
 from domain.on_off import (
     aggregate_wowy_combinations,
     next_on_off_sort,
@@ -34,7 +35,7 @@ from synergy_reporter.on_off import (
 from synergy_reporter.team_season import OPPONENT_ALL_LABEL, SITE_OPTIONS, STADIUM_ALL_LABEL
 from ui.components import filter_cluster, last_update_line, sized_select, to_jsonable
 from ui.tables.on_off_cards import render_roster_on_off_view, render_wowy_view
-from ui_kit import empty_state, error_alert, filter_control, icon
+from ui_kit import empty_state, error_alert, filter_control, icon, require_admin
 
 dash.register_page(__name__, name='Splashboard TFB | On/Off', top_nav=True, path='/on-off')
 
@@ -76,6 +77,9 @@ def wowy_skeleton():
 
 
 def layout():
+    if not is_admin():
+        return dmc.Container(dmc.Text(_DENIAL), px='md', py='md')
+
     league = LEAGUE_PLG
     season_id = default_season_id(league)
 
@@ -579,6 +583,25 @@ def _resolve_tab_sort(
     return True, no_update, current_sort
 
 
+def _denied_chrome_candidate(
+    intent, league, season, game_type, team, opponent, stadium, site, applied,
+):
+    nonce = int(intent.get('nonce') or 0) if isinstance(intent, dict) else 0
+    return _chrome_error_candidate(
+        nonce, league, season, game_type, team, opponent, stadium, site,
+        message=_DENIAL,
+    )
+
+
+def _denied_job_candidate(job, intent=None):
+    job_nonce = int(job.get('nonce') or 0) if isinstance(job, dict) else 0
+    return {'nonce': job_nonce, 'scope_store': error_scope_store(None, message=_DENIAL)}
+
+
+def _denied_tab_output(*_args, **_kwargs):
+    return no_update, error_alert(_DENIAL)
+
+
 # 2. Server Stage 1 (Chrome): schedule metadata only, zero PBP/lineup walks
 @callback(
     Output('oo-chrome-candidate', 'data'),
@@ -592,6 +615,7 @@ def _resolve_tab_sort(
     State('oo-site', 'value'),
     State('oo-applied', 'data'),
 )
+@require_admin(on_denied=_denied_chrome_candidate)
 def apply_on_off_chrome(
     intent, league, season, game_type, team, opponent, stadium, site, applied,
 ):
@@ -818,6 +842,7 @@ clientside_callback(
     State('oo-intent', 'data'),
     prevent_initial_call=True,
 )
+@require_admin(on_denied=_denied_job_candidate)
 def run_on_off_job(job, intent=None):
     if not isinstance(job, dict):
         raise PreventUpdate
@@ -922,6 +947,7 @@ clientside_callback(
     Input('oo-scope-store', 'data'),
     prevent_initial_call=True,
 )
+@require_admin()
 def sync_scope_chrome(scope_store):
     if not isinstance(scope_store, dict):
         raise PreventUpdate
@@ -1078,6 +1104,7 @@ clientside_callback(
     State('oo-intent', 'data'),
     prevent_initial_call=True,
 )
+@require_admin(on_denied=_denied_tab_output)
 def render_tab1_roster(
     scope_store, played_in, active_tab, _sort_clicks, _reset_clicks, current_sort, intent=None,
 ):
@@ -1120,6 +1147,7 @@ def render_tab1_roster(
     State('oo-intent', 'data'),
     prevent_initial_call=True,
 )
+@require_admin(on_denied=_denied_tab_output)
 def render_tab2_wowy(
     scope_store, selected_values, active_tab,
     _sort_clicks=None, _reset_clicks=None, current_sort=None, intent=None,

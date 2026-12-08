@@ -687,8 +687,15 @@ def test_on_off_wowy_picker_2x2_grid_sorting_and_filter_switching(page, e2e_serv
     assert page_errors == []
 
 
-def test_on_off_auth_gate_member_allowed_and_anonymous_redirect(context, page, e2e_server):
+def test_on_off_auth_gate_member_denied_and_anonymous_redirect(context, page, e2e_server):
     member_email = 'member-on-off@example.com'
+    page.set_viewport_size({'width': 1280, 'height': 900})
+
+    # Admin sees On/Off in navbar and can load /on-off
+    page.goto(e2e_server + '/on-off', wait_until='domcontentloaded')
+    _wait_tab1_ready(page)
+    assert page.locator('.app-page-link.app-section-on-off').get_attribute('aria-current') == 'page'
+
     page.goto(e2e_server + '/admin', wait_until='domcontentloaded')
     page.locator('#admin-email').wait_for(state='visible', timeout=15000)
     page.locator('#admin-email').fill(member_email)
@@ -711,10 +718,51 @@ def test_on_off_auth_gate_member_allowed_and_anonymous_redirect(context, page, e
         'sameSite': 'Lax',
     }])
 
-    page.set_viewport_size({'width': 1280, 'height': 900})
+    # Member sees no On/Off link in navbar on Home
+    page.goto(e2e_server + '/', wait_until='domcontentloaded')
+    page.locator('#app-page-nav').wait_for(state='visible', timeout=15000)
+    assert page.locator('.app-page-link.app-section-on-off').count() == 0
+
+    # Member navigating directly to /on-off gets access-denied view and no On/Off UI
     page.goto(e2e_server + '/on-off', wait_until='domcontentloaded')
-    _wait_tab1_ready(page)
-    assert page.locator('.app-page-link.app-section-on-off').get_attribute('aria-current') == 'page'
+    body = page.locator('.app-main-content')
+    body.wait_for(state='visible', timeout=15000)
+    page.get_by_text("You don't have access to this page.", exact=False).wait_for(state='visible', timeout=15000)
+    assert page.locator('.app-page-link.app-section-on-off').count() == 0
+    assert page.locator('#oo-tabs').count() == 0
+    assert page.locator('#oo-tab1-body').count() == 0
+
+    # Forged POST /_dash-update-component targeting oo-* callbacks fails closed with zero data
+    forged = page.evaluate(
+        """async () => {
+            const resp = await fetch('/_dash-update-component', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    output: 'oo-chrome-candidate.data',
+                    outputs: {id: 'oo-chrome-candidate', property: 'data'},
+                    inputs: [{id: 'oo-intent', property: 'data', value: {nonce: 1}}],
+                    changedPropIds: ['oo-intent.data'],
+                    state: [
+                        {id: 'oo-league', property: 'value', value: 'PLG'},
+                        {id: 'oo-season', property: 'value', value: null},
+                        {id: 'oo-game-type', property: 'value', value: null},
+                        {id: 'oo-team', property: 'value', value: null},
+                        {id: 'oo-opponent', property: 'value', value: 'all'},
+                        {id: 'oo-stadium', property: 'value', value: 'all'},
+                        {id: 'oo-site', property: 'value', value: 'all'},
+                        {id: 'oo-applied', property: 'data', value: null}
+                    ]
+                })
+            });
+            return {status: resp.status, body: await resp.json()};
+        }"""
+    )
+    assert forged['status'] == 200
+    cand = forged['body']['response']['oo-chrome-candidate']['data']
+    assert cand['scope_candidate']['scope_store']['meta']['status'] == 'error'
+    assert cand['scope_candidate']['scope_store']['meta']['message'] == "You don't have access to this page."
+    assert cand['scope_candidate']['scope_store']['players_own'] == []
 
     # Unauthenticated visit redirects to /login?next=%2Fon-off
     context.clear_cookies()

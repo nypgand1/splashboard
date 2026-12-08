@@ -6,6 +6,7 @@ from dash import ALL, Input, Output, State, callback, dcc, html, no_update, regi
 import dash_mantine_components as dmc
 
 from auth.current import get as current_principal
+from auth.guard import DENIAL_MESSAGE as _DENIAL, check_admin_db
 from auth.policy import LOCKED_ADMIN, is_permanent_admin
 from auth.store import StoreUnavailable, get_store
 from ui.components import empty_state, error_alert
@@ -23,7 +24,6 @@ _MESSAGES = {
     'removed': 'Removed.',
     'missing': 'That email is not on the list.',
 }
-_DENIAL = "You don't have access to this page."
 _LOAD_ERROR = 'Could not load this page. Try again later.'
 _SAVE_ERROR = 'Could not save this change. Try again later.'
 
@@ -60,16 +60,7 @@ def _flash_for(code):
 
 
 def _guard():
-    user = current_principal()
-    if user is None or not getattr(user, 'email', None):
-        return None, 'denied'
-    try:
-        role = get_store().role_for(user.email)
-    except StoreUnavailable:
-        return None, 'down'
-    if role != 'admin':
-        return None, 'denied'
-    return user.email, None
+    return check_admin_db()
 
 
 def _roster_rows():
