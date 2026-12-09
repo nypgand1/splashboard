@@ -525,12 +525,11 @@ def load_fixture_facts(
         pbp = game.get('pbp')
         if pbp is not None and not getattr(pbp, 'empty', True):
             return True
-        if normalize_status(game.get('status')) != 'CONFIRMED':
-            return False
         fid = game.get('fixture_id')
+        confirmed = normalize_status(game.get('status')) == 'CONFIRMED'
         return (
-            get_rotation_summary(org_id, fid, allow_confirmed=True) is not None
-            or get_lineup_summary(org_id, fid, allow_confirmed=True) is not None
+            get_rotation_summary(org_id, fid, allow_confirmed=confirmed) is not None
+            or get_lineup_summary(org_id, fid, allow_confirmed=confirmed) is not None
         )
 
     pending = [

@@ -55,6 +55,7 @@ Smoke drives a local app with fixtures. It does not call live Synergy. `tests/e2
 | `AUTH_BOOTSTRAP_ADMINS` | Comma-separated extra permanent admins |
 | `PUBLIC_BASE_URL` | `http://localhost:8050` locally, `https://splashboard.fly.dev` on Fly |
 | `AUTH_DB_PATH` | Optional SQLite path; default off Fly is `.auth/auth.db` (must be `/data/auth.db` on Fly) |
+| `SEASON_CACHE_DB_PATH` | Optional SQLite path for latest-season snapshots; default off Fly is `.cache/season_cache.db` (`/data/season_cache.db` on Fly) |
 
 Hosts, organization ids, and both season tables live in `synergy_inbounder/settings.py`. They are committed in git. Do **not** put credentials in `fly.toml` `[env]`.
 
@@ -71,13 +72,13 @@ fly secrets set \
 fly deploy
 ```
 
-Set secrets before the first deploy. Subsequent `fly deploy` runs preserve existing secrets. On Fly, the `splashboard_auth` 1 GB volume must be mounted at `/data` (resolving `AUTH_DB_PATH` to `/data/auth.db`), `fly.toml` uses `strategy = "immediate"` (single machine) with `min_machines_running = 0` (`auto_stop`) and `--workers 1`, and FastAPI compresses responses (`GZipMiddleware`, `minimum_size=1000`). See [Authentication](docs/spec.md#authentication).
+Set secrets before the first deploy. Subsequent `fly deploy` runs preserve existing secrets. On Fly, the `splashboard_auth` 1 GB volume must be mounted at `/data` (storing both `/data/auth.db` and `/data/season_cache.db`), `fly.toml` uses `strategy = "immediate"` (single machine) with `min_machines_running = 0`, `auto_stop_machines = "suspend"`, and `--workers 1`, and FastAPI compresses responses (`GZipMiddleware`, `minimum_size=1000`). See [Authentication](docs/spec.md#authentication).
 
 Dash links each file in `assets/` with `?m=` set to a content hash (`asset_url.py`), not the file mtime. The Paketo buildpack freezes mtimes at 1980-01-01, so an mtime query never changes and a mobile browser would keep previous CSS and JS.
 
 ## Architecture
 
-- `inbound/` & `synergy_inbounder/`: Synergy HTTP client, parallel wave runner, repository facades (`inbound/repository.py`), priority publisher (`synergy_inbounder/publisher.py`), and 3-module cache (`inbound/cache/catalog_cache.py`, `inbound/cache/frame_store.py`, `inbound/cache/live_cache.py`) with `SingleflightGroup` (`inbound/cache/singleflight.py`).
+- `inbound/` & `synergy_inbounder/`: Synergy HTTP client, parallel wave runner, repository facades (`inbound/repository.py`), priority publisher (`synergy_inbounder/publisher.py`), unified wall-clock (`inbound/cache/wall_clock.py`), persistent latest-season SQLite store (`inbound/cache/season_store.py`), and 3-module cache (`inbound/cache/catalog_cache.py`, `inbound/cache/frame_store.py`, `inbound/cache/live_cache.py`) with `SingleflightGroup` (`inbound/cache/singleflight.py`).
 - `domain/`: Pure basketball calculation and domain rules (`clocks.py`, `periods.py`, `rates.py`, `ids.py`, `lineups.py`, `schedule_filters.py`, `shot_zones.py`). `synergy_reporter/` orchestrates post-game reports, rotation timelines, and season aggregations over `domain/`.
 - `ui/`: Design tokens (`ui/tokens.py`), shared DMC components (`ui/components.py`), shared 4-card DMC and AG Grid table builders (`ui/tables/stat_cards.py`, `ui/tables/ag_grid.py`), Plotly/SVG chart renderers (`ui/charts/rotation_fig.py`, `ui/charts/shot_svg.py`), and Game tab controllers (`ui/game_tabs/`).
 - `pages/`: Dash `use_pages` route entrypoints (`pages/home.py`, `pages/game.py`, `pages/team_stats.py`, `pages/on_off.py`, `pages/admin.py`).

@@ -95,7 +95,7 @@ class TeamStatsCallbackTests(unittest.TestCase):
         clientside = [item for item in listed if item.get('clientside_function')]
         server = [item for item in listed if not item.get('clientside_function')]
         self.assertEqual(len(clientside), 3)
-        self.assertEqual(len(server), 4)
+        self.assertEqual(len(server), 3)
         intent_body = next(
             item for item in clientside
             if _pairs(item['inputs']) == [('ts-intent', 'data')]
@@ -136,27 +136,17 @@ class TeamStatsCallbackTests(unittest.TestCase):
         self.assertTrue(bridge[0]['prevent_initial_call'])
 
         render = [item for item in server if 'ts-job.data' in item['output']]
-        drawer = [
-            item for item in server
-            if _pairs(item['inputs']) == [('ts-interval', 'n_intervals')]
-        ]
         sort_cb = [
             item for item in server
             if any('ts-sort-th' in str(dep.get('id')) for dep in item['inputs'])
         ]
         self.assertEqual(len(render), 1)
-        self.assertEqual(len(drawer), 1)
         self.assertEqual(len(sort_cb), 1)
         download = [
             item for item in server
-            if item not in render and item not in drawer and item not in sort_cb
+            if item not in render and item not in sort_cb
         ]
         self.assertEqual(len(download), 1)
-        # Dash stores initial_duplicate as "do not skip the first call".
-        self.assertFalse(drawer[0]['prevent_initial_call'])
-        self.assertIn('ts-seen.data', drawer[0]['output'])
-        self.assertNotIn('ts-job.data', drawer[0]['output'])
-        self.assertIn(('ts-seen', 'data'), _pairs(drawer[0]['state']))
         self.assertEqual(
             _pairs(render[0]['inputs']),
             [
@@ -166,8 +156,16 @@ class TeamStatsCallbackTests(unittest.TestCase):
                 ('ts-stadium', 'value'),
                 ('ts-site', 'value'),
                 ('ts-team', 'value'),
+                ('ts-refresh-seq', 'data'),
             ],
         )
+        # ts-interval and ts-seen removed in PR 3; sync_show_opp_lock is clientside.
+        layout_ids = {getattr(node, 'id', None) for node in _walk(team_stats_page.layout())}
+        self.assertNotIn('ts-interval', layout_ids)
+        self.assertNotIn('ts-seen', layout_ids)
+        show_opp_lock = _callbacks('ts-show-opp.checked')
+        self.assertEqual(len(show_opp_lock), 1)
+        self.assertTrue(show_opp_lock[0].get('clientside_function'))
         self.assertEqual(
             _pairs(render[0]['state']),
             [
@@ -236,7 +234,7 @@ class TeamStatsRenderTests(unittest.TestCase):
         payload = _payload('easl-season', 'REGULAR')
         with patch.object(team_stats_page, 'team_stats_payload', return_value=payload) as fetch:
             result = team_stats_page.render_team_stats(
-                intent, '1', 'b', 'v1', 'home', 'all', 'EASL', 'plg-season', None,
+                intent, '1', 'b', 'v1', 'home', 'all', 0, 'EASL', 'plg-season', None,
             )
         self.assertEqual(fetch.call_args.kwargs['reason'], 'scope')
         self.assertIsNone(fetch.call_args.kwargs['game_type'])
@@ -252,12 +250,13 @@ class TeamStatsRenderTests(unittest.TestCase):
             'league': 'EASL',
             'season': 'easl-season',
             'game_type': 'REGULAR',
+            'data_version': 0,
             'ok': True,
         })
         self.assertEqual(result[12], 'all')
         self.assertEqual(result[15], 'all')
         self.assertEqual(result[17], 'all')
-        self.assertIs(result[26], no_update)
+        self.assertIs(result[28], no_update)
 
     def test_intent_click_ignores_stale_control_state(self):
         intent = {
@@ -273,7 +272,7 @@ class TeamStatsRenderTests(unittest.TestCase):
                 patch.object(team_stats_page, 'schedule_chrome', return_value=chrome) as listed, \
                 patch.object(team_stats_page, 'team_stats_payload', return_value=payload) as fetch:
             result = team_stats_page.render_team_stats(
-                intent, '1', 'b', 'v1', 'home', 'kept', 'PLG', 'plg-season', 'PLAYOFF',
+                intent, '1', 'b', 'v1', 'home', 'kept', 0, 'PLG', 'plg-season', 'PLAYOFF',
             )
         self.assertTrue(listed.call_args.kwargs['reset'])
         self.assertEqual(listed.call_args.args[0], 'EASL')
@@ -286,6 +285,7 @@ class TeamStatsRenderTests(unittest.TestCase):
             'league': 'EASL',
             'season': 'easl-season',
             'game_type': 'REGULAR',
+            'data_version': 0,
             'ok': True,
         })
 
@@ -304,7 +304,7 @@ class TeamStatsRenderTests(unittest.TestCase):
                 patch.object(team_stats_page, 'team_stats_payload', return_value=payload) as fetch, \
                 patch.object(team_stats_page, '_view', return_value='cards'):
             result = team_stats_page.render_team_stats(
-                intent, '2', 'all', 'all', 'away', 'club', 'EASL', 'other', 'REGULAR',
+                intent, '2', 'all', 'all', 'away', 'club', 0, 'EASL', 'other', 'REGULAR',
             )
         self.assertEqual(fetch.call_args.args[0], 'PLG')
         self.assertEqual(fetch.call_args.kwargs['season_id'], 's')
@@ -329,7 +329,7 @@ class TeamStatsRenderTests(unittest.TestCase):
                 patch.object(team_stats_page, 'team_stats_payload', return_value=payload) as fetch, \
                 patch.object(team_stats_page, '_view', return_value='cards'):
             result = team_stats_page.render_team_stats(
-                intent, '2', 'all', 'all', 'away', 'all', 'PLG', 's', 'PLAYOFF',
+                intent, '2', 'all', 'all', 'away', 'all', 0, 'PLG', 's', 'PLAYOFF',
             )
         self.assertEqual(result[0], 'cards')
         self.assertEqual(fetch.call_args.kwargs['reason'], 'type')
@@ -339,7 +339,7 @@ class TeamStatsRenderTests(unittest.TestCase):
         self.assertEqual(result[10]['game_type'], 'PLAYOFF')
         self.assertEqual(fetch.call_args.kwargs['site'], 'away')
         self.assertIs(result[17], no_update)
-        self.assertIs(result[26], no_update)
+        self.assertIs(result[28], no_update)
 
     def test_missing_play_by_play_paints_menus_and_arms_the_card_job(self):
         intent = {
@@ -382,7 +382,7 @@ class TeamStatsRenderTests(unittest.TestCase):
                 patch.object(team_stats_page, 'schedule_chrome', return_value=chrome), \
                 patch.object(team_stats_page, 'team_stats_payload') as fetch:
             result = team_stats_page.render_team_stats(
-                intent, '2', 'b', 'v1', 'home', 'aces', 'PLG', 's', 'REGULAR',
+                intent, '2', 'b', 'v1', 'home', 'aces', 0, 'PLG', 's', 'REGULAR',
             )
         fetch.assert_not_called()
         self.assertIn('Skeleton', _names(result[0]))
@@ -399,10 +399,10 @@ class TeamStatsRenderTests(unittest.TestCase):
         self.assertEqual(result[10]['game_type'], 'PLAYOFF')
         self.assertTrue(result[10]['ok'])
         self.assertIs(result[19], no_update)
-        self.assertEqual(result[26]['phase'], 'cards')
-        self.assertEqual(result[26]['game_type'], 'PLAYOFF')
-        self.assertEqual(result[26]['team'], 'aces')
-        self.assertEqual(result[26]['nonce'], 9)
+        self.assertEqual(result[28]['phase'], 'cards')
+        self.assertEqual(result[28]['game_type'], 'PLAYOFF')
+        self.assertEqual(result[28]['team'], 'aces')
+        self.assertEqual(result[28]['nonce'], 9)
 
     def test_period_chip_keeps_applied_and_does_not_arm_a_job(self):
         payload = _payload('s', 'REGULAR', '1')
@@ -419,6 +419,7 @@ class TeamStatsRenderTests(unittest.TestCase):
                 'all',
                 'all',
                 'all',
+                0,
                 'PLG',
                 's',
                 'REGULAR',
@@ -431,7 +432,7 @@ class TeamStatsRenderTests(unittest.TestCase):
         self.assertEqual(result[23], payload['period_chips'])
         self.assertIs(result[24], no_update)
         self.assertIsNone(result[25])
-        self.assertIs(result[26], no_update)
+        self.assertIs(result[28], no_update)
 
     def test_download_paints_the_armed_type_and_drops_a_stale_job(self):
         job = {
@@ -447,7 +448,7 @@ class TeamStatsRenderTests(unittest.TestCase):
             result = team_stats_page.render_team_stats_download(
                 job, dict(job), 'PLG', 's', 'REGULAR', '2',
             )
-        self.assertEqual(len(result), 26)
+        self.assertEqual(len(result), 28)
         self.assertEqual(result[0], 'cards')
         self.assertEqual(fetch.call_args.kwargs['reason'], 'type')
         self.assertEqual(fetch.call_args.kwargs['game_type'], 'PLAYOFF')
@@ -468,7 +469,7 @@ class TeamStatsRenderTests(unittest.TestCase):
             team_stats_page, 'team_stats_payload', side_effect=RuntimeError('secret'),
         ):
             result = team_stats_page.render_team_stats(
-                None, 'all', 'all', 'all', 'all', 'all', 'PLG', 's', 'REGULAR',
+                None, 'all', 'all', 'all', 'all', 'all', 0, 'PLG', 's', 'REGULAR',
             )
         self.assertEqual(result[0].title, 'Error')
         self.assertIn(ERROR_GAME, str(result[0].children))
@@ -477,9 +478,10 @@ class TeamStatsRenderTests(unittest.TestCase):
             'league': 'PLG',
             'season': 's',
             'game_type': None,
+            'data_version': 0,
             'ok': False,
         })
-        self.assertIs(result[26], no_update)
+        self.assertIs(result[28], no_update)
         self.assertNotIn('secret', str(result[0]))
 
     def test_slice_keeps_the_period_and_does_not_ask_for_a_download(self):
@@ -501,6 +503,7 @@ class TeamStatsRenderTests(unittest.TestCase):
                 'all',
                 'home',
                 'a',
+                0,
                 'PLG',
                 's',
                 'REGULAR',
@@ -512,7 +515,7 @@ class TeamStatsRenderTests(unittest.TestCase):
         self.assertEqual(fetch.call_args.kwargs['team'], 'a')
         self.assertIs(result[8], no_update)
         self.assertIs(result[10], no_update)
-        self.assertIs(result[26], no_update)
+        self.assertIs(result[28], no_update)
 
     def test_scope_click_holds_cards_until_the_card_paint(self):
         intent = {
@@ -555,7 +558,7 @@ class TeamStatsRenderTests(unittest.TestCase):
                 patch.object(team_stats_page, 'schedule_chrome', return_value=chrome) as listed, \
                 patch.object(team_stats_page, 'team_stats_payload') as fetch:
             result = team_stats_page.render_team_stats(
-                intent, '1', 'b', 'v1', 'home', 'aces', 'PLG', 'plg-season', 'PLAYOFF',
+                intent, '1', 'b', 'v1', 'home', 'aces', 0, 'PLG', 'plg-season', 'PLAYOFF',
             )
         fetch.assert_not_called()
         self.assertEqual(listed.call_args.args[0], 'EASL')
@@ -571,11 +574,11 @@ class TeamStatsRenderTests(unittest.TestCase):
         self.assertEqual(result[10]['game_type'], 'REGULAR')
         self.assertTrue(result[10]['ok'])
         self.assertEqual(result[19], 'all')
-        self.assertEqual(result[26]['phase'], 'cards')
-        self.assertEqual(result[26]['season'], 'easl-season')
-        self.assertEqual(result[26]['game_type'], 'REGULAR')
-        self.assertEqual(result[26]['team'], 'all')
-        self.assertEqual(result[26]['nonce'], 11)
+        self.assertEqual(result[28]['phase'], 'cards')
+        self.assertEqual(result[28]['season'], 'easl-season')
+        self.assertEqual(result[28]['game_type'], 'REGULAR')
+        self.assertEqual(result[28]['team'], 'all')
+        self.assertEqual(result[28]['nonce'], 11)
 
     def test_card_job_downloads_the_chosen_type_without_scope_reset(self):
         job = {
@@ -857,28 +860,29 @@ class TeamStatsRotationTests(unittest.TestCase):
     def test_rotation_waits_until_that_tab_is_open(self):
         with self.assertRaises(PreventUpdate):
             team_stats_page.render_team_rotation(
-                'tab-bs', {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR'},
-                'aces', 'all', 'all', 'all', 'PLG', 's', 'REGULAR',
+                None, {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR'},
+                'aces', 'all', 'all', 'all', 'tab-bs', 'PLG', 's', 'REGULAR',
             )
 
     def test_all_teams_asks_for_one_team_without_a_fetch(self):
         with patch.object(team_stats_page, 'rotation_games') as fetch:
-            view = team_stats_page.render_team_rotation(
-                'tab-rotation',
+            view, ver = team_stats_page.render_team_rotation(
+                None,
                 {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR'},
-                'all', 'all', 'all', 'all', 'PLG', 's', 'REGULAR',
+                'all', 'all', 'all', 'all', 'tab-rotation', 'PLG', 's', 'REGULAR',
             )
         fetch.assert_not_called()
+        self.assertIn('tab-rotation', ver)
         self.assertIn('Select a team.', str(view))
         self.assertIn('Choose one team.', str(view))
 
     def test_no_games_uses_the_filter_empty_copy(self):
         source = {'ok': True, 'select_team': False, 'empty': True, 'games': []}
         with patch.object(team_stats_page, 'rotation_games', return_value=source):
-            view = team_stats_page.render_team_rotation(
-                'tab-rotation',
+            view, _ver = team_stats_page.render_team_rotation(
+                None,
                 {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR'},
-                'aces', 'all', 'all', 'all', 'PLG', 's', 'REGULAR',
+                'aces', 'all', 'all', 'all', 'tab-rotation', 'PLG', 's', 'REGULAR',
             )
         self.assertIn('No games in this view.', str(view))
         self.assertIn('Team', str(view))
@@ -890,21 +894,22 @@ class TeamStatsRotationTests(unittest.TestCase):
         }
         with patch.object(team_stats_page, 'rotation_games', return_value=source), \
                 patch.object(team_stats_page, 'season_aggregate', return_value={'n': 0, 'players': []}):
-            view = team_stats_page.render_team_rotation(
-                'tab-rotation',
+            view, _ver = team_stats_page.render_team_rotation(
+                None,
                 {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR'},
-                'aces', 'all', 'all', 'all', 'PLG', 's', 'REGULAR',
+                'aces', 'all', 'all', 'all', 'tab-rotation', 'PLG', 's', 'REGULAR',
             )
         self.assertIn('No rotation chart for this view.', str(view))
         self.assertNotIn('Traceback', str(view))
 
     def test_unpainted_scope_keeps_the_chart_skeleton(self):
-        view = team_stats_page.render_team_rotation(
-            'tab-rotation',
+        view, ver = team_stats_page.render_team_rotation(
+            None,
             {'league': 'PLG', 'season': 'old', 'game_type': 'REGULAR'},
-            'aces', 'all', 'all', 'all', 'PLG', 'old', 'REGULAR',
+            'aces', 'all', 'all', 'all', 'tab-rotation', 'PLG', 'old', 'REGULAR',
             {'league': 'EASL', 'season': 'new', 'game_type': None, 'nonce': 1},
         )
+        self.assertIs(ver, no_update)
         self.assertIn('Skeleton', _names(view))
         self.assertNotIn('Select a team.', str(view))
 
@@ -912,13 +917,13 @@ class TeamStatsRotationTests(unittest.TestCase):
         with patch.object(
             team_stats_page, 'selectable_seasons', return_value=[('2026-27', 'easl-season')],
         ), patch.object(team_stats_page, 'rotation_games') as fetch:
-            view = team_stats_page.render_team_rotation(
-                'tab-rotation',
+            view, _ver = team_stats_page.render_team_rotation(
+                None,
                 {
                     'league': 'EASL', 'season': 'easl-season',
                     'game_type': 'REGULAR', 'ok': True,
                 },
-                'all', 'all', 'all', 'all', 'EASL', 'easl-season', 'REGULAR',
+                'all', 'all', 'all', 'all', 'tab-rotation', 'EASL', 'easl-season', 'REGULAR',
                 {'league': 'EASL', 'season': 'plg-season', 'game_type': None},
             )
         fetch.assert_not_called()
@@ -942,15 +947,16 @@ class TeamStatsRotationTests(unittest.TestCase):
         self.assertNotIn('staticPlot', graph.config)
 
     def test_failed_schedule_shows_the_load_error(self):
-        view = team_stats_page.render_team_rotation(
-            'tab-rotation',
+        view, ver = team_stats_page.render_team_rotation(
+            None,
             {
                 'league': 'EASL', 'season': 'easl-season',
                 'game_type': 'REGULAR', 'ok': False,
             },
-            'all', 'all', 'all', 'all', 'EASL', 'easl-season', 'REGULAR',
+            'all', 'all', 'all', 'all', 'tab-rotation', 'EASL', 'easl-season', 'REGULAR',
             {'league': 'EASL', 'season': None, 'game_type': None},
         )
+        self.assertIs(ver, no_update)
         self.assertIn(ERROR_GAME, str(view))
         self.assertNotIn('Select a team.', str(view))
 
@@ -959,16 +965,16 @@ class TeamStatsShotChartTests(unittest.TestCase):
     def test_shot_chart_waits_until_that_tab_is_open(self):
         with self.assertRaises(PreventUpdate):
             team_stats_page.render_team_shot_chart(
-                'tab-bs', {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR'},
-                'aces', 'all', 'all', 'all', 'all', 'PLG', 's', 'REGULAR',
+                None, {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR'},
+                'aces', 'all', 'all', 'all', 'all', 'tab-bs', 'PLG', 's', 'REGULAR',
             )
 
     def test_all_teams_asks_for_one_team_without_a_fetch(self):
         with patch.object(team_stats_page, 'rotation_games') as fetch:
-            view = team_stats_page.render_team_shot_chart(
-                'tab-shot-chart',
+            view, _ver = team_stats_page.render_team_shot_chart(
+                None,
                 {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR'},
-                'all', 'all', 'all', 'all', 'all', 'PLG', 's', 'REGULAR',
+                'all', 'all', 'all', 'all', 'all', 'tab-shot-chart', 'PLG', 's', 'REGULAR',
             )
         fetch.assert_not_called()
         self.assertIn('Select a team.', str(view))
@@ -977,10 +983,10 @@ class TeamStatsShotChartTests(unittest.TestCase):
     def test_no_games_uses_the_filter_empty_copy(self):
         source = {'ok': True, 'select_team': False, 'empty': True, 'games': []}
         with patch.object(team_stats_page, 'rotation_games', return_value=source):
-            view = team_stats_page.render_team_shot_chart(
-                'tab-shot-chart',
+            view, _ver = team_stats_page.render_team_shot_chart(
+                None,
                 {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR'},
-                'aces', 'all', 'all', 'all', '1', 'PLG', 's', 'REGULAR',
+                'aces', 'all', 'all', 'all', '1', 'tab-shot-chart', 'PLG', 's', 'REGULAR',
             )
         self.assertIn('No games in this view.', str(view))
         self.assertIn('Team', str(view))
@@ -1013,10 +1019,10 @@ class TeamStatsShotChartTests(unittest.TestCase):
             ],
         }
         with patch.object(team_stats_page, 'rotation_games', return_value=source):
-            view = team_stats_page.render_team_shot_chart(
-                'tab-shot-chart',
+            view, _ver = team_stats_page.render_team_shot_chart(
+                None,
                 {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR', 'ok': True},
-                'aces', 'all', 'all', 'all', '1', 'PLG', 's', 'REGULAR',
+                'aces', 'all', 'all', 'all', '1', 'tab-shot-chart', 'PLG', 's', 'REGULAR',
             )
         self.assertIsInstance(view, dmc.Stack)
         captions = [
@@ -1060,10 +1066,10 @@ class TeamStatsShotChartTests(unittest.TestCase):
             }],
         }
         with patch.object(team_stats_page, 'rotation_games', return_value=source):
-            view = team_stats_page.render_team_shot_chart(
-                'tab-shot-chart',
+            view, _ver = team_stats_page.render_team_shot_chart(
+                None,
                 {'ok': True},
-                'aces', 'bears', 'all', 'all', '1', 'PLG', 's', 'REGULAR',
+                'aces', 'bears', 'all', 'all', '1', 'tab-shot-chart', 'PLG', 's', 'REGULAR',
             )
         names = [
             node.children for node in _walk(view)
@@ -1166,12 +1172,13 @@ class TeamStatsShotChartTests(unittest.TestCase):
             self.assertEqual(court.style.get('aspectRatio'), '380.05 / 400.51')
 
     def test_pending_scope_uses_the_court_skeleton(self):
-        view = team_stats_page.render_team_shot_chart(
-            'tab-shot-chart',
+        view, ver = team_stats_page.render_team_shot_chart(
+            None,
             {'league': 'PLG', 'season': 'old', 'game_type': 'REGULAR', 'ok': True},
-            'aces', 'all', 'all', 'all', 'all', 'PLG', 's', 'REGULAR',
+            'aces', 'all', 'all', 'all', 'all', 'tab-shot-chart', 'PLG', 's', 'REGULAR',
             {'league': 'EASL', 'season': 's', 'game_type': 'REGULAR', 'nonce': 1},
         )
+        self.assertIs(ver, no_update)
         self.assertIsInstance(view, dmc.SimpleGrid)
         courts = [
             node for node in _walk(view)
@@ -1244,24 +1251,24 @@ class TeamStatsLineupTabTests(unittest.TestCase):
         with patch.object(team_stats_page, 'rotation_games') as games:
             with self.assertRaises(PreventUpdate):
                 team_stats_page.render_team_lineup(
-                    'tab-bs', {'ok': True}, 'aces', 'all', 'all', 'all', '5', False,
+                    None, {'ok': True}, 'aces', 'all', 'all', 'all', '5', 'tab-bs', False,
                     'PLG', 's', 'REGULAR', None,
                 )
             with self.assertRaises(PreventUpdate):
                 team_stats_page.render_team_matchups(
-                    'tab-rotation', {'ok': True}, 'aces', 'all', 'all', 'all',
+                    None, {'ok': True}, 'aces', 'all', 'all', 'all', 'tab-rotation',
                     'PLG', 's', 'REGULAR', None,
                 )
         games.assert_not_called()
 
     def test_all_teams_asks_for_one_team_without_a_fetch(self):
         with patch.object(team_stats_page, 'rotation_games') as games:
-            lineup = team_stats_page.render_team_lineup(
-                'tab-lineup', {'ok': True}, 'all', 'all', 'all', 'all', '5', False,
+            lineup, _ = team_stats_page.render_team_lineup(
+                None, {'ok': True}, 'all', 'all', 'all', 'all', '5', 'tab-lineup', False,
                 'PLG', 's', 'REGULAR', None,
             )
-            matchups = team_stats_page.render_team_matchups(
-                'tab-matchups', {'ok': True}, 'all', 'all', 'all', 'all',
+            matchups, _ = team_stats_page.render_team_matchups(
+                None, {'ok': True}, 'all', 'all', 'all', 'all', 'tab-matchups',
                 'PLG', 's', 'REGULAR', None,
             )
         games.assert_not_called()
@@ -1272,10 +1279,11 @@ class TeamStatsLineupTabTests(unittest.TestCase):
     def test_pending_scope_uses_the_table_skeleton(self):
         intent = {'league': 'EASL', 'season': 's', 'game_type': 'REGULAR', 'nonce': 1}
         applied = {'league': 'PLG', 'season': 'old', 'game_type': 'REGULAR', 'ok': True}
-        view = team_stats_page.render_team_lineup(
-            'tab-lineup', applied, 'aces', 'all', 'all', 'all', '5', False,
+        view, ver = team_stats_page.render_team_lineup(
+            None, applied, 'aces', 'all', 'all', 'all', '5', 'tab-lineup', False,
             'PLG', 's', 'REGULAR', intent,
         )
+        self.assertIs(ver, no_update)
         self.assertIsInstance(view, dmc.Stack)
         self.assertGreaterEqual(
             len([node for node in _walk(view) if isinstance(node, dmc.Skeleton)]),
@@ -1284,19 +1292,20 @@ class TeamStatsLineupTabTests(unittest.TestCase):
 
     def test_failed_scope_is_an_alert(self):
         with patch.object(team_stats_page, 'rotation_games') as games:
-            view = team_stats_page.render_team_matchups(
-                'tab-matchups', {'ok': False}, 'aces', 'all', 'all', 'all',
+            view, ver = team_stats_page.render_team_matchups(
+                None, {'ok': False}, 'aces', 'all', 'all', 'all', 'tab-matchups',
                 'PLG', 's', 'REGULAR', None,
             )
         games.assert_not_called()
+        self.assertIs(ver, no_update)
         self.assertIsInstance(view, dmc.Alert)
         self.assertIn(ERROR_GAME, _text_bits(view))
 
     def test_empty_games_and_empty_tables_use_their_copy(self):
         empty_games = {'ok': True, 'select_team': False, 'empty': True, 'games': []}
         with patch.object(team_stats_page, 'rotation_games', return_value=empty_games):
-            view = team_stats_page.render_team_lineup(
-                'tab-lineup', {'ok': True}, 'aces', 'all', 'all', 'all', '5', False,
+            view, _ = team_stats_page.render_team_lineup(
+                None, {'ok': True}, 'aces', 'all', 'all', 'all', '5', 'tab-lineup', False,
                 'PLG', 's', 'REGULAR', None,
             )
         self.assertIn('No games in this view.', _text_bits(view))
@@ -1307,12 +1316,12 @@ class TeamStatsLineupTabTests(unittest.TestCase):
         with patch.object(team_stats_page, 'rotation_games', return_value=source), \
                 patch.object(team_stats_page, 'season_lineup_records', return_value=[]), \
                 patch.object(team_stats_page, 'season_matchup_records', return_value=[]):
-            lineup = team_stats_page.render_team_lineup(
-                'tab-lineup', {'ok': True}, 'aces', 'all', 'all', 'all', '5', False,
+            lineup, _ = team_stats_page.render_team_lineup(
+                None, {'ok': True}, 'aces', 'all', 'all', 'all', '5', 'tab-lineup', False,
                 'PLG', 's', 'REGULAR', None,
             )
-            matchups = team_stats_page.render_team_matchups(
-                'tab-matchups', {'ok': True}, 'aces', 'all', 'all', 'all',
+            matchups, _ = team_stats_page.render_team_matchups(
+                None, {'ok': True}, 'aces', 'all', 'all', 'all', 'tab-matchups',
                 'PLG', 's', 'REGULAR', None,
             )
         self.assertIn('No lineups for this view.', _text_bits(lineup))
@@ -1330,16 +1339,16 @@ class TeamStatsLineupTabTests(unittest.TestCase):
         ]
         with patch.object(team_stats_page, 'rotation_games', return_value=source), \
                 patch.object(team_stats_page, 'season_lineup_records', return_value=records):
-            sized = team_stats_page.render_team_lineup(
-                'tab-lineup', {'ok': True}, 'aces', 'all', 'all', 'all', '4', True,
+            sized, _ = team_stats_page.render_team_lineup(
+                None, {'ok': True}, 'aces', 'all', 'all', 'all', '4', 'tab-lineup', True,
                 'PLG', 's', 'REGULAR', None,
             )
-            full = team_stats_page.render_team_lineup(
-                'tab-lineup', {'ok': True}, 'aces', 'all', 'all', 'all', '5', False,
+            full, _ = team_stats_page.render_team_lineup(
+                None, {'ok': True}, 'aces', 'all', 'all', 'all', '5', 'tab-lineup', False,
                 'PLG', 's', 'REGULAR', None,
             )
-            paired = team_stats_page.render_team_lineup(
-                'tab-lineup', {'ok': True}, 'aces', 'all', 'all', 'all', '5', True,
+            paired, _ = team_stats_page.render_team_lineup(
+                None, {'ok': True}, 'aces', 'all', 'all', 'all', '5', 'tab-lineup', True,
                 'PLG', 's', 'REGULAR', None,
             )
         grid = next(node for node in _walk(sized) if getattr(node, 'id', None) == 'ts-lineup-grid')
@@ -1380,8 +1389,8 @@ class TeamStatsLineupTabTests(unittest.TestCase):
         ]
         with patch.object(team_stats_page, 'rotation_games', return_value=source), \
                 patch.object(team_stats_page, 'season_matchup_records', return_value=records):
-            view = team_stats_page.render_team_matchups(
-                'tab-matchups', {'ok': True}, 'aces', 'all', 'all', 'all',
+            view, _ = team_stats_page.render_team_matchups(
+                None, {'ok': True}, 'aces', 'all', 'all', 'all', 'tab-matchups',
                 'PLG', 's', 'REGULAR', None,
             )
         paper = next(
@@ -1457,14 +1466,14 @@ class TeamStatsSortChromeTests(unittest.TestCase):
                 patch.object(team_stats_page, 'team_stats_payload', return_value=payload), \
                 patch.object(team_stats_page, '_view', return_value='cards') as view:
             team_stats_page.render_team_stats(
-                None, '1', 'all', 'all', 'all', 'all', 'PLG', 's', 'REGULAR', sort,
+                None, '1', 'all', 'all', 'all', 'all', 0, 'PLG', 's', 'REGULAR', sort,
             )
         self.assertEqual(view.call_args.args[1], sort)
         with patch.object(team_stats_page, '_triggered_id', return_value='ts-team'), \
                 patch.object(team_stats_page, 'team_stats_payload', return_value=payload), \
                 patch.object(team_stats_page, '_view', return_value='cards') as view:
             team_stats_page.render_team_stats(
-                None, 'all', 'all', 'all', 'all', 'aces', 'PLG', 's', 'REGULAR', sort,
+                None, 'all', 'all', 'all', 'all', 'aces', 0, 'PLG', 's', 'REGULAR', sort,
             )
         self.assertIsNone(view.call_args.args[1])
 
@@ -1511,7 +1520,8 @@ class TeamStatsGameLogsTests(unittest.TestCase):
         ]
         self.assertEqual(len(render_cb), 1)
         self.assertIn(('ts-period', 'value'), _pairs(render_cb[0]['inputs']))
-        self.assertIn(('ts-tabs', 'value'), _pairs(render_cb[0]['inputs']))
+        self.assertIn(('ts-tab-gl-fetch', 'data'), _pairs(render_cb[0]['inputs']))
+        self.assertNotIn(('ts-tabs', 'value'), _pairs(render_cb[0]['inputs']))
         sort_cb = [
             item for item in _callbacks('ts-game-logs-sort.data')
             if any('ts-gl-sort-th' in str(dep.get('id')) for dep in item['inputs'])
@@ -1543,26 +1553,29 @@ class TeamStatsGameLogsTests(unittest.TestCase):
     def test_hidden_tab_pending_error_and_all_teams(self):
         with self.assertRaises(PreventUpdate):
             team_stats_page.render_team_game_logs(
-                'tab-bs', {'ok': True}, 'aces', 'all', 'all', 'all', 'all', 0,
+                None, {'ok': True}, 'aces', 'all', 'all', 'all', 'all', 'tab-bs',
                 'PLG', 's', 'REGULAR', None, None,
             )
-        pending = team_stats_page.render_team_game_logs(
-            'tab-game-logs', {'league': 'PLG', 'season': 'old', 'game_type': 'REGULAR', 'ok': True},
-            'aces', 'all', 'all', 'all', 'all', 0,
+        pending, ver_p = team_stats_page.render_team_game_logs(
+            None, {'league': 'PLG', 'season': 'old', 'game_type': 'REGULAR', 'ok': True},
+            'aces', 'all', 'all', 'all', 'all', 'tab-game-logs',
             'PLG', 'old', 'REGULAR', {'league': 'EASL', 'season': 'new', 'game_type': None}, None,
         )
+        self.assertIs(ver_p, no_update)
         self.assertIn('Skeleton', _names(pending))
-        err = team_stats_page.render_team_game_logs(
-            'tab-game-logs', {'ok': False}, 'aces', 'all', 'all', 'all', 'all', 0,
+        err, ver_e = team_stats_page.render_team_game_logs(
+            None, {'ok': False}, 'aces', 'all', 'all', 'all', 'all', 'tab-game-logs',
             'PLG', 's', 'REGULAR', None, None,
         )
+        self.assertIs(ver_e, no_update)
         self.assertIsInstance(err, dmc.Alert)
         with patch.object(team_stats_page, 'team_game_logs_payload') as fetch:
-            all_teams = team_stats_page.render_team_game_logs(
-                'tab-game-logs', {'ok': True}, 'all', 'all', 'all', 'all', 'all', 0,
+            all_teams, ver_a = team_stats_page.render_team_game_logs(
+                None, {'ok': True}, 'all', 'all', 'all', 'all', 'all', 'tab-game-logs',
                 'PLG', 's', 'REGULAR', None, None,
             )
         fetch.assert_not_called()
+        self.assertIn('tab-game-logs', ver_a)
         self.assertIn('Select a team.', _text_bits(all_teams))
         self.assertIn('Choose one team.', _text_bits(all_teams))
 
@@ -1621,11 +1634,11 @@ class TeamStatsGameLogsTests(unittest.TestCase):
             },
         }
         payload = {'ok': True, 'select_team': False, 'empty': False, 'cards': cards}
-        with patch.object(team_stats_page, '_triggered_id', return_value='ts-tabs'), \
+        with patch.object(team_stats_page, '_triggered_id', return_value='ts-tab-gl-fetch'), \
                 patch.object(team_stats_page, 'team_game_logs_payload', return_value=payload):
-            view = team_stats_page.render_team_game_logs(
-                'tab-game-logs', {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR', 'ok': True},
-                'aces', 'all', 'all', 'all', 'all', 0,
+            view, _ver = team_stats_page.render_team_game_logs(
+                {'fp': 'x'}, {'league': 'PLG', 'season': 's', 'game_type': 'REGULAR', 'ok': True},
+                'aces', 'all', 'all', 'all', 'all', 'tab-game-logs',
                 'PLG', 's', 'REGULAR', None, None,
             )
         links = [node for node in _walk(view) if isinstance(node, html.A)]

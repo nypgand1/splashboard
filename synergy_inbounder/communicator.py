@@ -8,6 +8,7 @@ import urllib.parse
 import requests
 import requests_cache
 
+from inbound.cache.wall_clock import wall_now
 from synergy_inbounder.game_status import normalize_status
 from synergy_inbounder.settings import LOGGER
 from synergy_inbounder.live_budget import BUDGET, SHORT_CACHE_SECONDS, LONG_CACHE_SECONDS, live_route
@@ -257,7 +258,7 @@ class Communicator:
 
     @staticmethod
     def _token_is_fresh(slot):
-        return bool(slot['bearer']) and time.monotonic() < slot['expires_at']
+        return bool(slot['bearer']) and wall_now() < slot['expires_at']
 
     @staticmethod
     def _current_token(org_id):
@@ -277,9 +278,9 @@ class Communicator:
         except (TypeError, ValueError):
             lifetime = 0.0
         if lifetime > 0:
-            slot['expires_at'] = time.monotonic() + max(1.0, lifetime - TOKEN_EXPIRY_SKEW_SECONDS)
+            slot['expires_at'] = wall_now() + max(1.0, lifetime - TOKEN_EXPIRY_SKEW_SECONDS)
         else:
-            slot['expires_at'] = time.monotonic() + 3600.0
+            slot['expires_at'] = wall_now() + 3600.0
         LOGGER.info('Refreshed Synergy bearer token (generation {g})'.format(g=slot['generation']))
 
     @staticmethod

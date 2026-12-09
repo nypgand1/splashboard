@@ -90,6 +90,8 @@ def error_scope_store(chrome=None, message=ERROR_GAME):
             'message': message,
             'next_step': '',
             'stamp': (chrome or {}).get('stamp') or 'Last Update: —',
+            'data_version': int((chrome or {}).get('data_version') or 0),
+            'sync_warning': str((chrome or {}).get('sync_warning') or ''),
             'games_matched': 0,
             'games_walked_ok': 0,
             'games_skipped': 0,
@@ -107,6 +109,8 @@ def empty_team_scope_store(chrome_out):
             'message': EMPTY_TEAM_STATS,
             'next_step': EMPTY_TEAM_STATS_NEXT,
             'stamp': (chrome_out or {}).get('stamp') or 'Last Update: —',
+            'data_version': int((chrome_out or {}).get('data_version') or 0),
+            'sync_warning': str((chrome_out or {}).get('sync_warning') or ''),
             'league': (chrome_out or {}).get('league'),
             'season_id': (chrome_out or {}).get('season_id'),
             'game_type': (chrome_out or {}).get('game_type'),
@@ -200,6 +204,8 @@ def on_off_chrome(
     chrome_out['team'] = chosen_team
     chrome_out['team_visible'] = len(team_opts) >= 2
     stamp = chrome_out.get('stamp') or 'Last Update: —'
+    data_version = chrome_out.get('data_version')
+    sync_warning = str(chrome_out.get('sync_warning') or '')
 
     if chosen_team is None:
         return {
@@ -208,6 +214,8 @@ def on_off_chrome(
             'chosen_team': None,
             'scope_key': None,
             'stamp': stamp,
+            'data_version': data_version,
+            'sync_warning': sync_warning,
             'cached_scope_store': None,
             'message': '',
         }
@@ -223,7 +231,10 @@ def on_off_chrome(
         str(chrome_out.get('stadium') or STADIUM_ALL),
         str(chrome_out.get('site') or SITE_ALL),
     )
-    cached = frame_store.get_on_off_scope(scope_key, expected_stamp=stamp)
+    if data_version:
+        cached = frame_store.get_on_off_scope(scope_key, expected_version=int(data_version))
+    else:
+        cached = frame_store.get_on_off_scope(scope_key, expected_stamp=stamp)
     cached_store = (
         dict(cached['scope_store'])
         if cached is not None and isinstance(cached.get('scope_store'), dict)
@@ -235,6 +246,8 @@ def on_off_chrome(
         'chosen_team': chosen_team,
         'scope_key': scope_key,
         'stamp': stamp,
+        'data_version': data_version,
+        'sync_warning': sync_warning,
         'cached_scope_store': cached_store,
         'message': '',
     }
@@ -258,9 +271,14 @@ def _compile_from_chrome(resolved, total_start):
     chosen_stadium = chrome_out.get('stadium') or STADIUM_ALL
     chosen_site = chrome_out.get('site') or SITE_ALL
     stamp = resolved['stamp']
+    data_version = resolved.get('data_version')
+    sync_warning = str(resolved.get('sync_warning') or chrome_out.get('sync_warning') or '')
     scope_key = resolved['scope_key']
 
-    cached = frame_store.get_on_off_scope(scope_key, expected_stamp=stamp)
+    if data_version:
+        cached = frame_store.get_on_off_scope(scope_key, expected_version=int(data_version))
+    else:
+        cached = frame_store.get_on_off_scope(scope_key, expected_stamp=stamp)
     if cached is not None and isinstance(cached.get('scope_store'), dict):
         return {'chrome': chrome_out, 'scope_store': dict(cached['scope_store'])}
 
@@ -285,6 +303,10 @@ def _compile_from_chrome(resolved, total_start):
     if not source.get('ok'):
         return _error_result(chrome_out)
 
+    if source.get('data_version'):
+        data_version = int(source['data_version'])
+    if source.get('sync_warning'):
+        sync_warning = str(source['sync_warning'])
     games = source.get('games') or []
     games_matched = len(games)
     reg_minutes = source.get('minutes')
@@ -306,6 +328,8 @@ def _compile_from_chrome(resolved, total_start):
             'message': EMPTY_TEAM_STATS,
             'next_step': EMPTY_TEAM_STATS_NEXT,
             'stamp': stamp,
+            'data_version': int(data_version or 0),
+            'sync_warning': sync_warning,
             'league': key,
             'org_id': org_id,
             'season_id': selected_season,
@@ -338,6 +362,7 @@ def _compile_from_chrome(resolved, total_start):
                 'fives_buckets': {},
                 'pairs_buckets': None,
             },
+            version=int(data_version) if data_version else None,
         )
         return {'chrome': chrome_out, 'scope_store': dict(empty_store)}
 
@@ -458,6 +483,8 @@ def _compile_from_chrome(resolved, total_start):
         'message': message,
         'next_step': next_step,
         'stamp': stamp,
+        'data_version': int(data_version or 0),
+        'sync_warning': sync_warning,
         'league': key,
         'org_id': org_id,
         'season_id': selected_season,
@@ -494,6 +521,7 @@ def _compile_from_chrome(resolved, total_start):
             'fives_buckets': fives_buckets,
             'pairs_buckets': pairs_buckets,
         },
+        version=int(data_version) if data_version else None,
     )
 
     total_ms = round((time.monotonic() - total_start) * 1000.0, 1)
@@ -580,7 +608,11 @@ def get_scope_data(scope_store):
     if not raw_key:
         return None
     scope_key = tuple(raw_key)
-    cached = frame_store.get_on_off_scope(scope_key, expected_stamp=meta.get('stamp'))
+    data_version = meta.get('data_version')
+    if data_version:
+        cached = frame_store.get_on_off_scope(scope_key, expected_version=int(data_version))
+    else:
+        cached = frame_store.get_on_off_scope(scope_key, expected_stamp=meta.get('stamp'))
     if cached is not None:
         return cached
     if not meta.get('league') or not meta.get('team'):

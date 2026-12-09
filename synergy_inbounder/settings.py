@@ -131,6 +131,33 @@ def organization_for_league(league):
     return None
 
 
+def is_latest_season(org_id, season_id):
+    """True when (org_id, season_id) is the active default latest season for PLG or EASL."""
+    org = str(org_id or '').strip()
+    season = str(season_id or '').strip()
+    if not org or not season:
+        return False
+    return (org, season) in (
+        (str(SYNERGY_ORGANIZATION_ID), str(SYNERGY_SEASON_ID)),
+        (str(SYNERGY_EASL_ORGANIZATION_ID), str(EASL_SEASON_ID)),
+    )
+
+
+def season_cache_db_path():
+    """Resolved path for the latest-season compact summary SQLite store.
+
+    Mirrors ``auth/config.py``: explicit ``SEASON_CACHE_DB_PATH`` overrides
+    everything; on Fly.io (``FLY_APP_NAME`` set) persists on the mounted
+    ``/data`` volume; locally anchors under repo-root ``.cache/``.
+    """
+    override = (os.environ.get('SEASON_CACHE_DB_PATH') or '').strip()
+    if override:
+        return override
+    if (os.environ.get('FLY_APP_NAME') or '').strip():
+        return '/data/season_cache.db'
+    return str(Path(__file__).resolve().parents[1] / '.cache' / 'season_cache.db')
+
+
 class MissingSynergyCredentials(RuntimeError):
     """Raised when token credentials are not in the process environment."""
 

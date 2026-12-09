@@ -5,7 +5,6 @@
 (function () {
     var INTERVAL_ATTRS = {
         'home-interval': 'data-home-poll-active',
-        'ts-interval': null,
         'interval-component': 'data-game-poll-active'
     };
 

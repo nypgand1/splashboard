@@ -27,6 +27,7 @@ def apply_patches():
     easl_frame = pd.DataFrame([
         {
             'startTimeLocal': '2026-03-22T18:00:00',
+            'startTimeUTC': '2026-03-22T09:00:00Z',
             'fixtureId': 'easl-final',
             'fixtureType': 'FINAL',
             'status': 'CONFIRMED',
@@ -38,6 +39,7 @@ def apply_patches():
         },
         {
             'startTimeLocal': '2026-10-03T19:10:00',
+            'startTimeUTC': '2026-10-03T10:10:00Z',
             'fixtureId': 'easl-eastern',
             'fixtureType': 'FINAL',
             'status': 'CONFIRMED',
@@ -49,6 +51,7 @@ def apply_patches():
         },
         {
             'startTimeLocal': '2027-03-09T00:00:00',
+            'startTimeUTC': '2027-03-09T00:00:00Z',
             'fixtureId': 'easl-draft',
             'fixtureType': None,
             'status': 'DRAFT',
@@ -269,8 +272,11 @@ def _prepare_auth(port):
 
     handle, path = tempfile.mkstemp(prefix='splashboard-e2e-auth-', suffix='.sqlite')
     os.close(handle)
+    cache_handle, cache_path = tempfile.mkstemp(prefix='splashboard-e2e-season-cache-', suffix='.sqlite')
+    os.close(cache_handle)
     os.environ['SESSION_SECRET'] = E2E_SESSION_SECRET
     os.environ['AUTH_DB_PATH'] = path
+    os.environ['SEASON_CACHE_DB_PATH'] = cache_path
     os.environ['PUBLIC_BASE_URL'] = f'http://127.0.0.1:{port}'
     os.environ['FLY_APP_NAME'] = ''
 

@@ -715,9 +715,10 @@ class RotationDownloadTests(unittest.TestCase):
     def test_only_the_selected_teams_games_are_downloaded(self):
         from unittest.mock import patch
 
-        from synergy_inbounder.settings import SYNERGY_SEASON_ID
+        from synergy_inbounder.settings import SYNERGY_SEASONS
         from synergy_reporter import team_season
 
+        hist_season = dict(SYNERGY_SEASONS)['2025-26']
         schedule = [
             {
                 'fixtureId': 'mine', 'status': 'FINISHED', 'fixtureType': 'REGULAR',
@@ -736,7 +737,7 @@ class RotationDownloadTests(unittest.TestCase):
                 patch.object(team_season, '_ensure_pbp', return_value=1) as ensure, \
                 patch.object(team_season, '_pbp_map', return_value={}):
             result = team_season.rotation_games(
-                'PLG', SYNERGY_SEASON_ID, 'REGULAR', 'all', 'all', 'all', 'h',
+                'PLG', hist_season, 'REGULAR', 'all', 'all', 'all', 'h',
             )
         sent = [row['fixtureId'] for row in ensure.call_args[0][1]]
         self.assertEqual(sent, ['mine'])
@@ -745,9 +746,10 @@ class RotationDownloadTests(unittest.TestCase):
     def test_opponent_from_another_type_returns_to_all(self):
         from unittest.mock import patch
 
-        from synergy_inbounder.settings import SYNERGY_SEASON_ID
+        from synergy_inbounder.settings import SYNERGY_SEASONS
         from synergy_reporter import team_season
 
+        hist_season = dict(SYNERGY_SEASONS)['2025-26']
         schedule = [
             {
                 'fixtureId': 'reg', 'status': 'FINISHED', 'fixtureType': 'REGULAR',
@@ -766,7 +768,7 @@ class RotationDownloadTests(unittest.TestCase):
                 patch.object(team_season, '_ensure_pbp', return_value=1) as ensure, \
                 patch.object(team_season, '_pbp_map', return_value={}):
             result = team_season.rotation_games(
-                'PLG', SYNERGY_SEASON_ID, 'FINAL', 'a', 'all', 'all', 'h',
+                'PLG', hist_season, 'FINAL', 'a', 'all', 'all', 'h',
             )
         self.assertEqual(result['opponent'], 'all')
         self.assertEqual([game['fixture_id'] for game in result['games']], ['final'])

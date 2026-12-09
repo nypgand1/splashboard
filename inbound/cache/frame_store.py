@@ -9,10 +9,11 @@ Consolidates:
 - Shared ``SingleflightGroup`` for concurrent fixture downloads
 """
 from collections import OrderedDict
+from dataclasses import dataclass, field
 import threading
-import time
 
 from inbound.cache.singleflight import SingleflightGroup
+from inbound.cache.wall_clock import elapsed_since, wall_now
 from synergy_inbounder.game_status import is_finished_status, normalize_status
 from synergy_inbounder.live_budget import SHORT_CACHE_SECONDS
 
@@ -26,7 +27,7 @@ PBP_SUMMARY_LRU_LIMIT = 200
 ROTATION_SUMMARY_LRU_LIMIT = 200
 SHOT_SUMMARY_LRU_LIMIT = 200
 SEASON_BUNDLE_LRU_LIMIT = 12
-ON_OFF_SCOPE_LRU_LIMIT = 8
+ON_OFF_SCOPE_LRU_LIMIT = 48
 
 _lock = threading.Lock()
 _singleflight = SingleflightGroup()
@@ -35,6 +36,8 @@ _raw_pbp_lru = OrderedDict()
 _open_pins = {}
 _home_pins = {}
 _season_pins = {}
+_latest_snapshots = {}
+_bundle_version_seq = 0
 
 # Consolidated from team_season._bundles
 _bundles = OrderedDict()
@@ -62,6 +65,30 @@ _SHOT_SUMMARIES = _shot_summaries
 _SHIRT_SOURCE = _shirt_source
 
 
+@dataclass(frozen=True)
+class LatestSeasonSnapshot:
+    """Immutable 2-slot RAM snapshot for one active latest season (PLG or EASL)."""
+    org_id: str
+    season_id: str
+    data_version: int
+    synced_at_epoch: float
+    content_hash: str
+    stamp: str
+    bundle: dict
+    totals_by_key: dict = field(default_factory=dict)
+    periods_by_key: dict = field(default_factory=dict)
+    entities_by_fixture: dict = field(default_factory=dict)
+    pbp_summaries: dict = field(default_factory=dict)
+    shot_summaries: dict = field(default_factory=dict)
+    rotation_summaries: dict = field(default_factory=dict)
+    lineup_summaries: dict = field(default_factory=dict)
+    facts: dict = field(default_factory=dict)
+    starters: dict = field(default_factory=dict)
+    shirts: dict = field(default_factory=dict)
+    fixtures_meta: dict = field(default_factory=dict)
+    sync_warning: str = ''
+
+
 class FixtureFrame(object):
     def __init__(self, organization_id, fixture_id):
         self.organization_id = organization_id
@@ -86,14 +113,17 @@ def _fact_key(organization_id, fixture_id):
 
 
 def clear():
-    """Clear all fixture frames, pins, season bundles, and rotation facts."""
+    """Clear all fixture frames, pins, season bundles, latest snapshots, and rotation facts."""
+    global _bundle_version_seq
     with _lock:
         _frames.clear()
         _raw_pbp_lru.clear()
         _open_pins.clear()
         _home_pins.clear()
         _season_pins.clear()
+        _latest_snapshots.clear()
         _bundles.clear()
+        _bundle_version_seq = 0
         _starters.clear()
         _shirts.clear()
         _facts.clear()
@@ -111,6 +141,58 @@ def clear():
 def clear_team_stats_cache():
     with _lock:
         _bundles.clear()
+        _latest_snapshots.clear()
+
+
+def clear_latest_snapshots():
+    with _lock:
+        _latest_snapshots.clear()
+
+
+def get_latest_snapshot(org_id, season_id):
+    key = (str(org_id), str(season_id))
+    with _lock:
+        return _latest_snapshots.get(key)
+
+
+def set_latest_snapshot(org_id, season_id, snapshot):
+    key = (str(org_id), str(season_id))
+    with _lock:
+        prev = _latest_snapshots.get(key)
+        _latest_snapshots[key] = snapshot
+        if prev is not None and getattr(prev, 'data_version', None) != getattr(snapshot, 'data_version', None):
+            _invalidate_on_off_scopes_locked(key[0], key[1])
+
+
+def _latest_fixture_lookup_locked(org_id, fixture_id, attr_name):
+    org_str = str(org_id)
+    fid = str(fixture_id)
+    for (s_org, _s_id), snap in _latest_snapshots.items():
+        if s_org != org_str:
+            continue
+        table = getattr(snap, attr_name, None)
+        if isinstance(table, dict) and fid in table:
+            val = table[fid]
+            if val is not None:
+                return val
+    return None
+
+
+def _invalidate_on_off_scopes_locked(org_str, season_str=None):
+    for skey in list(_on_off_scopes.keys()):
+        if not skey or str(skey[0]) != org_str:
+            continue
+        if season_str is not None and (len(skey) < 2 or str(skey[1]) != season_str):
+            continue
+        _on_off_scopes.pop(skey, None)
+
+
+def invalidate_on_off_scopes(org_id, season_id=None):
+    with _lock:
+        _invalidate_on_off_scopes_locked(
+            str(org_id),
+            None if season_id is None else str(season_id),
+        )
 
 
 def clear_rotation_cache():
@@ -128,13 +210,47 @@ def clear_rotation_cache():
         _shirt_source.clear()
 
 
-def _purge_lineup_summary_locked(organization_id, fixture_id):
-    """Unconditionally drop one fixture's lineup summary and org-scoped On/Off scopes."""
+def _seasons_containing_fixture_locked(org_str, fid):
+    affected = set()
+    for (org, sid), fids in _season_pins.items():
+        if str(org) == org_str and fid in fids:
+            affected.add(str(sid))
+    for (org, sid), entry in _bundles.items():
+        if str(org) != org_str:
+            continue
+        for row in (entry or {}).get('schedule') or ():
+            if str((row or {}).get('fixtureId') or '') == fid:
+                affected.add(str(sid))
+                break
+    for (org, sid), snap in _latest_snapshots.items():
+        if str(org) != org_str:
+            continue
+        if fid in (getattr(snap, 'fixtures_meta', None) or {}):
+            affected.add(str(sid))
+    return affected
+
+
+def _purge_lineup_summary_locked(organization_id, fixture_id, season_id=None):
+    """Drop one fixture's lineup summary and affected (org_id, season_id) On/Off scopes."""
     org_str = str(organization_id)
-    lkey = (org_str, str(fixture_id))
+    fid = str(fixture_id)
+    lkey = (org_str, fid)
     _lineup_summaries.pop(lkey, None)
-    for skey in [k for k in _on_off_scopes if k and str(k[0]) == org_str]:
-        _on_off_scopes.pop(skey, None)
+    if season_id is not None:
+        _invalidate_on_off_scopes_locked(org_str, str(season_id))
+        return
+    affected = _seasons_containing_fixture_locked(org_str, fid)
+    if affected:
+        for sid in affected:
+            _invalidate_on_off_scopes_locked(org_str, sid)
+    else:
+        latest_seasons = {sid for (o, sid) in _latest_snapshots.keys() if o == org_str}
+        for skey in list(_on_off_scopes.keys()):
+            if not skey or str(skey[0]) != org_str:
+                continue
+            if len(skey) >= 2 and str(skey[1]) in latest_seasons:
+                continue
+            _on_off_scopes.pop(skey, None)
 
 
 def _purge_summaries_locked(organization_id, fixture_id, drop_confirmed=True):
@@ -286,10 +402,10 @@ def piece_fresh(frame, piece, now=None):
     """True when the piece should not be downloaded again."""
     if frame is None:
         return False
-    moment = time.monotonic() if now is None else now
+    moment = wall_now() if now is None else now
     if piece == 'playbyplay_df' and frame.pbp_failed:
         fetched = frame.times.get(piece)
-        return fetched is not None and (moment - fetched) < SHORT_CACHE_SECONDS
+        return fetched is not None and elapsed_since(fetched, now=moment) < SHORT_CACHE_SECONDS
     value = getattr(frame, piece, None)
     if value is None:
         return False
@@ -298,14 +414,14 @@ def piece_fresh(frame, piece, now=None):
     fetched = frame.times.get(piece)
     if fetched is None:
         return False
-    return (moment - fetched) < SHORT_CACHE_SECONDS
+    return elapsed_since(fetched, now=moment) < SHORT_CACHE_SECONDS
 
 
 def store(organization_id, fixture_id, status=None, playbyplay_df=None, team_df=None,
           periods_df=None, roster=None, starters=None, pbp_failed=False, touch=None):
     """Merge pieces into a FixtureFrame. ``touch`` names pieces whose timestamp moves."""
     touched = set(touch or ())
-    now = time.monotonic()
+    now = wall_now()
     with _lock:
         key = _key(organization_id, fixture_id)
         _released_frames.discard((str(organization_id), str(fixture_id)))
@@ -497,6 +613,7 @@ def has_season_bundle(org_id, season_id):
 
 
 def store_season_bundle(org_id, season_id, entry):
+    global _bundle_version_seq
     schedule = entry.get('schedule') or []
     finished_ids = [
         str(row.get('fixtureId'))
@@ -505,6 +622,8 @@ def store_season_bundle(org_id, season_id, entry):
     ]
     key = (org_id, season_id)
     with _lock:
+        _bundle_version_seq += 1
+        entry['data_version'] = _bundle_version_seq
         _bundles[key] = entry
         _bundles.move_to_end(key)
         while len(_bundles) > SEASON_BUNDLE_LRU_LIMIT:
@@ -516,7 +635,10 @@ def store_season_bundle(org_id, season_id, entry):
 
 def get_fixture_starters(org_id, fixture_id):
     with _lock:
-        return _starters.get(_fact_key(org_id, fixture_id))
+        found = _starters.get(_fact_key(org_id, fixture_id))
+        if found is not None:
+            return found
+        return _latest_fixture_lookup_locked(org_id, fixture_id, 'starters')
 
 
 def set_fixture_starters(org_id, fixture_id, starters):
@@ -526,22 +648,43 @@ def set_fixture_starters(org_id, fixture_id, starters):
 
 def get_fixture_facts(org_id, fixture_id):
     with _lock:
-        return list(_facts.get(_fact_key(org_id, fixture_id)) or ())
+        found = _facts.get(_fact_key(org_id, fixture_id))
+        if found:
+            return list(found)
+        snap_facts = _latest_fixture_lookup_locked(org_id, fixture_id, 'facts')
+        return list(snap_facts or ())
 
 
 def is_fact_attempted(org_id, fixture_id):
     with _lock:
-        return _fact_key(org_id, fixture_id) in _fact_attempts
+        if _fact_key(org_id, fixture_id) in _fact_attempts:
+            return True
+        return _latest_fixture_lookup_locked(org_id, fixture_id, 'fixtures_meta') is not None
 
 
 def get_team_shirts(team_id):
+    tkey = str(team_id)
     with _lock:
-        return dict(_shirts.get(str(team_id)) or {})
+        merged = {}
+        for snap in _latest_snapshots.values():
+            team_map = (getattr(snap, 'shirts', None) or {}).get(tkey)
+            if team_map:
+                merged.update(team_map)
+        legacy = _shirts.get(tkey)
+        if legacy:
+            merged.update(legacy)
+        return merged
 
 
 def snapshot_all_shirts():
     with _lock:
-        return {team: dict(people) for team, people in _shirts.items()}
+        merged = {}
+        for snap in _latest_snapshots.values():
+            for team, people in (getattr(snap, 'shirts', None) or {}).items():
+                merged.setdefault(str(team), {}).update(people or {})
+        for team, people in _shirts.items():
+            merged.setdefault(str(team), {}).update(people or {})
+        return merged
 
 
 def remember_team_shirts(team_id, roster):
@@ -587,10 +730,26 @@ def absorb_fixture_facts(org_id, fixture_id, roster_rows, stats_rows, merged_row
         _fact_attempts.add(fkey)
 
 
+def _get_summary_with_latest_locked(cache, attr_name, org_id, fixture_id, pbp_id=None, allow_confirmed=False):
+    if pbp_id is not None:
+        exact = _get_summary_locked(
+            cache, org_id, fixture_id, pbp_id=pbp_id, allow_confirmed=False,
+        )
+        if exact is not None:
+            return exact
+    latest = _latest_fixture_lookup_locked(org_id, fixture_id, attr_name)
+    if latest is not None:
+        return latest
+    return _get_summary_locked(
+        cache, org_id, fixture_id, pbp_id=pbp_id, allow_confirmed=allow_confirmed,
+    )
+
+
 def get_rotation_summary(org_id, fixture_id, pbp_id=None, allow_confirmed=False):
     with _lock:
-        return _get_summary_locked(
-            _summaries, org_id, fixture_id, pbp_id=pbp_id, allow_confirmed=allow_confirmed,
+        return _get_summary_with_latest_locked(
+            _summaries, 'rotation_summaries',
+            org_id, fixture_id, pbp_id=pbp_id, allow_confirmed=allow_confirmed,
         )
 
 
@@ -604,8 +763,9 @@ def set_rotation_summary(org_id, fixture_id, pbp_id, summary, confirmed=False):
 
 def get_lineup_summary(org_id, fixture_id, pbp_id=None, allow_confirmed=False):
     with _lock:
-        return _get_summary_locked(
-            _lineup_summaries, org_id, fixture_id, pbp_id=pbp_id, allow_confirmed=allow_confirmed,
+        return _get_summary_with_latest_locked(
+            _lineup_summaries, 'lineup_summaries',
+            org_id, fixture_id, pbp_id=pbp_id, allow_confirmed=allow_confirmed,
         )
 
 
@@ -617,20 +777,27 @@ def set_lineup_summary(org_id, fixture_id, pbp_id, summary, confirmed=False):
         )
 
 
-def get_on_off_scope(key, expected_stamp=None):
+def get_on_off_scope(key, expected_stamp=None, expected_version=None):
     with _lock:
         entry = _on_off_scopes.get(key)
         if entry is None:
             return None
-        if expected_stamp is not None and entry.get('stamp') != expected_stamp:
+        if expected_version is not None:
+            if entry.get('version') != expected_version:
+                return None
+        elif expected_stamp is not None and entry.get('stamp') != expected_stamp:
             return None
         _on_off_scopes.move_to_end(key)
         return entry.get('payload')
 
 
-def set_on_off_scope(key, stamp, payload):
+def set_on_off_scope(key, stamp, payload, version=None):
     with _lock:
-        _on_off_scopes[key] = {'stamp': stamp, 'payload': payload}
+        _on_off_scopes[key] = {
+            'stamp': stamp,
+            'version': version,
+            'payload': payload,
+        }
         _on_off_scopes.move_to_end(key)
         while len(_on_off_scopes) > ON_OFF_SCOPE_LRU_LIMIT:
             _on_off_scopes.popitem(last=False)
@@ -638,8 +805,9 @@ def set_on_off_scope(key, stamp, payload):
 
 def get_pbp_summary(org_id, fixture_id, pbp_id=None, allow_confirmed=False):
     with _lock:
-        return _get_summary_locked(
-            _pbp_summaries, org_id, fixture_id, pbp_id=pbp_id, allow_confirmed=allow_confirmed,
+        return _get_summary_with_latest_locked(
+            _pbp_summaries, 'pbp_summaries',
+            org_id, fixture_id, pbp_id=pbp_id, allow_confirmed=allow_confirmed,
         )
 
 
@@ -653,8 +821,9 @@ def set_pbp_summary(org_id, fixture_id, pbp_id, summary, confirmed=False):
 
 def get_shot_summary(org_id, fixture_id, pbp_id=None, allow_confirmed=False):
     with _lock:
-        return _get_summary_locked(
-            _shot_summaries, org_id, fixture_id, pbp_id=pbp_id, allow_confirmed=allow_confirmed,
+        return _get_summary_with_latest_locked(
+            _shot_summaries, 'shot_summaries',
+            org_id, fixture_id, pbp_id=pbp_id, allow_confirmed=allow_confirmed,
         )
 
 

@@ -2,7 +2,8 @@
 """Process-local live-route budget. One process, one machine."""
 import math
 import threading
-import time
+
+from inbound.cache.wall_clock import elapsed_since, wall_now
 
 LIVE_CADENCE_SECONDS = 35
 SHORT_CACHE_SECONDS = 30
@@ -108,7 +109,7 @@ class LiveBudget:
 
     def try_spend(self, org, route, now=None):
         with self._lock:
-            moment = time.monotonic() if now is None else now
+            moment = wall_now() if now is None else now
             if route == 'summary':
                 if moment < self._summary_cooldown_until.get(org, 0.0):
                     return False
@@ -130,7 +131,7 @@ class LiveBudget:
 
     def note_429(self, org, retry_after, now=None, route=None):
         with self._lock:
-            moment = time.monotonic() if now is None else now
+            moment = wall_now() if now is None else now
             pause = parse_retry_after(retry_after)
             until = moment + pause
             target = self._summary_cooldown_until if route == 'summary' else self._cooldown_until
@@ -141,7 +142,7 @@ class LiveBudget:
     def _note_poll(self, org, game_id, now):
         polls = self._polls.setdefault(org, {})
         polls[game_id] = now
-        stale = [gid for gid, seen in polls.items() if now - seen >= WATCH_SECONDS]
+        stale = [gid for gid, seen in polls.items() if elapsed_since(seen, now=now) >= WATCH_SECONDS]
         for gid in stale:
             polls.pop(gid, None)
             fetched = self._last_fetch.get(org)
@@ -150,11 +151,14 @@ class LiveBudget:
 
     def _watched(self, org, now):
         polls = self._polls.get(org, {})
-        return [gid for gid, seen in polls.items() if now - seen < WATCH_SECONDS]
+        return [gid for gid, seen in polls.items() if elapsed_since(seen, now=now) < WATCH_SECONDS]
 
     def _count(self, org, route, now):
         key = (org, route)
-        fresh = [stamp for stamp in self._origins.get(key, []) if now - stamp < LIVE_ROUTE_WINDOW_SECONDS]
+        fresh = [
+            stamp for stamp in self._origins.get(key, [])
+            if elapsed_since(stamp, now=now) < LIVE_ROUTE_WINDOW_SECONDS
+        ]
         if fresh:
             self._origins[key] = fresh
         elif key in self._origins:
@@ -186,7 +190,9 @@ class LiveBudget:
         watched = self._watched(org, now)
         multi = len(watched) >= 2
         our_turn = (not multi) or game_id == self._next_game(org, watched)
-        slot_closed = multi and (now - self._last_bundle.get(org, now - LIVE_SLOT_SECONDS)) < LIVE_SLOT_SECONDS
+        slot_closed = multi and elapsed_since(
+            self._last_bundle.get(org, now - LIVE_SLOT_SECONDS), now=now,
+        ) < LIVE_SLOT_SECONDS
         never_reserved = game_id not in self._last_fetch.get(org, {})
         if (
             not has_snapshot

@@ -7,8 +7,8 @@ and ``id_table``, with stale-on-error fallback (`delayed=True`).
 from concurrent.futures import Future
 import datetime
 import threading
-import time
 
+from inbound.cache.wall_clock import elapsed_since, wall_now
 from synergy_inbounder.live_budget import LONG_CACHE_SECONDS, SHORT_CACHE_SECONDS
 
 SEASON_LIST_TTL_SECONDS = SHORT_CACHE_SECONDS
@@ -31,7 +31,7 @@ def load_meta(cache, inflight, key, ttl, builder, now):
 
     with _meta_lock:
         entry = cache.get(key)
-        if entry and (now - entry['fetched_at']) < ttl:
+        if entry and elapsed_since(entry['fetched_at'], now=now) < ttl:
             return entry['value']
         fut = inflight.get(key)
         if fut is None:
@@ -47,7 +47,7 @@ def load_meta(cache, inflight, key, ttl, builder, now):
         with _meta_lock:
             cache[key] = {
                 'value': value,
-                'fetched_at': time.monotonic(),
+                'fetched_at': wall_now(),
                 'delayed': False,
                 'label': taipei_now_label(),
             }
@@ -74,26 +74,33 @@ def load_meta(cache, inflight, key, ttl, builder, now):
             inflight.pop(key, None)
 
 
-def get_cached_season_df(org_id, season_id, builder, now_fn=time.monotonic):
+def get_cached_season_df(org_id, season_id, builder, now_fn=None):
+    moment = wall_now() if now_fn is None else now_fn()
     return load_meta(
         _season_cache,
         _season_inflight,
         (org_id, season_id),
         SEASON_LIST_TTL_SECONDS,
         builder,
-        now_fn(),
+        moment,
     )
 
 
-def get_cached_id_table(org_id, builder, now_fn=time.monotonic):
+def get_cached_id_table(org_id, builder, now_fn=None):
+    moment = wall_now() if now_fn is None else now_fn()
     return load_meta(
         _id_table_cache,
         _id_inflight,
         org_id,
         ID_TABLE_TTL_SECONDS,
         builder,
-        now_fn(),
+        moment,
     )
+
+
+def invalidate_season_df(org_id, season_id):
+    with _meta_lock:
+        _season_cache.pop((org_id, season_id), None)
 
 
 def season_refresh_state(org_id, season_id):

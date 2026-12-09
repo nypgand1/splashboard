@@ -208,7 +208,7 @@ class HomeTeamFilterTests(unittest.TestCase):
         ]))
         with patch.object(home_page, 'df_data', return_value=frame), \
                 patch.object(home_page, 'refresh_summaries') as refresh:
-            page, stored = home_page.load_home_game_list(3, None, filters)
+            page, stored, _poll_disabled = home_page.load_home_game_list(3, None, filters)
         self.assertIs(stored, no_update)
         self.assertEqual(_select(page).value, 'kings')
         self.assertEqual(_segmented(page, 'home-game-type').value, 'REGULAR')
@@ -218,7 +218,7 @@ class HomeTeamFilterTests(unittest.TestCase):
 
         filters['team'] = 'gone'
         with patch.object(home_page, 'df_data', return_value=frame):
-            page, stored = home_page.load_home_game_list(4, None, filters)
+            page, stored, _poll_disabled = home_page.load_home_game_list(4, None, filters)
         self.assertEqual(stored['team'], 'all')
         self.assertEqual(stored['game_type'], 'REGULAR')
         self.assertEqual(stored['show'], 'upcoming')
@@ -262,6 +262,33 @@ class HomeTeamFilterTests(unittest.TestCase):
             home_page._apply_live_clocks(_season(), 'upcoming', 'REGULAR', 'PLG', 'all')
         visible = refresh.call_args[0][1]
         self.assertEqual([row['fixtureId'] for row in visible], ['reg-live'])
+
+    def test_should_poll_home_uses_utc_window_for_easl_and_skips_if_needed(self):
+        import datetime
+        now_utc = datetime.datetime(2026, 5, 1, 10, 0, tzinfo=datetime.timezone.utc)
+        # EASL game at 19:30 JST (UTC+9) = 10:30 UTC -> 30 min ahead -> inside [-30m, +60m]
+        easl_imminent = dict(
+            _game('e1', 'braves', 'jets', 'Braves', 'Jets', status='SCHEDULED', start='2026-05-01T19:30:00'),
+            league='EASL',
+            startTimeUTC='2026-05-01T10:30:00Z',
+        )
+        self.assertTrue(home_page.should_poll_home([easl_imminent], now_utc=now_utc))
+        # EASL game at 20:30 JST (UTC+9) = 11:30 UTC -> 90 min ahead -> outside [+60m]
+        easl_far = dict(
+            _game('e2', 'braves', 'jets', 'Braves', 'Jets', status='SCHEDULED', start='2026-05-01T20:30:00'),
+            league='EASL',
+            startTimeUTC='2026-05-01T11:30:00Z',
+        )
+        self.assertFalse(home_page.should_poll_home([easl_far], now_utc=now_utc))
+        # IF_NEEDED inside window still does not poll
+        if_needed = dict(easl_imminent, status='IF_NEEDED')
+        self.assertFalse(home_page.should_poll_home([if_needed], now_utc=now_utc))
+        # Finished-only season disables polling
+        finished = dict(easl_imminent, status='CONFIRMED')
+        self.assertFalse(home_page.should_poll_home([finished], now_utc=now_utc))
+        # Any live/pre-tipoff game polls regardless of UTC timestamp
+        pending = dict(easl_far, status='PENDING')
+        self.assertTrue(home_page.should_poll_home([pending], now_utc=now_utc))
 
 
 def _by_class(node, class_name):

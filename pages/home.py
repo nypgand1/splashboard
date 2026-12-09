@@ -50,6 +50,7 @@ from synergy_inbounder.parser import Parser
 from synergy_reporter.schedule_menu import named_side_options
 from synergy_inbounder.game_status import (
     format_score_display,
+    is_live_play_status,
     score_is_clickable,
     status_bucket,
 )
@@ -123,6 +124,7 @@ def layout():
         dcc.Store(id='home-filter-store', data=initial_home_filters()),
         dcc.Store(id='home-scope-store', data=initial_home_scope()),
         dcc.Store(id='home-filter-pack-sync'),
+        dcc.Store(id='home-poll-active-sync'),
         html.Div(
             id='home-game-list',
             children=loading_skeleton(),
@@ -233,6 +235,49 @@ def apply_home_filters(
     return data, scope
 
 
+def _parse_utc_timestamp(value):
+    if value is None or value == '':
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except Exception:
+        pass
+    try:
+        parsed = pd.to_datetime(value, utc=True)
+    except Exception:
+        return None
+    if pd.isna(parsed):
+        return None
+    return parsed.to_pydatetime()
+
+
+def should_poll_home(records, now_utc=None):
+    """True when any game is live/pre-tipoff or an unplayed game tips off within [-30m, +60m] UTC."""
+    now = (
+        datetime.datetime.now(datetime.timezone.utc)
+        if now_utc is None
+        else now_utc
+    )
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.timezone.utc)
+    for row in records or ():
+        if not isinstance(row, dict):
+            continue
+        status = _status_value(row)
+        if is_live_play_status(status):
+            return True
+        if status_bucket(status) != 'unplayed' or _is_if_needed(row):
+            continue
+        start_utc = _parse_utc_timestamp(row.get('startTimeUTC'))
+        if start_utc is None:
+            continue
+        delta_seconds = (start_utc - now).total_seconds()
+        if -30 * 60 <= delta_seconds <= 60 * 60:
+            return True
+    return False
+
+
 def load_home_game_list(n_intervals=0, scope=None, filters=None):
     first = _first_home_load(n_intervals)
     triggered = _triggered_id()
@@ -256,7 +301,7 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
             league=league,
             season_id=season_id,
             failed=True,
-        ), no_update
+        ), no_update, False
     except Exception:
         log_unexpected.exception('home game list failed')
         if first or scope_change:
@@ -267,9 +312,10 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
                 league=league,
                 season_id=season_id,
                 failed=True,
-            ), no_update
-        return no_update, no_update
+            ), no_update, False
+        return no_update, no_update, no_update
     records = [] if df is None or df.empty else schedule_records(df, league=league)
+    poll_disabled = not should_poll_home(records)
     stamp = refresh.get('label')
     delayed = bool(refresh.get('delayed') or names.get('delayed'))
     if first or scope_change:
@@ -291,7 +337,7 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
         )
         return page, home_filters_after_default(
             filters, league, season_id, show, game_type,
-        )
+        ), poll_disabled
     page = render_home_page(
         records,
         show=show,
@@ -308,13 +354,14 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
         data['show'] = show
         data['game_type'] = game_type
         data['team'] = team
-        return page, data
-    return page, no_update
+        return page, data, poll_disabled
+    return page, no_update, poll_disabled
 
 
 @callback(
     Output('home-game-list', 'children'),
     Output('home-filter-store', 'data', allow_duplicate=True),
+    Output('home-interval', 'disabled'),
     Input('home-interval', 'n_intervals'),
     Input('home-scope-store', 'data'),
     State('home-filter-store', 'data'),
@@ -409,6 +456,20 @@ clientside_callback(
     """,
     Output('home-filter-pack-sync', 'data'),
     Input('home-game-list', 'children'),
+)
+
+
+clientside_callback(
+    """
+    function(disabled) {
+        if (document.body) {
+            document.body.setAttribute('data-home-poll-active', disabled ? '0' : '1');
+        }
+        return window.dash_clientside.no_update;
+    }
+    """,
+    Output('home-poll-active-sync', 'data'),
+    Input('home-interval', 'disabled'),
 )
 
 
@@ -530,6 +591,7 @@ def schedule_records(df, league=LEAGUE_PLG):
     for row in df.to_dict('records'):
         status = _plain(_status_value(row)) or ''
         start = _plain(_start_value(row))
+        start_utc = _plain(row.get('startTimeUTC'))
         home_score = _plain(row.get('teamScoreHome'))
         away_score = _plain(row.get('teamScoreAway'))
         clickable = bool(score_is_clickable(status))
@@ -543,6 +605,7 @@ def schedule_records(df, league=LEAGUE_PLG):
             'awayTeam': _plain(row.get('Away Team')) or '',
             'score': format_score_display(status, home_score, away_score),
             'startTimeLocal': '' if start is None else str(start),
+            'startTimeUTC': '' if start_utc is None else str(start_utc),
             'homeScore': home_score,
             'awayScore': away_score,
             'statusBucket': status_bucket(status),
@@ -1040,14 +1103,14 @@ def _decorate_schedule(df):
     )
     df['statusBucket'] = df['status'].apply(status_bucket)
     df['scoreClickable'] = df['status'].apply(score_is_clickable)
-    for key in ('teamIdHome', 'teamIdAway'):
+    for key in ('teamIdHome', 'teamIdAway', 'startTimeUTC'):
         if key not in df.columns:
             df[key] = None
     return df[[
         'Time', 'Status', 'rawStatus', 'Game Type', 'Venue',
         'Home Team', 'Score', 'Away Team', 'fixtureId',
         'statusBucket', 'scoreClickable',
-        'startTimeLocal', 'fixtureType', 'status',
+        'startTimeLocal', 'startTimeUTC', 'fixtureType', 'status',
         'teamScoreHome', 'teamScoreAway',
         'teamIdHome', 'teamIdAway',
     ]]

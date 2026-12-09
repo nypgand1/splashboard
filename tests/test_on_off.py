@@ -1113,8 +1113,9 @@ class OnOffPageAndAuthTests(unittest.TestCase):
         self.assertEqual(err_job['scope_store']['meta']['status'], 'error')
 
         # sync_scope_chrome builds 2-col grid when opponent players exist, disables popover when empty, handles duplicate team names
-        stamp_node, hint_style, groups, disabled = on_off_page.sync_scope_chrome(scope_store)
+        stamp_node, warning_node, _ref_style, hint_style, groups, disabled = on_off_page.sync_scope_chrome(scope_store)
         self.assertIn('Last Update: 12:00', str(to_jsonable(stamp_node)))
+        self.assertIsNone(warning_node)
         self.assertEqual(hint_style, {'display': 'none'})
         self.assertFalse(disabled)
         self.assertEqual(to_jsonable(groups)['type'], 'SimpleGrid')
@@ -1123,11 +1124,11 @@ class OnOffPageAndAuthTests(unittest.TestCase):
             scope_store,
             meta=dict(scope_store['meta'], team_name='Same', opponent_name='Same'),
         )
-        _, _, dup_groups, _ = on_off_page.sync_scope_chrome(dup_store)
+        _, _, _, _, dup_groups, _ = on_off_page.sync_scope_chrome(dup_store)
         self.assertIn('Same (Opp)', str(to_jsonable(dup_groups)))
 
         empty_store = dict(scope_store, players_own=[], players_opp=[])
-        _, _, empty_groups, empty_disabled = on_off_page.sync_scope_chrome(empty_store)
+        _, _, _, _, empty_groups, empty_disabled = on_off_page.sync_scope_chrome(empty_store)
         self.assertEqual(empty_groups, [])
         self.assertTrue(empty_disabled)
 
@@ -1136,21 +1137,30 @@ class OnOffPageAndAuthTests(unittest.TestCase):
                 patch.object(Communicator, 'get_synergy', side_effect=AssertionError('must not call Synergy')) as http_mock:
             # Stale nonce guard prevents local click from replacing skeletons during in-flight load
             with self.assertRaises(PreventUpdate):
-                on_off_page.render_tab1_roster(scope_store, False, 'tab-roster', [], [], None, intent={'nonce': 99})
+                on_off_page.render_tab1_roster(scope_store, False, None, [], [], 'tab-roster', None, intent={'nonce': 99})
             with self.assertRaises(PreventUpdate):
-                on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], 'tab-wowy', [], [], None, intent={'nonce': 99})
+                on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], None, [], [], 'tab-wowy', None, intent={'nonce': 99})
 
             # Hidden-tab scope update resets sort store cleanly
             with patch.object(on_off_page, '_triggered_id', return_value='oo-scope-store'):
-                hid_sort1, hid_body1 = on_off_page.render_tab1_roster(scope_store, False, 'tab-wowy', [], [], {'card': 'overview', 'column': 'player', 'direction': 'asc'})
+                hid_sort1, hid_body1, hid_ver1 = on_off_page.render_tab1_roster(
+                    scope_store, False, None, [], [], 'tab-wowy',
+                    {'card': 'overview', 'column': 'player', 'direction': 'asc'},
+                )
                 self.assertIsNone(hid_sort1)
                 self.assertIs(hid_body1, no_update)
-                hid_sort2, hid_body2 = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], 'tab-roster', [], [], {'card': 'overview', 'column': 'combination', 'direction': 'desc'})
+                self.assertIs(hid_ver1, no_update)
+                hid_sort2, hid_body2, hid_ver2 = on_off_page.render_tab2_wowy(
+                    scope_store, ['own:p1', 'own:p2'], None, [], [], 'tab-roster',
+                    {'card': 'overview', 'column': 'combination', 'direction': 'desc'},
+                )
                 self.assertIsNone(hid_sort2)
                 self.assertIs(hid_body2, no_update)
+                self.assertIs(hid_ver2, no_update)
 
-            sort_out, body1 = on_off_page.render_tab1_roster(scope_store, False, 'tab-roster', [], [], None)
+            sort_out, body1, ver1 = on_off_page.render_tab1_roster(scope_store, False, None, [], [], 'tab-roster', None)
             self.assertIs(sort_out, no_update)
+            self.assertIn('tab-roster', ver1)
 
             spec1 = to_jsonable(body1)
             nodes1 = list(_walk_nodes(spec1))
@@ -1174,43 +1184,44 @@ class OnOffPageAndAuthTests(unittest.TestCase):
             self.assertGreater(len(group_end_tds), 0)
 
             # Toggle Played-In Games Only -> zero refetch
-            sort_out2, _ = on_off_page.render_tab1_roster(scope_store, True, 'tab-roster', [], [], None)
+            sort_out2, _, _ = on_off_page.render_tab1_roster(scope_store, True, None, [], [], 'tab-roster', None)
             self.assertIs(sort_out2, no_update)
 
             # Sort click & Reset click via mocked trigger helpers -> zero refetch
             with patch.object(on_off_page, '_triggered_list', return_value=[{'value': 1}]), \
                     patch.object(on_off_page, '_triggered_id', return_value={'type': 'oo-sort-th', 'card': 'overview', 'column': 'overview.ortg.diff'}):
-                new_sort, sorted_body = on_off_page.render_tab1_roster(scope_store, False, 'tab-roster', [1], [], None)
+                new_sort, sorted_body, _ = on_off_page.render_tab1_roster(scope_store, False, None, [1], [], 'tab-roster', None)
             self.assertEqual(new_sort, {'card': 'overview', 'column': 'overview.ortg.diff', 'direction': 'desc'})
             self.assertIn('Sorted by: Overview · ORtg Diff ↓', str(to_jsonable(sorted_body)))
 
             with patch.object(on_off_page, '_triggered_list', return_value=[{'value': 1}]), \
                     patch.object(on_off_page, '_triggered_id', return_value={'type': 'oo-sort-reset', 'index': 0}):
-                reset_sort, _ = on_off_page.render_tab1_roster(scope_store, False, 'tab-roster', [], [1], new_sort)
+                reset_sort, _, _ = on_off_page.render_tab1_roster(scope_store, False, None, [], [1], 'tab-roster', new_sort)
             self.assertIsNone(reset_sort)
 
             # Tab 2 WOWY (<2 players -> prompt; 2 own -> fives; 1 own + 1 opp -> pairs; sort + reset)
-            w_sort_prompt, prompt_view = on_off_page.render_tab2_wowy(scope_store, ['own:p1'], 'tab-wowy')
+            w_sort_prompt, prompt_view, ver_w = on_off_page.render_tab2_wowy(scope_store, ['own:p1'], None, active_tab='tab-wowy')
             self.assertIs(w_sort_prompt, no_update)
+            self.assertIn('tab-wowy', ver_w)
             self.assertIn(reporter_on_off.EMPTY_WOWY_SELECT, str(to_jsonable(prompt_view)))
 
-            w_sort_own, wowy_own = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], 'tab-wowy')
+            w_sort_own, wowy_own, _ = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], None, active_tab='tab-wowy')
             self.assertIs(w_sort_own, no_update)
             nodes_wowy = list(_walk_nodes(to_jsonable(wowy_own)))
             self.assertEqual(len([n for n in nodes_wowy if n.get('type') == 'Table']), 5)
 
-            _, wowy_pairs = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'opp:o1'], 'tab-wowy')
+            _, wowy_pairs, _ = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'opp:o1'], None, active_tab='tab-wowy')
             self.assertIn('5v5 overlaps', str(to_jsonable(wowy_pairs)))
 
             with patch.object(on_off_page, '_triggered_list', return_value=[{'value': 1}]), \
                     patch.object(on_off_page, '_triggered_id', return_value={'type': 'oo-wowy-sort-th', 'card': 'overview', 'column': 'overview.net_rtg'}):
-                new_w_sort, wowy_sorted = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], 'tab-wowy', [1], [], None)
+                new_w_sort, wowy_sorted, _ = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], None, [1], [], 'tab-wowy', None)
             self.assertEqual(new_w_sort, {'card': 'overview', 'column': 'overview.net_rtg', 'direction': 'desc'})
             self.assertIn('Sorted by: Overview · NetRtg ↓', str(to_jsonable(wowy_sorted)))
 
             with patch.object(on_off_page, '_triggered_list', return_value=[{'value': 1}]), \
                     patch.object(on_off_page, '_triggered_id', return_value={'type': 'oo-wowy-sort-reset', 'index': 0}):
-                reset_w_sort, _ = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], 'tab-wowy', [], [1], new_w_sort)
+                reset_w_sort, _, _ = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], None, [], [1], 'tab-wowy', new_w_sort)
             self.assertIsNone(reset_w_sort)
 
             self.assertEqual(rot_mock.call_count, 0)
@@ -1273,12 +1284,17 @@ class OnOffPageAndAuthTests(unittest.TestCase):
                     with self.assertRaises(PreventUpdate):
                         on_off_page.sync_scope_chrome({'meta': {'status': 'ok'}})
 
-                    s1, b1 = on_off_page.render_tab1_roster({'meta': {'status': 'ok'}}, False, 'tab-roster', [], [], None)
+                    with self.assertRaises(PreventUpdate):
+                        on_off_page.refresh_on_off_season(1, 'PLG', 's1', 0)
+
+                    s1, b1, v1 = on_off_page.render_tab1_roster({'meta': {'status': 'ok'}}, False, None, [], [], 'tab-roster', None)
                     self.assertIs(s1, no_update)
+                    self.assertIs(v1, no_update)
                     self.assertIn(DENIAL_MESSAGE, str(to_jsonable(b1)))
 
-                    s2, b2 = on_off_page.render_tab2_wowy({'meta': {'status': 'ok'}}, ['own:p1', 'own:p2'], 'tab-wowy')
+                    s2, b2, v2 = on_off_page.render_tab2_wowy({'meta': {'status': 'ok'}}, ['own:p1', 'own:p2'], None, active_tab='tab-wowy')
                     self.assertIs(s2, no_update)
+                    self.assertIs(v2, no_update)
                     self.assertIn(DENIAL_MESSAGE, str(to_jsonable(b2)))
             finally:
                 reset(member_tok)

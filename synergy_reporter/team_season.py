@@ -37,6 +37,7 @@ from inbound.cache.frame_store import (
     _lock as _bundle_lock,
     clear_team_stats_cache,
 )
+from inbound.cache.wall_clock import elapsed_since, wall_now
 from inbound.repository import (
     fetch_pbp as Communicator_pbp,
     fetch_season_periods as Communicator_periods,
@@ -55,11 +56,16 @@ from domain.shot_zones import fixture_shot_summary
 from synergy_inbounder.possessions import annotate_possessions, possession_counts
 from synergy_inbounder.runtime_cache import peek_finished_report, taipei_now_label
 from synergy_inbounder.settings import (
+    is_latest_season,
     organization_for_league,
     regulation_minutes,
     selectable_seasons,
 )
 from synergy_inbounder import frame_store
+from synergy_reporter.latest_season_sync import (
+    build_frame_indexes,
+    ensure_latest_season_synced,
+)
 from synergy_reporter.post_game_report import PostGameReport
 from synergy_reporter.schedule_menu import named_side_options
 from ui_kit import ERROR_GAME
@@ -158,7 +164,10 @@ def _finished_rows(records, game_type):
     return rows
 
 
-def _subset(frame, fixture_id, entity_id):
+def _subset(frame, fixture_id, entity_id, by_key=None):
+    if by_key is not None:
+        found = by_key.get((str(fixture_id), str(entity_id)))
+        return found if found is not None else pd.DataFrame()
     if frame is None or len(frame) == 0 or 'fixtureId' not in frame.columns or 'entityId' not in frame.columns:
         return pd.DataFrame()
     fixtures = frame['fixtureId'].astype(str)
@@ -166,10 +175,13 @@ def _subset(frame, fixture_id, entity_id):
     return frame[(fixtures == str(fixture_id)) & (entities == str(entity_id))]
 
 
-def _slice_rows(totals, periods, fixture_id, entity_id, period):
+def _slice_rows(
+    totals, periods, fixture_id, entity_id, period,
+    totals_by_key=None, periods_by_key=None,
+):
     if period in (None, '', 'all'):
-        return _subset(totals, fixture_id, entity_id)
-    matched = _subset(periods, fixture_id, entity_id)
+        return _subset(totals, fixture_id, entity_id, by_key=totals_by_key)
+    matched = _subset(periods, fixture_id, entity_id, by_key=periods_by_key)
     return _filter_periods(matched, _period_ids(period))
 
 
@@ -238,7 +250,31 @@ def _raw_name(id_table, entity_id):
     return str(name)
 
 
-def _entities(totals, periods, fixture_ids, period):
+def _entities(
+    totals, periods, fixture_ids, period,
+    totals_by_key=None, periods_by_key=None, entities_by_fixture=None,
+):
+    if entities_by_fixture is not None:
+        found = []
+        seen = set()
+        for fid in fixture_ids:
+            for entity in entities_by_fixture.get(str(fid), ()):
+                if entity in seen:
+                    continue
+                if _is_overtime(period):
+                    matched = _slice_rows(
+                        totals, periods, fid, entity, period,
+                        totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+                    )
+                    if matched is None or len(matched) == 0:
+                        continue
+                else:
+                    matched = _subset(totals, fid, entity, by_key=totals_by_key)
+                    if matched is None or len(matched) == 0:
+                        continue
+                seen.add(entity)
+                found.append(entity)
+        return found
     source = periods if _is_overtime(period) else totals
     if source is None or len(source) == 0 or 'entityId' not in source.columns:
         return []
@@ -258,13 +294,19 @@ def _entities(totals, periods, fixture_ids, period):
     return found
 
 
-def _game_ids_for_team(entity_id, fixture_ids, totals, periods, period):
+def _game_ids_for_team(
+    entity_id, fixture_ids, totals, periods, period,
+    totals_by_key=None, periods_by_key=None,
+):
     played = []
     for fixture_id in fixture_ids:
         if _is_overtime(period):
-            matched = _slice_rows(totals, periods, fixture_id, entity_id, period)
+            matched = _slice_rows(
+                totals, periods, fixture_id, entity_id, period,
+                totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+            )
         else:
-            matched = _subset(totals, fixture_id, entity_id)
+            matched = _subset(totals, fixture_id, entity_id, by_key=totals_by_key)
         if matched is not None and len(matched):
             played.append(fixture_id)
     return played
@@ -331,7 +373,10 @@ def _pbp_slice_stats(
     return entry
 
 
-def _possessions(entity_id, game_ids, totals, periods, pbp_by_fixture, period, org_id=None):
+def _possessions(
+    entity_id, game_ids, totals, periods, pbp_by_fixture, period, org_id=None,
+    totals_by_key=None, periods_by_key=None,
+):
     total = 0.0
     period_ids = _period_ids(period)
     for fixture_id in game_ids:
@@ -340,7 +385,10 @@ def _possessions(entity_id, game_ids, totals, periods, pbp_by_fixture, period, o
             org_id, fixture_id, pbp, period_ids, (entity_id,), allow_confirmed=True,
         )
         if entry is None:
-            matched = _slice_rows(totals, periods, fixture_id, entity_id, period)
+            matched = _slice_rows(
+                totals, periods, fixture_id, entity_id, period,
+                totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+            )
             if matched is not None and len(matched):
                 total += _estimate_poss(matched)
             continue
@@ -572,7 +620,18 @@ def _paint_winners(rows, columns, flag='winner'):
             rows[index][column][flag] = True
 
 
-def _other_entities(frame, fixture_id, entity_id):
+def _other_entities(frame, fixture_id, entity_id, entities_by_fixture=None):
+    own = str(entity_id)
+    if entities_by_fixture is not None:
+        found = []
+        seen = set()
+        for entity in entities_by_fixture.get(str(fixture_id), ()):
+            key = str(entity)
+            if key == own or key in seen:
+                continue
+            seen.add(key)
+            found.append(entity)
+        return found
     columns = getattr(frame, 'columns', [])
     if frame is None or len(frame) == 0 or 'fixtureId' not in columns or 'entityId' not in columns:
         return []
@@ -580,7 +639,6 @@ def _other_entities(frame, fixture_id, entity_id):
     subset = frame.loc[fixtures == str(fixture_id)]
     found = []
     seen = set()
-    own = str(entity_id)
     for entity in subset['entityId'].tolist():
         key = str(entity)
         if key == own or key in seen:
@@ -590,19 +648,28 @@ def _other_entities(frame, fixture_id, entity_id):
     return found
 
 
-def _opponent_inputs(entity_id, game_ids, totals, periods, pbp_by_fixture, period, org_id=None):
+def _opponent_inputs(
+    entity_id, game_ids, totals, periods, pbp_by_fixture, period, org_id=None,
+    totals_by_key=None, periods_by_key=None, entities_by_fixture=None,
+):
     pieces = []
     possessions = 0.0
     leaves = {key: 0 for key in _LEAF_KEYS}
     source = totals if period in (None, '', 'all') else periods
     for fixture_id in game_ids:
-        for other in _other_entities(source, fixture_id, entity_id):
-            matched = _slice_rows(totals, periods, fixture_id, other, period)
+        for other in _other_entities(
+            source, fixture_id, entity_id, entities_by_fixture=entities_by_fixture,
+        ):
+            matched = _slice_rows(
+                totals, periods, fixture_id, other, period,
+                totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+            )
             if matched is None or len(matched) == 0:
                 continue
             pieces.append(matched)
             possessions += _possessions(
                 other, [fixture_id], totals, periods, pbp_by_fixture, period, org_id=org_id,
+                totals_by_key=totals_by_key, periods_by_key=periods_by_key,
             )
             one = _leaves(other, [fixture_id], pbp_by_fixture, period, org_id=org_id)
             for key in _LEAF_KEYS:
@@ -908,20 +975,29 @@ def _mark_summary(rows):
     return rows
 
 
-def _side_inputs(entity, game_ids, totals, periods, pbp_by_fixture, period, id_table, minutes, org_id=None):
+def _side_inputs(
+    entity, game_ids, totals, periods, pbp_by_fixture, period, id_table, minutes,
+    org_id=None, totals_by_key=None, periods_by_key=None, entities_by_fixture=None,
+):
     pieces = []
     for fixture_id in game_ids:
-        matched = _slice_rows(totals, periods, fixture_id, entity, period)
+        matched = _slice_rows(
+            totals, periods, fixture_id, entity, period,
+            totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+        )
         if matched is not None and len(matched):
             pieces.append(matched)
     summed = _combine(pieces, entity)
     possessions = _possessions(
         entity, game_ids, totals, periods, pbp_by_fixture, period, org_id=org_id,
+        totals_by_key=totals_by_key, periods_by_key=periods_by_key,
     )
     leaves = _leaves(entity, game_ids, pbp_by_fixture, period, org_id=org_id)
     pace, advanced = _pace_and_advanced(entity, summed, possessions, id_table, minutes)
     opp_summed, opp_poss, opp_leaves = _opponent_inputs(
         entity, game_ids, totals, periods, pbp_by_fixture, period, org_id=org_id,
+        totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+        entities_by_fixture=entities_by_fixture,
     )
     opp_pace, opp_advanced = _pace_and_advanced(
         entity, opp_summed, opp_poss, id_table, minutes,
@@ -932,9 +1008,12 @@ def _side_inputs(entity, game_ids, totals, periods, pbp_by_fixture, period, id_t
 def _collect_side(
     entity, game_ids, label, opp_label, totals, periods, pbp_by_fixture,
     period, id_table, minutes, summary=False, org_id=None,
+    totals_by_key=None, periods_by_key=None, entities_by_fixture=None,
 ):
     summed, leaves, pace, advanced, opp_summed, opp_leaves, opp_pace, opp_advanced = _side_inputs(
-        entity, game_ids, totals, periods, pbp_by_fixture, period, id_table, minutes, org_id=org_id,
+        entity, game_ids, totals, periods, pbp_by_fixture, period, id_table, minutes,
+        org_id=org_id, totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+        entities_by_fixture=entities_by_fixture,
     )
     team, key, pace_row, advanced_row = _stat_rows(
         label, len(game_ids), summed, leaves, pace, advanced,
@@ -964,6 +1043,7 @@ def _paint_pair(rows, opp_rows, columns):
 def build_team_cards(
     fixtures, totals, periods, pbp_by_fixture, id_table, minutes, game_type, period,
     opponent=OPPONENT_ALL, stadium=STADIUM_ALL, site=SITE_ALL, team=TEAM_ALL, org_id=None,
+    totals_by_key=None, periods_by_key=None, entities_by_fixture=None,
 ):
     """Pure card payload for fixtures and stats already in memory."""
     schedule = _records(fixtures) if not isinstance(fixtures, list) else list(fixtures)
@@ -1004,7 +1084,11 @@ def build_team_cards(
     )
     chip_values = {item['value'] for item in chips}
     selected_period = period if period in chip_values else 'all'
-    entities = _entities(totals, periods, fixture_ids, selected_period)
+    entities = _entities(
+        totals, periods, fixture_ids, selected_period,
+        totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+        entities_by_fixture=entities_by_fixture,
+    )
     named = []
     for entity in entities:
         if display_name(id_table, entity) == TEAM_TBD:
@@ -1026,6 +1110,7 @@ def build_team_cards(
             game_ids = [
                 fixture_id for fixture_id in _game_ids_for_team(
                     entity, fixture_ids, totals, periods, selected_period,
+                    totals_by_key=totals_by_key, periods_by_key=periods_by_key,
                 )
                 if _game_passes(
                     by_fixture.get(str(fixture_id)), entity,
@@ -1038,13 +1123,15 @@ def build_team_cards(
             _push(_collect_side(
                 entity, game_ids, display_name(id_table, entity), opp_label,
                 totals, periods, pbp_by_fixture, selected_period, id_table, minutes,
-                org_id=org_id,
+                org_id=org_id, totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+                entities_by_fixture=entities_by_fixture,
             ))
     else:
         own_name = display_name(id_table, selected_team)
         played = [
             fixture_id for fixture_id in _game_ids_for_team(
                 selected_team, fixture_ids, totals, periods, selected_period,
+                totals_by_key=totals_by_key, periods_by_key=periods_by_key,
             )
             if _game_passes(
                 by_fixture.get(str(fixture_id)), selected_team,
@@ -1066,13 +1153,15 @@ def build_team_cards(
             _push(_collect_side(
                 selected_team, played, own_name, 'Opp',
                 totals, periods, pbp_by_fixture, selected_period, id_table, minutes,
-                summary=True, org_id=org_id,
+                summary=True, org_id=org_id, totals_by_key=totals_by_key,
+                periods_by_key=periods_by_key, entities_by_fixture=entities_by_fixture,
             ))
         for other, game_ids in ordered:
             _push(_collect_side(
                 selected_team, game_ids, own_name + ' vs', display_name(id_table, other),
                 totals, periods, pbp_by_fixture, selected_period, id_table, minutes,
-                org_id=org_id,
+                org_id=org_id, totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+                entities_by_fixture=entities_by_fixture,
             ))
     (
         team_rows, key_rows, pace_rows, advanced_rows,
@@ -1150,6 +1239,7 @@ def build_team_game_logs(
     fixtures, totals, periods, pbp_by_fixture, id_table, minutes, game_type, period,
     opponent=OPPONENT_ALL, stadium=STADIUM_ALL, site=SITE_ALL, team=TEAM_ALL,
     league='plg', org_id=None,
+    totals_by_key=None, periods_by_key=None, entities_by_fixture=None,
 ):
     """Single-game team log cards for one club after shared filters."""
     schedule = _records(fixtures) if not isinstance(fixtures, list) else list(fixtures)
@@ -1192,6 +1282,7 @@ def build_team_game_logs(
     played = [
         fixture_id for fixture_id in _game_ids_for_team(
             selected_team, fixture_ids, totals, periods, selected_period,
+            totals_by_key=totals_by_key, periods_by_key=periods_by_key,
         )
         if _game_passes(
             by_fixture.get(str(fixture_id)), selected_team,
@@ -1228,6 +1319,8 @@ def build_team_game_logs(
         summed, leaves, pace, advanced, opp_summed, opp_leaves, opp_pace, opp_advanced = _side_inputs(
             selected_team, [fixture_id], totals, periods, pbp_by_fixture,
             selected_period, id_table, minutes, org_id=org_id,
+            totals_by_key=totals_by_key, periods_by_key=periods_by_key,
+            entities_by_fixture=entities_by_fixture,
         )
         team_part = _game_log_stat_rows(
             date_text, date_href, own_name, opp_col_label,
@@ -1545,6 +1638,9 @@ def type_needs_download(league, season_id, game_type):
     org_id = organization_for_league(league)
     if org_id is None or not season_id:
         return True
+    if is_latest_season(org_id, season_id):
+        if frame_store.get_latest_snapshot(org_id, season_id) is not None:
+            return False
     with _bundle_lock:
         bundle = _bundles.get((org_id, season_id))
     if not bundle:
@@ -1588,16 +1684,35 @@ def _pin_schedule(org_id, season_id, schedule):
     frame_store.pin_season(org_id, season_id, finished_ids)
 
 
+def _attach_frame_indexes(entry):
+    if not isinstance(entry, dict):
+        return
+    if entry.get('totals') is not None or entry.get('periods') is not None:
+        if 'totals_by_key' not in entry or 'periods_by_key' not in entry:
+            t_idx, p_idx, e_idx = build_frame_indexes(
+                entry.get('totals'), entry.get('periods'),
+            )
+            entry['totals_by_key'] = t_idx
+            entry['periods_by_key'] = p_idx
+            entry['entities_by_fixture'] = e_idx
+
+
 def _store_bundle(org_id, season_id, entry, pin=True):
+    _attach_frame_indexes(entry)
+    if pin:
+        frame_store.store_season_bundle(org_id, season_id, entry)
+        return
     key = (org_id, season_id)
     with _bundle_lock:
+        prev = _bundles.get(key)
+        if 'data_version' not in entry:
+            prev_ver = int(prev.get('data_version') or 0) if isinstance(prev, dict) else 0
+            entry['data_version'] = prev_ver + 1
         _bundles[key] = entry
         if hasattr(_bundles, 'move_to_end'):
             _bundles.move_to_end(key)
             while len(_bundles) > frame_store.SEASON_BUNDLE_LRU_LIMIT:
                 _bundles.popitem(last=False)
-    if pin:
-        _pin_schedule(org_id, season_id, entry.get('schedule') or [])
 
 
 def _load_schedule(org_id, season_id, reuse=True, pin=True, honor_ttl=False):
@@ -1609,7 +1724,7 @@ def _load_schedule(org_id, season_id, reuse=True, pin=True, honor_ttl=False):
     card paint can replace them without a second fixture-list call.
     """
     key = (org_id, season_id)
-    now = time.monotonic()
+    now = wall_now()
     with _bundle_lock:
         current = _bundles.get(key)
     has_list = (
@@ -1617,7 +1732,7 @@ def _load_schedule(org_id, season_id, reuse=True, pin=True, honor_ttl=False):
         and current.get('schedule') is not None
         and current.get('id_table') is not None
     )
-    fresh = has_list and (now - current.get('fetched_at', 0)) < SHORT_CACHE_SECONDS
+    fresh = has_list and elapsed_since(current.get('fetched_at', 0), now=now) < SHORT_CACHE_SECONDS
     if reuse and has_list and (fresh or (not honor_ttl and _bundle_complete(current))):
         return current
     box = []
@@ -1637,30 +1752,42 @@ def _load_schedule(org_id, season_id, reuse=True, pin=True, honor_ttl=False):
         'schedule': schedule,
         'id_table': id_table or {},
         'stamp': stamp,
-        'fetched_at': time.monotonic(),
+        'fetched_at': wall_now(),
     }
     if isinstance(current, dict):
         if current.get('totals') is not None:
             entry['totals'] = current['totals']
         if current.get('periods') is not None:
             entry['periods'] = current['periods']
+        if 'totals_by_key' in current:
+            entry['totals_by_key'] = current['totals_by_key']
+        if 'periods_by_key' in current:
+            entry['periods_by_key'] = current['periods_by_key']
+        if 'entities_by_fixture' in current:
+            entry['entities_by_fixture'] = current['entities_by_fixture']
     _store_bundle(org_id, season_id, entry, pin=pin)
     return entry
 
 
-def _needs_cards(org_id, bundle, game_type):
+def _needs_cards(org_id, bundle, game_type, season_id=None):
     """True when the four cards still need totals or this type's play-by-play."""
+    if season_id and is_latest_season(org_id, season_id):
+        if frame_store.get_latest_snapshot(org_id, season_id) is not None:
+            return False
     if not _bundle_complete(bundle):
         return True
     chosen = plain_fixture_type(game_type)
     if not chosen:
         return False
-    return bool(_pbp_pending(org_id, _finished_rows(bundle.get('schedule') or [], chosen)))
+    return bool(_pbp_pending(
+        org_id, _finished_rows(bundle.get('schedule') or [], chosen),
+        allow_confirmed_summary=True, summary_kind='pbp',
+    ))
 
 
 def _load_bundle(org_id, season_id, reason, force=False):
     key = (org_id, season_id)
-    now = time.monotonic()
+    now = wall_now()
     with _bundle_lock:
         current = _bundles.get(key)
     if not force and _bundle_complete(current) and reason in ('chip', 'type', 'slice'):
@@ -1669,7 +1796,7 @@ def _load_bundle(org_id, season_id, reason, force=False):
         not force
         and _bundle_complete(current)
         and reason == 'scope'
-        and (now - current['fetched_at']) < SHORT_CACHE_SECONDS
+        and elapsed_since(current.get('fetched_at', 0), now=now) < SHORT_CACHE_SECONDS
     ):
         return current
     if force or (_bundle_complete(current) and reason == 'scope'):
@@ -1697,7 +1824,7 @@ def _load_bundle(org_id, season_id, reason, force=False):
         'periods': periods,
         'id_table': schedule_entry.get('id_table') or {},
         'stamp': stamp,
-        'fetched_at': time.monotonic(),
+        'fetched_at': wall_now(),
     }
     _store_bundle(org_id, season_id, entry)
     return entry
@@ -1710,6 +1837,8 @@ def _error_payload(league, season_id, seasons):
         'message': ERROR_GAME,
         'next_step': '',
         'stamp': 'Last Update: —',
+        'data_version': 0,
+        'sync_warning': '',
         'league': league,
         'season_id': season_id,
         'seasons': seasons,
@@ -1762,9 +1891,17 @@ def schedule_chrome(
     if regulation_minutes(selected_season) is None:
         return _chrome_error(key, selected_season, seasons)
     try:
-        bundle = _load_schedule(
-            org_id, selected_season, reuse=True, pin=pin, honor_ttl=honor_ttl,
-        )
+        if is_latest_season(org_id, selected_season):
+            snap = ensure_latest_season_synced(org_id, selected_season)
+            bundle = snap.bundle
+            data_version = int(snap.data_version)
+            sync_warning = str(snap.sync_warning or '')
+        else:
+            bundle = _load_schedule(
+                org_id, selected_season, reuse=True, pin=pin, honor_ttl=honor_ttl,
+            )
+            data_version = int(bundle.get('data_version') or 0)
+            sync_warning = ''
         menus = menus_from_schedule(
             bundle.get('schedule') or [],
             bundle.get('id_table') or {},
@@ -1781,11 +1918,13 @@ def schedule_chrome(
     chosen = menus['game_type']
     return {
         'ok': True,
-        'needs_cards': _needs_cards(org_id, bundle, chosen),
+        'needs_cards': _needs_cards(org_id, bundle, chosen, season_id=selected_season),
         'empty': True,
         'message': '',
         'next_step': '',
         'stamp': bundle.get('stamp'),
+        'data_version': data_version,
+        'sync_warning': sync_warning,
         'league': key,
         'season_id': selected_season,
         'seasons': seasons,
@@ -1839,35 +1978,55 @@ def team_stats_payload(
         stadium = STADIUM_ALL
         site = SITE_ALL
         team = TEAM_ALL
+    latest = is_latest_season(org_id, selected_season)
     try:
-        with _bundle_lock:
-            had_bundle = (org_id, selected_season) in _bundles
-        bundle = _load_bundle(org_id, selected_season, view_reason)
-        schedule = bundle['schedule']
-        options = fixture_type_options(schedule)
-        selected_type = choose_game_type(options, None if view_reason == 'scope' else game_type)
-        included = _finished_rows(schedule, selected_type) if selected_type else []
-        if view_reason not in ('chip', 'slice') or not had_bundle:
-            box = []
-            token = _cache_hits.set(box)
-            try:
-                _ensure_pbp(
-                    org_id, included,
-                    allow_confirmed_summary=True, summary_kind='pbp',
-                )
-            finally:
-                _cache_hits.reset(token)
-            if any(not hit for hit in box):
-                bundle['stamp'] = taipei_now_label()
+        if latest:
+            snap = ensure_latest_season_synced(org_id, selected_season)
+            bundle = snap.bundle
+            data_version = int(snap.data_version)
+            sync_warning = str(snap.sync_warning or '')
+            schedule = bundle['schedule']
+            options = fixture_type_options(schedule)
+            selected_type = choose_game_type(options, None if view_reason == 'scope' else game_type)
+            pbp_by_fixture = {}
+            totals_by_key = snap.totals_by_key
+            periods_by_key = snap.periods_by_key
+            entities_by_fixture = snap.entities_by_fixture
         else:
-            missing = _pbp_missing(org_id, included, summary_kind='pbp')
-            if missing:
-                run_wave([lambda row=row: _download_pbp(org_id, row) for row in missing])
+            with _bundle_lock:
+                had_bundle = (org_id, selected_season) in _bundles
+            bundle = _load_bundle(org_id, selected_season, view_reason)
+            data_version = int(bundle.get('data_version') or 0)
+            sync_warning = ''
+            schedule = bundle['schedule']
+            options = fixture_type_options(schedule)
+            selected_type = choose_game_type(options, None if view_reason == 'scope' else game_type)
+            included = _finished_rows(schedule, selected_type) if selected_type else []
+            if view_reason not in ('chip', 'slice') or not had_bundle:
+                box = []
+                token = _cache_hits.set(box)
+                try:
+                    _ensure_pbp(
+                        org_id, included,
+                        allow_confirmed_summary=True, summary_kind='pbp',
+                    )
+                finally:
+                    _cache_hits.reset(token)
+                if any(not hit for hit in box):
+                    bundle['stamp'] = taipei_now_label()
+            else:
+                missing = _pbp_missing(org_id, included, summary_kind='pbp')
+                if missing:
+                    run_wave([lambda row=row: _download_pbp(org_id, row) for row in missing])
+            pbp_by_fixture = _pbp_map(org_id, included)
+            totals_by_key = bundle.get('totals_by_key')
+            periods_by_key = bundle.get('periods_by_key')
+            entities_by_fixture = bundle.get('entities_by_fixture')
         built = build_team_cards(
             schedule,
             bundle['totals'],
             bundle['periods'],
-            _pbp_map(org_id, included),
+            pbp_by_fixture,
             bundle['id_table'],
             minutes,
             selected_type,
@@ -1877,6 +2036,9 @@ def team_stats_payload(
             site=site,
             team=team,
             org_id=org_id,
+            totals_by_key=totals_by_key,
+            periods_by_key=periods_by_key,
+            entities_by_fixture=entities_by_fixture,
         )
     except SynergyAuthError:
         log_auth.exception('team stats load auth failed %s %s', key, selected_season)
@@ -1889,6 +2051,8 @@ def team_stats_payload(
         'message': EMPTY_TEAM_STATS if built['empty'] else '',
         'next_step': EMPTY_TEAM_STATS_NEXT if built['empty'] else '',
         'stamp': bundle['stamp'],
+        'data_version': data_version,
+        'sync_warning': sync_warning,
         'league': key,
         'season_id': selected_season,
         'seasons': seasons,
@@ -1915,7 +2079,7 @@ def team_stats_payload(
         'cards': built['cards'],
         'card_order': ['pace', 'advanced', 'key', 'team'],
     }
-    if view_reason not in ('chip', 'slice'):
+    if view_reason not in ('chip', 'slice') and not latest:
         from synergy_inbounder.publisher import note_prefetch_season
         note_prefetch_season(org_id, selected_season, league=key, game_type=built['game_type'])
     return payload
@@ -1933,8 +2097,23 @@ def team_game_logs_payload(
         return {'ok': False, 'message': ERROR_GAME, 'select_team': False, 'empty': False, 'cards': None}
     if not team or team == TEAM_ALL:
         return {'ok': True, 'select_team': True, 'empty': False, 'cards': None}
+    latest = is_latest_season(org_id, season_id)
     try:
-        bundle = _load_bundle(org_id, season_id, 'slice')
+        if latest:
+            snap = ensure_latest_season_synced(org_id, season_id)
+            bundle = snap.bundle
+            data_version = int(snap.data_version)
+            sync_warning = str(snap.sync_warning or '')
+            totals_by_key = snap.totals_by_key
+            periods_by_key = snap.periods_by_key
+            entities_by_fixture = snap.entities_by_fixture
+        else:
+            bundle = _load_bundle(org_id, season_id, 'slice')
+            data_version = int(bundle.get('data_version') or 0)
+            sync_warning = ''
+            totals_by_key = bundle.get('totals_by_key')
+            periods_by_key = bundle.get('periods_by_key')
+            entities_by_fixture = bundle.get('entities_by_fixture')
         schedule = bundle.get('schedule') or []
         selected_type = choose_game_type(fixture_type_options(schedule), game_type)
         included = _finished_rows(schedule, selected_type) if selected_type else []
@@ -1953,12 +2132,16 @@ def team_game_logs_payload(
             if chosen_team in _sides(record)
             and _game_passes(record, chosen_team, chosen_opponent, chosen_stadium, chosen_site)
         ]
-        _ensure_pbp(org_id, rows, allow_confirmed_summary=True, summary_kind='pbp')
+        if latest:
+            pbp_by_fixture = {}
+        else:
+            _ensure_pbp(org_id, rows, allow_confirmed_summary=True, summary_kind='pbp')
+            pbp_by_fixture = _pbp_map(org_id, rows)
         built = build_team_game_logs(
             schedule,
             bundle['totals'],
             bundle['periods'],
-            _pbp_map(org_id, rows),
+            pbp_by_fixture,
             bundle.get('id_table') or {},
             minutes,
             selected_type,
@@ -1969,6 +2152,9 @@ def team_game_logs_payload(
             team=chosen_team,
             league=key,
             org_id=org_id,
+            totals_by_key=totals_by_key,
+            periods_by_key=periods_by_key,
+            entities_by_fixture=entities_by_fixture,
         )
     except SynergyAuthError:
         log_auth.exception('team game logs auth failed %s %s', key, season_id)
@@ -1982,6 +2168,8 @@ def team_game_logs_payload(
         'ok': True,
         'select_team': False,
         'empty': built['empty'],
+        'data_version': data_version,
+        'sync_warning': sync_warning,
         'pbp_coverage': built.get('pbp_coverage') or {'matched': 0, 'ok': 0, 'missing': 0},
         'message': EMPTY_TEAM_STATS if built['empty'] else '',
         'next_step': EMPTY_TEAM_STATS_NEXT if built['empty'] else '',
@@ -2056,8 +2244,17 @@ def rotation_games(
         return empty
     if not team or team == TEAM_ALL:
         return empty
+    latest = is_latest_season(org_id, season_id)
     try:
-        bundle = _load_schedule(org_id, season_id, reuse=True, pin=False)
+        if latest:
+            snap = ensure_latest_season_synced(org_id, season_id)
+            bundle = snap.bundle
+            data_version = int(snap.data_version)
+            sync_warning = str(snap.sync_warning or '')
+        else:
+            bundle = _load_schedule(org_id, season_id, reuse=True, pin=False)
+            data_version = int(bundle.get('data_version') or 0)
+            sync_warning = ''
         schedule = bundle.get('schedule') or []
         selected_type = choose_game_type(fixture_type_options(schedule), game_type)
         included = _finished_rows(schedule, selected_type) if selected_type else []
@@ -2077,18 +2274,22 @@ def rotation_games(
                 continue
             rows.append(record)
         pbp_start = time.monotonic()
-        if allow_confirmed_summary:
-            downloaded = _ensure_pbp(
-                org_id, rows,
-                allow_confirmed_summary=True,
-                summary_kind=summary_kind,
-            )
+        if latest:
+            downloaded = 0
+            pbp = {}
         else:
-            downloaded = _ensure_pbp(org_id, rows)
+            if allow_confirmed_summary:
+                downloaded = _ensure_pbp(
+                    org_id, rows,
+                    allow_confirmed_summary=True,
+                    summary_kind=summary_kind,
+                )
+            else:
+                downloaded = _ensure_pbp(org_id, rows)
+            if downloaded:
+                _pin_schedule(org_id, season_id, schedule)
+            pbp = _pbp_map(org_id, rows)
         pbp_ms = round((time.monotonic() - pbp_start) * 1000.0, 1)
-        if downloaded:
-            _pin_schedule(org_id, season_id, schedule)
-        pbp = _pbp_map(org_id, rows)
         games = []
         for record in rows:
             fixture_id = str(record.get('fixtureId'))
@@ -2126,6 +2327,8 @@ def rotation_games(
         'team': str(team),
         'opponent': chosen_opponent,
         'stamp': bundle.get('stamp'),
+        'data_version': data_version,
+        'sync_warning': sync_warning,
         'cache_hits': max(0, len(rows) - int(downloaded or 0)),
         'pbp_ms': pbp_ms,
     }

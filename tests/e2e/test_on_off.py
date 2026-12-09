@@ -768,3 +768,43 @@ def test_on_off_auth_gate_member_denied_and_anonymous_redirect(context, page, e2
     context.clear_cookies()
     page.goto(e2e_server + '/on-off', wait_until='domcontentloaded')
     page.wait_for_url('**/login?next=%2Fon-off', timeout=10000)
+
+
+def test_on_off_warm_tab_revisit_zero_requests_and_admin_refresh(page, e2e_server):
+    page_errors = _attach_error_listeners(page)
+    page.set_viewport_size({'width': 1280, 'height': 900})
+    page.goto(e2e_server + '/on-off', wait_until='domcontentloaded')
+    _wait_tab1_ready(page)
+
+    # Latest season (2026-27) shows admin Refresh button
+    assert page.locator('#oo-admin-refresh').is_visible() is True
+
+    # Warm Tab 2 once
+    page.locator('#oo-tabs [role="tab"]').filter(has_text='WOWY').click()
+    page.locator('#oo-tab2-body').get_by_text('Select 2 to 4 players.').wait_for(state='visible', timeout=15000)
+
+    # Warm revisits with unchanged filters fire zero /_dash-update-component requests
+    dash_requests = []
+
+    def _on_request(req):
+        if '/_dash-update-component' in req.url:
+            dash_requests.append(req.post_data or '')
+
+    page.on('request', _on_request)
+    try:
+        page.locator('#oo-tabs [role="tab"]').filter(has_text='Roster On/Off').click()
+        page.wait_for_timeout(400)
+        page.locator('#oo-tabs [role="tab"]').filter(has_text='WOWY').click()
+        page.wait_for_timeout(400)
+        page.locator('#oo-tabs [role="tab"]').filter(has_text='Roster On/Off').click()
+        page.wait_for_timeout(400)
+    finally:
+        page.remove_listener('request', _on_request)
+
+    assert dash_requests == []
+
+    # Clicking admin Refresh triggers a reload and settles cleanly
+    page.locator('#oo-admin-refresh').click()
+    _wait_tab1_ready(page)
+    assert page.locator('#oo-tab1-body .braves-card-wrapper').count() == 9
+    assert page_errors == []

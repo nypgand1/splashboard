@@ -15,6 +15,7 @@ import threading
 import time
 
 from inbound.cache.frame_store import REPORT_CACHE_LIMIT, report_pinned_ids
+from inbound.cache.wall_clock import elapsed_since, wall_now
 from synergy_inbounder.live_budget import LIVE_CADENCE_SECONDS, WATCH_SECONDS
 
 OFFICIAL_REFRESH_SECONDS = 120
@@ -96,7 +97,7 @@ def note_game(org, game_id, league, now=None):
     """Record that a Game page is open. Does not fetch and does not block."""
     if not org or not game_id:
         return
-    moment = time.monotonic() if now is None else now
+    moment = wall_now() if now is None else now
     with _LOCK:
         _touch_game(org, game_id, league, moment)
     if _autostart:
@@ -107,7 +108,10 @@ def note_season(org, season_id, view, now=None):
     """Record that Team Stats is open. The first note waits one official interval."""
     if not org or not season_id:
         return
-    moment = time.monotonic() if now is None else now
+    from synergy_inbounder.settings import is_latest_season
+    if is_latest_season(org, season_id):
+        return
+    moment = wall_now() if now is None else now
     key = (org, str(season_id))
     with _LOCK:
         slot = _seasons.get(key)
@@ -172,6 +176,9 @@ def note_prefetch_games(org, game_ids, league=None):
 def note_prefetch_season(org, season_id, league=None, game_type=None):
     """Queue P3 cross-page Team Stats incremental warmup for one season."""
     if not org or not season_id:
+        return
+    from synergy_inbounder.settings import is_latest_season
+    if is_latest_season(org, season_id):
         return
     slug = _league_slug(org, league)
     key = (org, str(season_id))
@@ -306,7 +313,7 @@ def peek_season(org, season_id):
 def _expire(now):
     stale_games = [
         key for key, slot in _games.items()
-        if now - slot.get('seen', now) >= (
+        if elapsed_since(slot.get('seen', now), now=now) >= (
             PREGAME_WATCH_SECONDS if slot.get('kind') == 'pregame' else WATCH_SECONDS
         )
     ]
@@ -314,7 +321,7 @@ def _expire(now):
         _games.pop(key, None)
     stale_seasons = [
         key for key, slot in _seasons.items()
-        if now - slot.get('seen', now) >= WATCH_SECONDS
+        if elapsed_since(slot.get('seen', now), now=now) >= WATCH_SECONDS
     ]
     for key in stale_seasons:
         _seasons.pop(key, None)
@@ -327,7 +334,7 @@ def _soon_game(now):
             continue
         last = slot.get('last_run')
         kind = slot.get('kind')
-        if last is None or (kind == 'live' and now - last >= LIVE_CADENCE_SECONDS):
+        if last is None or (kind == 'live' and elapsed_since(last, now=now) >= LIVE_CADENCE_SECONDS):
             due.append((last is not None, 0 if last is None else last, key))
     if not due:
         return None
@@ -341,7 +348,7 @@ def _pregame_game(now):
         if slot.get('pending') or slot.get('kind') != 'pregame':
             continue
         last = slot.get('last_run')
-        if last is None or now - last >= PREGAME_CADENCE_SECONDS:
+        if last is None or elapsed_since(last, now=now) >= PREGAME_CADENCE_SECONDS:
             due.append((last or 0, key))
     if not due:
         return None
@@ -355,7 +362,7 @@ def _official_game(now):
         if slot.get('pending') or slot.get('kind') != 'official':
             continue
         last = slot.get('last_run')
-        if last is None or now - last >= OFFICIAL_REFRESH_SECONDS:
+        if last is None or elapsed_since(last, now=now) >= OFFICIAL_REFRESH_SECONDS:
             due.append((last or 0, key))
     if not due:
         return None
@@ -608,7 +615,7 @@ def _backoff(kind, key, now, epoch):
 
 def run_once(now=None):
     """Run at most one heavy job. ``None`` means nothing was due."""
-    moment = time.monotonic() if now is None else now
+    moment = wall_now() if now is None else now
     with _LOCK:
         epoch = _epoch
         _expire(moment)

@@ -2094,3 +2094,90 @@ def test_pregame_pending_roster_view_transition_and_confirmed_poll_stop(page, e2
         "() => document.body.getAttribute('data-game-poll-active') === '0'",
         timeout=10000,
     )
+
+
+def test_team_stats_warm_tab_revisit_zero_requests_and_admin_refresh(page, e2e_server):
+    page.set_viewport_size({'width': 1280, 'height': 900})
+    page.goto(e2e_server + '/team-stats', wait_until='domcontentloaded')
+    _wait(page, '#ts-tabs')
+    _wait(page, '#ts-body .braves-clean-table')
+
+    # Background polling interval removed; admin Refresh visible on latest season (2026-27)
+    assert page.locator('#ts-interval').count() == 0
+    assert page.locator('#ts-admin-refresh').is_visible() is True
+
+    # Select a team and warm Game Logs once
+    page.locator('#ts-team').click()
+    page.get_by_role('option', name=HOME, exact=True).click()
+    _select_tab(page, 'Game Logs')
+    page.locator('#ts-game-logs a.ts-game-log-date-link').first.wait_for(state='visible', timeout=20000)
+
+    # Warm revisits between Box Score and Game Logs fire zero /_dash-update-component requests
+    dash_requests = []
+
+    def _on_request(req):
+        if '/_dash-update-component' in req.url:
+            dash_requests.append(req.post_data or '')
+
+    page.on('request', _on_request)
+    try:
+        _select_tab(page, 'Box Score')
+        page.wait_for_timeout(400)
+        _select_tab(page, 'Game Logs')
+        page.wait_for_timeout(400)
+        _select_tab(page, 'Box Score')
+        page.wait_for_timeout(400)
+    finally:
+        page.remove_listener('request', _on_request)
+
+    assert dash_requests == []
+
+    # Historical season hides Refresh; returning to latest season shows it again
+    page.locator('#ts-season').click()
+    page.get_by_role('option', name='2025-26', exact=True).click()
+    page.wait_for_function(
+        """() => {
+            const el = document.getElementById('ts-refresh-wrap');
+            return !!el && getComputedStyle(el).display === 'none';
+        }""",
+        timeout=15000,
+    )
+    assert page.locator('#ts-admin-refresh').is_visible() is False
+
+    page.locator('#ts-season').click()
+    page.get_by_role('option', name='2026-27', exact=True).click()
+    page.wait_for_function(
+        """() => {
+            const el = document.getElementById('ts-refresh-wrap');
+            return !!el && getComputedStyle(el).display !== 'none';
+        }""",
+        timeout=15000,
+    )
+    assert page.locator('#ts-admin-refresh').is_visible() is True
+
+    # Clicking Refresh re-renders cleanly
+    page.locator('#ts-admin-refresh').click()
+    _wait(page, '#ts-body .braves-clean-table')
+
+
+def test_home_utc_idle_polling_gate_plg_vs_easl(page, e2e_server):
+    page.set_viewport_size({'width': 1280, 'height': 900})
+    page.goto(e2e_server + '/', wait_until='domcontentloaded')
+    _wait(page, '#home-game-list a')
+
+    # Default PLG schedule has IN_PROGRESS and PENDING games -> active polling
+    page.wait_for_function(
+        "() => document.body.getAttribute('data-home-poll-active') === '1'",
+        timeout=10000,
+    )
+
+    # EASL schedule has only CONFIRMED + far-future DRAFT games -> idle polling disabled
+    page.locator('#home-league').get_by_text('EASL', exact=True).click()
+    page.wait_for_function(
+        "() => document.body.innerText.includes('TBD')",
+        timeout=15000,
+    )
+    page.wait_for_function(
+        "() => document.body.getAttribute('data-home-poll-active') === '0'",
+        timeout=10000,
+    )

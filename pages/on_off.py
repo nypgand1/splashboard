@@ -17,6 +17,8 @@ from domain.on_off import (
 )
 from domain.schedule_filters import LEAGUE_OPTIONS, LEAGUE_PLG, default_season_id, selectable_season_options
 from synergy_inbounder.logs import unexpected as log_unexpected
+from synergy_inbounder.settings import is_latest_season, organization_for_league
+from synergy_reporter.latest_season_sync import ensure_latest_season_synced
 from synergy_reporter.on_off import (
     EMPTY_LINEUPS,
     EMPTY_TEAM_STATS,
@@ -74,6 +76,37 @@ def wowy_skeleton():
         spacing='12px',
         className='oo-wowy-grid',
     )
+
+
+def _sync_warning_alert(message):
+    text = str(message or '').strip()
+    if not text:
+        return None
+    return dmc.Alert(text, color='yellow', variant='light', radius='md')
+
+
+def _refresh_wrap_style(league, season_id):
+    org_id = organization_for_league(league or LEAGUE_PLG)
+    if org_id and season_id and is_latest_season(org_id, season_id):
+        return {}
+    return {'display': 'none'}
+
+
+def _oo_tab_fingerprint(scope_store, tab, played_in=False, selected_values=None):
+    if not isinstance(scope_store, dict):
+        return ''
+    meta = scope_store.get('meta') or {}
+    key_str = '|'.join(str(x) for x in (scope_store.get('scope_key') or []))
+    base = '{0}|{1}|{2}|{3}'.format(
+        key_str,
+        int(meta.get('data_version') or 0),
+        int(scope_store.get('nonce') or 0),
+        str(meta.get('status') or ''),
+    )
+    if tab == 'tab-roster':
+        return '{0}|{1}'.format(base, '1' if played_in else '0')
+    selected = [str(x) for x in (selected_values or ())]
+    return '{0}|{1}'.format(base, ','.join(selected))
 
 
 def layout():
@@ -140,7 +173,27 @@ def layout():
 
     shared_filters = dmc.Stack(
         [
-            html.Div(last_update_line('Last Update: —'), id='oo-stamp'),
+            dmc.Group(
+                [
+                    html.Div(last_update_line('Last Update: —'), id='oo-stamp'),
+                    html.Div(
+                        dmc.Button(
+                            'Refresh',
+                            id='oo-admin-refresh',
+                            size='xs',
+                            variant='light',
+                            radius='md',
+                            leftSection=icon('tabler:refresh', width=14),
+                        ),
+                        id='oo-refresh-wrap',
+                        style=_refresh_wrap_style(league, season_id),
+                    ),
+                ],
+                gap='sm',
+                align='center',
+                wrap='wrap',
+            ),
+            html.Div(id='oo-sync-warning'),
             dmc.Box(
                 [
                     filter_cluster('league', [
@@ -281,6 +334,10 @@ def layout():
             dcc.Store(id='oo-wowy-sort', data=None, storage_type='memory'),
             dcc.Store(id='oo-applied', data=initial_applied, storage_type='memory'),
             dcc.Store(id='oo-opponent-width', data=[OPPONENT_ALL_LABEL]),
+            dcc.Store(id='oo-refresh-seq', data=0, storage_type='memory'),
+            dcc.Store(id='oo-tab-versions', data={}, storage_type='memory'),
+            dcc.Store(id='oo-tab1-fetch', data=None, storage_type='memory'),
+            dcc.Store(id='oo-tab2-fetch', data=None, storage_type='memory'),
             dmc.Tabs(
                 [
                     dmc.TabsList([
@@ -421,10 +478,33 @@ def _wowy_picker_groups(meta, players_own, players_opp):
     return groups[0]
 
 
+# 0. Admin-only manual refresh for latest seasons
+@callback(
+    Output('oo-refresh-seq', 'data'),
+    Input('oo-admin-refresh', 'n_clicks'),
+    State('oo-league', 'value'),
+    State('oo-season', 'value'),
+    State('oo-refresh-seq', 'data'),
+    prevent_initial_call=True,
+)
+@require_admin()
+def refresh_on_off_season(n_clicks, league, season_id, seq):
+    if not n_clicks:
+        raise PreventUpdate
+    org_id = organization_for_league(league or LEAGUE_PLG)
+    if not org_id or not season_id or not is_latest_season(org_id, season_id):
+        raise PreventUpdate
+    try:
+        ensure_latest_season_synced(org_id, season_id, force=True)
+    except Exception:
+        log_unexpected.exception('on/off admin refresh failed %s %s', league, season_id)
+    return int(seq or 0) + 1
+
+
 # 1. Clientside intent capture + immediate skeleton paint
 clientside_callback(
     """
-    function(league, season, gameType, team, opponent, stadium, site, prevIntent, applied) {
+    function(league, season, gameType, team, opponent, stadium, site, refreshSeq, prevIntent, applied) {
         var skip = window.dash_clientside.no_update;
         function same(a, b) {
             var left = a == null ? null : String(a);
@@ -441,6 +521,7 @@ clientside_callback(
                 }
             }
         }
+        var isManualRefresh = triggeredIds.indexOf('oo-refresh-seq') !== -1;
         var currentById = {
             'oo-league': league,
             'oo-season': season,
@@ -451,7 +532,7 @@ clientside_callback(
             'oo-site': site
         };
         var pending = window.dash_clientside && window.dash_clientside._ooPendingSync;
-        if (pending && pending.targets && triggeredIds.length) {
+        if (!isManualRefresh && pending && pending.targets && triggeredIds.length) {
             var allMatched = true;
             for (var p = 0; p < triggeredIds.length; p += 1) {
                 var tid = triggeredIds[p];
@@ -484,7 +565,8 @@ clientside_callback(
             ? effectiveApplied
             : prevIntent;
         if (
-            baseline
+            !isManualRefresh
+            && baseline
             && same(league, baseline.league)
             && same(season, baseline.season)
             && same(gameType, baseline.game_type)
@@ -522,6 +604,7 @@ clientside_callback(
     Input('oo-opponent', 'value'),
     Input('oo-stadium', 'value'),
     Input('oo-site', 'value'),
+    Input('oo-refresh-seq', 'data'),
     State('oo-intent', 'data'),
     State('oo-applied', 'data'),
     prevent_initial_call=True,
@@ -599,7 +682,7 @@ def _denied_job_candidate(job, intent=None):
 
 
 def _denied_tab_output(*_args, **_kwargs):
-    return no_update, error_alert(_DENIAL)
+    return no_update, error_alert(_DENIAL), no_update
 
 
 # 2. Server Stage 1 (Chrome): schedule metadata only, zero PBP/lineup walks
@@ -938,9 +1021,11 @@ clientside_callback(
 )
 
 
-# 6. Server scope chrome sync: sole owner of oo-stamp, oo-wowy-hint, checkbox group children, popover disabled
+# 6. Server scope chrome sync: sole owner of oo-stamp, oo-sync-warning, oo-refresh-wrap, oo-wowy-hint, checkbox group children, popover disabled
 @callback(
     Output('oo-stamp', 'children'),
+    Output('oo-sync-warning', 'children'),
+    Output('oo-refresh-wrap', 'style'),
     Output('oo-wowy-hint', 'style'),
     Output('oo-wowy-players', 'children'),
     Output('oo-wowy-popover', 'disabled'),
@@ -956,10 +1041,12 @@ def sync_scope_chrome(scope_store):
     players_opp = scope_store.get('players_opp') or []
     single_opponent = bool(meta.get('opponent') and str(meta.get('opponent')) != OPPONENT_ALL)
     stamp_node = last_update_line(meta.get('stamp') or 'Last Update: —')
+    warning_node = _sync_warning_alert(meta.get('sync_warning'))
+    refresh_style = _refresh_wrap_style(meta.get('league'), meta.get('season_id'))
     hint_style = {'display': 'none'} if single_opponent else {}
     groups = _wowy_picker_groups(meta, players_own, players_opp)
     disabled = len(players_own) == 0
-    return stamp_node, hint_style, groups, disabled
+    return stamp_node, warning_node, refresh_style, hint_style, groups, disabled
 
 
 # 7. Clientside React-native checkbox disabled state at 4 selections
@@ -1091,84 +1178,149 @@ clientside_callback(
 )
 
 
+# 8b. Clientside dirty-tab router: revisit an unchanged tab in <50ms with 0 HTTP calls
+clientside_callback(
+    """
+    function(activeTab, scopeStore, playedIn, selectedValues, tabVersions) {
+        var skip = window.dash_clientside.no_update;
+        if (!scopeStore || !scopeStore.meta) {
+            return [skip, skip];
+        }
+        var meta = scopeStore.meta || {};
+        var keyStr = Array.isArray(scopeStore.scope_key) ? scopeStore.scope_key.join('|') : '';
+        var base = keyStr + '|' + String(meta.data_version || 0) + '|' + String(scopeStore.nonce || 0) + '|' + String(meta.status || '');
+        var versions = (tabVersions && typeof tabVersions === 'object') ? tabVersions : {};
+        if (activeTab === 'tab-roster') {
+            var fp1 = base + '|' + (playedIn ? '1' : '0');
+            if (versions['tab-roster'] === fp1) {
+                return [skip, skip];
+            }
+            return [{fp: fp1, nonce: Date.now()}, skip];
+        }
+        if (activeTab === 'tab-wowy') {
+            var sel = Array.isArray(selectedValues) ? selectedValues.join(',') : '';
+            var fp2 = base + '|' + sel;
+            if (versions['tab-wowy'] === fp2) {
+                return [skip, skip];
+            }
+            return [skip, {fp: fp2, nonce: Date.now()}];
+        }
+        return [skip, skip];
+    }
+    """,
+    Output('oo-tab1-fetch', 'data'),
+    Output('oo-tab2-fetch', 'data'),
+    Input('oo-tabs', 'value'),
+    State('oo-scope-store', 'data'),
+    State('oo-played-in', 'checked'),
+    State('oo-wowy-players', 'value'),
+    State('oo-tab-versions', 'data'),
+    prevent_initial_call=True,
+)
+
+
 # 9. Tab 1 Roster On/Off render & synced sort callback (sole owner of oo-sort)
 @callback(
     Output('oo-sort', 'data'),
     Output('oo-tab1-body', 'children', allow_duplicate=True),
+    Output('oo-tab-versions', 'data', allow_duplicate=True),
     Input('oo-scope-store', 'data'),
     Input('oo-played-in', 'checked'),
-    Input('oo-tabs', 'value'),
+    Input('oo-tab1-fetch', 'data'),
     Input({'type': 'oo-sort-th', 'card': ALL, 'column': ALL}, 'n_clicks'),
     Input({'type': 'oo-sort-reset', 'index': ALL}, 'n_clicks'),
+    State('oo-tabs', 'value'),
     State('oo-sort', 'data'),
     State('oo-intent', 'data'),
+    State('oo-tab-versions', 'data'),
     prevent_initial_call=True,
 )
 @require_admin(on_denied=_denied_tab_output)
 def render_tab1_roster(
-    scope_store, played_in, active_tab, _sort_clicks, _reset_clicks, current_sort, intent=None,
+    scope_store, played_in, _tab_fetch, _sort_clicks, _reset_clicks,
+    active_tab='tab-roster', current_sort=None, intent=None, tab_versions=None,
 ):
     is_active, sort_out, active_sort = _resolve_tab_sort(
         scope_store, active_tab, 'tab-roster', ('oo-scope-store',),
         'oo-sort-th', 'oo-sort-reset', next_on_off_sort, current_sort, intent,
     )
     if not is_active:
-        return sort_out, no_update
+        return sort_out, no_update, no_update
 
     meta = scope_store.get('meta') or {}
     status = meta.get('status')
     if status == 'error':
-        return sort_out, error_alert(meta.get('message') or ERROR_GAME)
+        return sort_out, error_alert(meta.get('message') or ERROR_GAME), no_update
+    next_versions = dict(tab_versions or {})
+    next_versions['tab-roster'] = _oo_tab_fingerprint(
+        scope_store, 'tab-roster', played_in=played_in,
+    )
     if status == 'empty':
-        return sort_out, empty_state(meta.get('message') or EMPTY_TEAM_STATS, meta.get('next_step') or '')
+        return (
+            sort_out,
+            empty_state(meta.get('message') or EMPTY_TEAM_STATS, meta.get('next_step') or ''),
+            next_versions,
+        )
 
     data = get_scope_data(scope_store)
     if data is None:
-        return sort_out, error_alert(ERROR_GAME)
+        return sort_out, error_alert(ERROR_GAME), no_update
 
     rows = data.get('roster_played_in') if played_in else data.get('roster_all')
     if not rows:
-        return sort_out, empty_state(EMPTY_LINEUPS, '')
+        return sort_out, empty_state(EMPTY_LINEUPS, ''), next_versions
 
     ordered = sort_roster_rows(rows, active_sort)
-    return sort_out, render_roster_on_off_view(meta, ordered, active_sort)
+    return sort_out, render_roster_on_off_view(meta, ordered, active_sort), next_versions
 
 
 # 10. Tab 2 WOWY render & synced sort callback (sole owner of oo-wowy-sort)
 @callback(
     Output('oo-wowy-sort', 'data'),
     Output('oo-tab2-body', 'children', allow_duplicate=True),
+    Output('oo-tab-versions', 'data', allow_duplicate=True),
     Input('oo-scope-store', 'data'),
     Input('oo-wowy-players', 'value'),
-    Input('oo-tabs', 'value'),
+    Input('oo-tab2-fetch', 'data'),
     Input({'type': 'oo-wowy-sort-th', 'card': ALL, 'column': ALL}, 'n_clicks'),
     Input({'type': 'oo-wowy-sort-reset', 'index': ALL}, 'n_clicks'),
+    State('oo-tabs', 'value'),
     State('oo-wowy-sort', 'data'),
     State('oo-intent', 'data'),
+    State('oo-tab-versions', 'data'),
     prevent_initial_call=True,
 )
 @require_admin(on_denied=_denied_tab_output)
 def render_tab2_wowy(
-    scope_store, selected_values, active_tab,
-    _sort_clicks=None, _reset_clicks=None, current_sort=None, intent=None,
+    scope_store, selected_values, _tab_fetch=None,
+    _sort_clicks=None, _reset_clicks=None,
+    active_tab='tab-wowy', current_sort=None, intent=None, tab_versions=None,
 ):
     is_active, sort_out, active_sort = _resolve_tab_sort(
         scope_store, active_tab, 'tab-wowy', ('oo-scope-store', 'oo-wowy-players'),
         'oo-wowy-sort-th', 'oo-wowy-sort-reset', next_wowy_sort, current_sort, intent,
     )
     if not is_active:
-        return sort_out, no_update
+        return sort_out, no_update, no_update
 
     meta = scope_store.get('meta') or {}
     status = meta.get('status')
     if status == 'error':
-        return sort_out, error_alert(meta.get('message') or ERROR_GAME)
+        return sort_out, error_alert(meta.get('message') or ERROR_GAME), no_update
+    next_versions = dict(tab_versions or {})
+    next_versions['tab-wowy'] = _oo_tab_fingerprint(
+        scope_store, 'tab-wowy', selected_values=selected_values,
+    )
     if status == 'empty':
-        return sort_out, empty_state(meta.get('message') or EMPTY_TEAM_STATS, meta.get('next_step') or '')
+        return (
+            sort_out,
+            empty_state(meta.get('message') or EMPTY_TEAM_STATS, meta.get('next_step') or ''),
+            next_versions,
+        )
 
     selected = list(selected_values or [])
     if len(selected) < 2 or len(selected) > 4:
-        return sort_out, empty_state(EMPTY_WOWY_SELECT, '')
+        return sort_out, empty_state(EMPTY_WOWY_SELECT, ''), next_versions
 
     players_own = scope_store.get('players_own') or []
     players_opp = scope_store.get('players_opp') or []
@@ -1190,7 +1342,7 @@ def render_tab2_wowy(
 
     data = get_scope_data(scope_store)
     if data is None:
-        return sort_out, error_alert(ERROR_GAME)
+        return sort_out, error_alert(ERROR_GAME), no_update
 
     buckets = data.get('pairs_buckets') if source_kind == 'pairs' else data.get('fives_buckets')
     wowy_rows = aggregate_wowy_combinations(
@@ -1203,10 +1355,14 @@ def render_tab2_wowy(
         label_map=label_map,
     )
     if not wowy_rows:
-        return sort_out, empty_state(EMPTY_WOWY_SELECT, '')
+        return sort_out, empty_state(EMPTY_WOWY_SELECT, ''), next_versions
 
     ordered = sort_wowy_rows(wowy_rows, active_sort)
-    return sort_out, render_wowy_view(meta, selected, ordered, source_kind=source_kind, sort_state=active_sort)
+    return (
+        sort_out,
+        render_wowy_view(meta, selected, ordered, source_kind=source_kind, sort_state=active_sort),
+        next_versions,
+    )
 
 
 # 11. Clientside select-width probe sync

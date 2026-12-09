@@ -18,17 +18,18 @@ from dash.exceptions import PreventUpdate
 from dash.development.base_component import Component
 import dash_mantine_components as dmc
 
+from auth.guard import is_admin
 from synergy_inbounder.logs import data as log_data
 from synergy_inbounder.logs import unexpected as log_unexpected
 from synergy_inbounder.names import TEAM_TBD, display_name
-from synergy_inbounder.publisher import note_season, peek_season
-from synergy_inbounder.runtime_cache import LIVE_CADENCE_SECONDS
 from synergy_inbounder.settings import (
     EASL_SEASON_ID,
     SYNERGY_SEASON_ID,
+    is_latest_season,
     organization_for_league,
     selectable_seasons,
 )
+from synergy_reporter.latest_season_sync import ensure_latest_season_synced
 from synergy_reporter.rotation import period_label
 from synergy_reporter.shot_chart import (
     COURT_IMAGE_STYLE,
@@ -97,6 +98,7 @@ from ui_kit import (
     icon,
     last_update_line,
     loading_skeleton,
+    require_admin,
     shot_chart_paper,
     shot_court_column,
     sized_select as _sized_select,
@@ -129,6 +131,43 @@ def _loading_body():
 
 def _stamp(text):
     return last_update_line(text)
+
+
+def _sync_warning_alert(message):
+    text = str(message or '').strip()
+    if not text:
+        return None
+    return dmc.Alert(text, color='yellow', variant='light', radius='md')
+
+
+def _refresh_wrap_style(league, season_id):
+    if not is_admin():
+        return {'display': 'none'}
+    org_id = organization_for_league(str(league or 'PLG').strip().upper())
+    if org_id and season_id and is_latest_season(org_id, season_id):
+        return {}
+    return {'display': 'none'}
+
+
+def _ts_tab_fingerprint(
+    tab, league, season_id, data_version, game_type, team, opponent, stadium, site,
+    period='all', lineup_size='5',
+):
+    base = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}'.format(
+        str(league or 'PLG'),
+        str(season_id or ''),
+        int(data_version or 0),
+        str(game_type or ''),
+        str(team or TEAM_ALL),
+        str(opponent or OPPONENT_ALL),
+        str(stadium or STADIUM_ALL),
+        str(site or SITE_ALL),
+    )
+    if tab in ('tab-game-logs', 'tab-shot-chart'):
+        return '{0}|{1}'.format(base, str(period or 'all'))
+    if tab == 'tab-lineup':
+        return '{0}|{1}'.format(base, str(lineup_size or '5'))
+    return base
 
 
 def _pbp_coverage_caption(coverage, include_pace_note=False):
@@ -357,16 +396,22 @@ def layout():
             dcc.Store(id='ts-opponent-width', data=[OPPONENT_ALL_LABEL]),
             dcc.Store(
                 id='ts-applied',
-                data={'league': league, 'season': season_id, 'game_type': 'REGULAR'},
+                data={
+                    'league': league,
+                    'season': season_id,
+                    'game_type': 'REGULAR',
+                    'data_version': 0,
+                },
             ),
             dcc.Store(id='ts-intent'),
             dcc.Store(id='ts-job'),
-            dcc.Store(id='ts-seen', data=0),
-            dcc.Interval(
-                id='ts-interval',
-                interval=LIVE_CADENCE_SECONDS * 1000,
-                n_intervals=0,
-            ),
+            dcc.Store(id='ts-refresh-seq', data=0, storage_type='memory'),
+            dcc.Store(id='ts-tab-versions', data={}, storage_type='memory'),
+            dcc.Store(id='ts-tab-gl-fetch', data=None, storage_type='memory'),
+            dcc.Store(id='ts-tab-rot-fetch', data=None, storage_type='memory'),
+            dcc.Store(id='ts-tab-shot-fetch', data=None, storage_type='memory'),
+            dcc.Store(id='ts-tab-lineup-fetch', data=None, storage_type='memory'),
+            dcc.Store(id='ts-tab-matchups-fetch', data=None, storage_type='memory'),
             dcc.Store(
                 id='ts-slice',
                 data={
@@ -416,7 +461,27 @@ def layout():
                 className='braves-clean-tabs',
                 style={'margin': '0 0 16px 0', 'padding': '0', 'borderBottom': 'none'},
             ),
-            html.Div(_stamp('Last Update: —'), id='ts-stamp'),
+            dmc.Group(
+                [
+                    html.Div(_stamp('Last Update: —'), id='ts-stamp'),
+                    html.Div(
+                        dmc.Button(
+                            'Refresh',
+                            id='ts-admin-refresh',
+                            size='xs',
+                            variant='light',
+                            radius='md',
+                            leftSection=icon('tabler:refresh', width=14),
+                        ) if is_admin() else None,
+                        id='ts-refresh-wrap',
+                        style=_refresh_wrap_style(league, season_id),
+                    ),
+                ],
+                gap='sm',
+                align='center',
+                wrap='wrap',
+            ),
+            html.Div(id='ts-sync-warning'),
             dmc.Box(
                 [
                     _cluster('league', [
@@ -969,10 +1034,13 @@ def _paint(payload, league, season_id, game_type, period, opponent, stadium, sit
     team_out = no_update if _same(selected_team, team) else selected_team
     # Same response as any select correction, so the bridge's applied State
     # already matches and that echo does not fetch again.
+    resolved_league = league or 'PLG'
+    resolved_season = season_id if season_out is no_update else selected_season
     applied = {
-        'league': league or 'PLG',
-        'season': season_id if season_out is no_update else selected_season,
+        'league': resolved_league,
+        'season': resolved_season,
         'game_type': game_type if type_out is no_update else selected_type,
+        'data_version': int(payload.get('data_version') or 0),
         'ok': payload.get('ok') is not False,
     }
     return (
@@ -1008,6 +1076,8 @@ def _paint(payload, league, season_id, game_type, period, opponent, stadium, sit
         chips,
         period_out,
         period_style,
+        _sync_warning_alert(payload.get('sync_warning')),
+        _refresh_wrap_style(resolved_league, resolved_season),
     )
 
 
@@ -1039,6 +1109,8 @@ def _view_outputs():
         Output('ts-shot-period', 'data', allow_duplicate=True),
         Output('ts-shot-period', 'value', allow_duplicate=True),
         Output('ts-shot-period-bar', 'style', allow_duplicate=True),
+        Output('ts-sync-warning', 'children', allow_duplicate=True),
+        Output('ts-refresh-wrap', 'style', allow_duplicate=True),
     )
 
 
@@ -1142,6 +1214,28 @@ def _paint_from_chrome(
 
 
 @callback(
+    Output('ts-refresh-seq', 'data'),
+    Input('ts-admin-refresh', 'n_clicks'),
+    State('ts-league', 'value'),
+    State('ts-season', 'value'),
+    State('ts-refresh-seq', 'data'),
+    prevent_initial_call=True,
+)
+@require_admin()
+def refresh_team_stats_season(n_clicks, league, season_id, seq):
+    if not n_clicks:
+        raise PreventUpdate
+    org_id = organization_for_league(str(league or 'PLG').strip().upper())
+    if not org_id or not season_id or not is_latest_season(org_id, season_id):
+        raise PreventUpdate
+    try:
+        ensure_latest_season_synced(org_id, season_id, force=True)
+    except Exception:
+        log_unexpected.exception('team stats admin refresh failed %s %s', league, season_id)
+    return int(seq or 0) + 1
+
+
+@callback(
     *_view_outputs(),
     Output('ts-job', 'data'),
     Input('ts-intent', 'data'),
@@ -1150,13 +1244,18 @@ def _paint_from_chrome(
     Input('ts-stadium', 'value'),
     Input('ts-site', 'value'),
     Input('ts-team', 'value'),
+    Input('ts-refresh-seq', 'data'),
     State('ts-league', 'value'),
     State('ts-season', 'value'),
     State('ts-game-type', 'value'),
     State('ts-sort', 'data'),
     prevent_initial_call='initial_duplicate',
 )
-def render_team_stats(intent, period, opponent, stadium, site, team, league, season_id, game_type, sort=None):
+def render_team_stats(
+    intent, period, opponent, stadium, site, team, refresh_seq=0,
+    league=None, season_id=None, game_type=None, sort=None,
+):
+    del refresh_seq
     triggered = _triggered_id()
     # The click lives on ts-intent. Control State can still be the previous
     # value when this callback runs, so a league, season, or game-type click
@@ -1167,6 +1266,15 @@ def render_team_stats(intent, period, opponent, stadium, site, team, league, sea
             league = intent.get('league')
         if intent.get('season') is not None:
             season_id = intent.get('season')
+    if triggered == 'ts-refresh-seq':
+        payload = _load(
+            league, season_id, game_type, period or 'all', 'chip',
+            opponent, stadium, site, team,
+        )
+        return _paint(
+            payload, league, season_id, game_type, period, opponent, stadium, site, team,
+            sort=sort,
+        ) + (no_update,)
     if triggered == 'ts-period':
         reason = 'chip'
     elif triggered in ('ts-opponent', 'ts-stadium', 'ts-site', 'ts-team'):
@@ -1284,70 +1392,6 @@ def render_team_stats_download(
     )
 
 
-def _season_view(league, season_id, game_type, period, opponent, stadium, site, team):
-    return {
-        'league': league,
-        'season_id': season_id,
-        'game_type': game_type,
-        'period': period or 'all',
-        'opponent': OPPONENT_ALL if opponent is None else opponent,
-        'stadium': STADIUM_ALL if stadium is None else stadium,
-        'site': SITE_ALL if site is None else site,
-        'team': TEAM_ALL if team is None else team,
-    }
-
-
-def _same_watched_view(left, right):
-    keys = (
-        'league', 'season_id', 'game_type', 'period',
-        'opponent', 'stadium', 'site', 'team',
-    )
-    return all(
-        str((left or {}).get(key) or '') == str((right or {}).get(key) or '')
-        for key in keys
-    )
-
-
-@callback(
-    *_view_outputs(),
-    Output('ts-seen', 'data'),
-    Input('ts-interval', 'n_intervals'),
-    State('ts-league', 'value'),
-    State('ts-season', 'value'),
-    State('ts-game-type', 'value'),
-    State('ts-period', 'value'),
-    State('ts-opponent', 'value'),
-    State('ts-stadium', 'value'),
-    State('ts-site', 'value'),
-    State('ts-team', 'value'),
-    State('ts-seen', 'data'),
-    prevent_initial_call='initial_duplicate',
-)
-def read_team_stats_drawer(
-    n, league, season_id, game_type, period, opponent, stadium, site, team, seen,
-):
-    """Note the season watch and paint a payload the publisher already built."""
-    hold = (no_update,) * (len(_view_outputs()) + 1)
-    from synergy_inbounder.communicator import is_valid_fixture_id
-    org = organization_for_league(str(league or '').strip().upper())
-    if org is None or not season_id or not is_valid_fixture_id(season_id):
-        return hold
-    view = _season_view(
-        league, season_id, game_type, period, opponent, stadium, site, team,
-    )
-    note_season(org, season_id, view)
-    snap = peek_season(org, season_id)
-    generation = int((snap or {}).get('generation') or 0)
-    if snap is None or generation == int(seen or 0):
-        return hold
-    if not _same_watched_view(snap.get('view'), view):
-        return hold
-    return _paint(
-        snap.get('payload') or {},
-        league, season_id, game_type, period, opponent, stadium, site, team,
-    ) + (generation,)
-
-
 def lock_show_opp(team, checked, disabled, memory, tab='tab-bs'):
     """Box Score single team forces Show Opp on; Game Logs keeps it unlocked."""
     single = (tab != 'tab-game-logs') and bool(team) and team != TEAM_ALL
@@ -1361,7 +1405,24 @@ def lock_show_opp(team, checked, disabled, memory, tab='tab-bs'):
     return restored, False, no_update
 
 
-@callback(
+clientside_callback(
+    """
+    function(team, tab, checked, disabled, memory) {
+        var skip = window.dash_clientside.no_update;
+        var single = (tab !== 'tab-game-logs') && Boolean(team) && team !== '__TEAM_ALL__';
+        if (single) {
+            if (disabled) {
+                return [skip, skip, skip];
+            }
+            return [true, true, Boolean(checked)];
+        }
+        var restored = (memory == null) ? false : Boolean(memory);
+        if (!disabled) {
+            return [skip, skip, skip];
+        }
+        return [restored, false, skip];
+    }
+    """.replace('__TEAM_ALL__', TEAM_ALL),
     Output('ts-show-opp', 'checked'),
     Output('ts-show-opp', 'disabled'),
     Output('ts-show-opp-memory', 'data'),
@@ -1372,8 +1433,76 @@ def lock_show_opp(team, checked, disabled, memory, tab='tab-bs'):
     State('ts-show-opp-memory', 'data'),
     prevent_initial_call=True,
 )
-def sync_show_opp_lock(team, tab, checked, disabled, memory):
-    return lock_show_opp(team, checked, disabled, memory, tab=tab)
+
+
+clientside_callback(
+    """
+    function(
+        tab, applied, league, season, gameType, team, opponent, stadium, site,
+        period, lineupSize, tabVersions
+    ) {
+        var skip = window.dash_clientside.no_update;
+        var noop = [skip, skip, skip, skip, skip];
+        if (!tab || tab === 'tab-bs') {
+            return noop;
+        }
+        var cur = (applied && typeof applied === 'object') ? applied : {};
+        var effLeague = cur.league || league || 'PLG';
+        var effSeason = (cur.season != null) ? cur.season : (season || '');
+        var effType = (cur.game_type != null) ? cur.game_type : (gameType || '');
+        var effVer = cur.data_version || 0;
+        var base = [
+            String(effLeague),
+            String(effSeason),
+            String(effVer),
+            String(effType),
+            String(team || '__TEAM_ALL__'),
+            String(opponent || '__OPPONENT_ALL__'),
+            String(stadium || '__STADIUM_ALL__'),
+            String(site || '__SITE_ALL__')
+        ].join('|');
+        var fp = base;
+        if (tab === 'tab-game-logs' || tab === 'tab-shot-chart') {
+            fp = base + '|' + String(period || 'all');
+        } else if (tab === 'tab-lineup') {
+            fp = base + '|' + String(lineupSize || '5');
+        }
+        var versions = (tabVersions && typeof tabVersions === 'object') ? tabVersions : {};
+        if (versions[tab] === fp) {
+            return noop;
+        }
+        var token = {fp: fp, tab: tab, nonce: Date.now()};
+        if (tab === 'tab-game-logs') return [token, skip, skip, skip, skip];
+        if (tab === 'tab-rotation') return [skip, token, skip, skip, skip];
+        if (tab === 'tab-shot-chart') return [skip, skip, token, skip, skip];
+        if (tab === 'tab-lineup') return [skip, skip, skip, token, skip];
+        if (tab === 'tab-matchups') return [skip, skip, skip, skip, token];
+        return noop;
+    }
+    """
+    .replace('__TEAM_ALL__', TEAM_ALL)
+    .replace('__OPPONENT_ALL__', OPPONENT_ALL)
+    .replace('__STADIUM_ALL__', STADIUM_ALL)
+    .replace('__SITE_ALL__', SITE_ALL),
+    Output('ts-tab-gl-fetch', 'data'),
+    Output('ts-tab-rot-fetch', 'data'),
+    Output('ts-tab-shot-fetch', 'data'),
+    Output('ts-tab-lineup-fetch', 'data'),
+    Output('ts-tab-matchups-fetch', 'data'),
+    Input('ts-tabs', 'value'),
+    State('ts-applied', 'data'),
+    State('ts-league', 'value'),
+    State('ts-season', 'value'),
+    State('ts-game-type', 'value'),
+    State('ts-team', 'value'),
+    State('ts-opponent', 'value'),
+    State('ts-stadium', 'value'),
+    State('ts-site', 'value'),
+    State('ts-period', 'value'),
+    State('ts-lineup-size', 'value'),
+    State('ts-tab-versions', 'data'),
+    prevent_initial_call=True,
+)
 
 
 def _rotation_caption(aggregate):
@@ -1447,38 +1576,66 @@ def _scope_pending(intent, applied):
     return False
 
 
+def _commit_tab_version(
+    tab_versions, tab, league, season_id, applied, game_type,
+    team, opponent, stadium, site, period='all', lineup_size='5',
+):
+    out = dict(tab_versions or {})
+    out[tab] = _ts_tab_fingerprint(
+        tab,
+        league,
+        season_id,
+        (applied or {}).get('data_version', 0),
+        game_type,
+        team,
+        opponent,
+        stadium,
+        site,
+        period=period,
+        lineup_size=lineup_size,
+    )
+    return out
+
+
 @callback(
     Output('ts-rotation', 'children'),
-    Input('ts-tabs', 'value'),
+    Output('ts-tab-versions', 'data', allow_duplicate=True),
+    Input('ts-tab-rot-fetch', 'data'),
     Input('ts-applied', 'data'),
     Input('ts-team', 'value'),
     Input('ts-opponent', 'value'),
     Input('ts-stadium', 'value'),
     Input('ts-site', 'value'),
+    State('ts-tabs', 'value'),
     State('ts-league', 'value'),
     State('ts-season', 'value'),
     State('ts-game-type', 'value'),
     State('ts-intent', 'data'),
+    State('ts-tab-versions', 'data'),
     prevent_initial_call=True,
 )
 def render_team_rotation(
-    tab, applied, team, opponent, stadium, site, league, season_id, game_type,
-    intent=None,
+    _tab_fetch, applied, team, opponent, stadium, site, tab, league, season_id, game_type,
+    intent=None, tab_versions=None,
 ):
     if tab != 'tab-rotation':
         raise PreventUpdate
     applied = applied if isinstance(applied, dict) else {}
     if _scope_pending(intent, applied):
-        return loading_skeleton('chart')
+        return loading_skeleton('chart'), no_update
     if applied.get('ok') is False:
-        return error_alert(ERROR_GAME)
+        return error_alert(ERROR_GAME), no_update
     league = applied.get('league') or league or 'PLG'
     if applied.get('season') is not None:
         season_id = applied.get('season')
     if applied.get('game_type') is not None:
         game_type = applied.get('game_type')
+    ver = _commit_tab_version(
+        tab_versions, 'tab-rotation', league, season_id, applied, game_type,
+        team, opponent, stadium, site,
+    )
     if not team or team == TEAM_ALL:
-        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT)
+        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT), ver
     try:
         source = rotation_games(
             league, season_id, game_type, opponent, stadium, site, team,
@@ -1486,62 +1643,69 @@ def render_team_rotation(
         )
     except Exception:
         log_unexpected.exception('team rotation page load failed')
-        return error_alert(ERROR_GAME)
+        return error_alert(ERROR_GAME), no_update
     if not source.get('ok'):
-        return error_alert(source.get('message') or ERROR_GAME)
+        return error_alert(source.get('message') or ERROR_GAME), no_update
     if source.get('select_team'):
-        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT)
+        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT), ver
     if source.get('empty') or not source.get('games'):
-        return empty_state(EMPTY_TEAM_STATS, EMPTY_TEAM_STATS_NEXT)
+        return empty_state(EMPTY_TEAM_STATS, EMPTY_TEAM_STATS_NEXT), ver
     try:
         aggregate = season_aggregate(source)
     except Exception:
         log_unexpected.exception('team rotation aggregate failed')
-        return error_alert(ERROR_GAME)
+        return error_alert(ERROR_GAME), no_update
     if not aggregate.get('n') or not aggregate.get('players'):
-        return empty_state(ROTATION_EMPTY, EMPTY_TEAM_STATS_NEXT)
+        return empty_state(ROTATION_EMPTY, EMPTY_TEAM_STATS_NEXT), ver
     names = source.get('id_table') or {}
     opponent_id = aggregate.get('opponent')
     opponent_name = display_name(names, opponent_id) if opponent_id else None
     figure = build_team_rotation_figure(
         aggregate, display_name(names, source.get('team')), opponent_name,
     )
-    return _rotation_chart(figure, aggregate)
+    return _rotation_chart(figure, aggregate), ver
 
 
 @callback(
     Output('ts-shot-body', 'children'),
-    Input('ts-tabs', 'value'),
+    Output('ts-tab-versions', 'data', allow_duplicate=True),
+    Input('ts-tab-shot-fetch', 'data'),
     Input('ts-applied', 'data'),
     Input('ts-team', 'value'),
     Input('ts-opponent', 'value'),
     Input('ts-stadium', 'value'),
     Input('ts-site', 'value'),
     Input('ts-period', 'value'),
+    State('ts-tabs', 'value'),
     State('ts-league', 'value'),
     State('ts-season', 'value'),
     State('ts-game-type', 'value'),
     State('ts-intent', 'data'),
+    State('ts-tab-versions', 'data'),
     prevent_initial_call=True,
 )
 def render_team_shot_chart(
-    tab, applied, team, opponent, stadium, site, period, league, season_id, game_type,
-    intent=None,
+    _tab_fetch, applied, team, opponent, stadium, site, period, tab, league, season_id, game_type,
+    intent=None, tab_versions=None,
 ):
     if tab != 'tab-shot-chart':
         raise PreventUpdate
     applied = applied if isinstance(applied, dict) else {}
     if _scope_pending(intent, applied):
-        return shot_chart_skeleton()
+        return shot_chart_skeleton(), no_update
     if applied.get('ok') is False:
-        return error_alert(ERROR_GAME)
+        return error_alert(ERROR_GAME), no_update
     league = applied.get('league') or league or 'PLG'
     if applied.get('season') is not None:
         season_id = applied.get('season')
     if applied.get('game_type') is not None:
         game_type = applied.get('game_type')
+    ver = _commit_tab_version(
+        tab_versions, 'tab-shot-chart', league, season_id, applied, game_type,
+        team, opponent, stadium, site, period=period,
+    )
     if not team or team == TEAM_ALL:
-        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT)
+        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT), ver
     try:
         source = rotation_games(
             league, season_id, game_type, opponent, stadium, site, team,
@@ -1549,13 +1713,13 @@ def render_team_shot_chart(
         )
     except Exception:
         log_unexpected.exception('team shot chart page load failed')
-        return error_alert(ERROR_GAME)
+        return error_alert(ERROR_GAME), no_update
     if not source.get('ok'):
-        return error_alert(source.get('message') or ERROR_GAME)
+        return error_alert(source.get('message') or ERROR_GAME), no_update
     if source.get('select_team'):
-        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT)
+        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT), ver
     if source.get('empty') or not source.get('games'):
-        return empty_state(EMPTY_TEAM_STATS, EMPTY_TEAM_STATS_NEXT)
+        return empty_state(EMPTY_TEAM_STATS, EMPTY_TEAM_STATS_NEXT), ver
     names = source.get('id_table') or {}
     team_zones, opp_zones, games_ok, games_matched = season_zones_with_coverage(
         source.get('games'), source.get('team') or team, period or 'all',
@@ -1570,8 +1734,8 @@ def render_team_shot_chart(
         {'matched': games_matched, 'ok': games_ok, 'missing': games_matched - games_ok},
     )
     if caption:
-        return dmc.Stack([dmc.Text(caption, size='xs', c='dimmed'), courts], gap='xs')
-    return courts
+        return dmc.Stack([dmc.Text(caption, size='xs', c='dimmed'), courts], gap='xs'), ver
+    return courts, ver
 
 
 def _open_team_source(
@@ -1583,16 +1747,16 @@ def _open_team_source(
         raise PreventUpdate
     applied = applied if isinstance(applied, dict) else {}
     if _scope_pending(intent, applied):
-        return loading_skeleton('table')
+        return loading_skeleton('table'), False
     if applied.get('ok') is False:
-        return error_alert(ERROR_GAME)
+        return error_alert(ERROR_GAME), False
     league = applied.get('league') or league or 'PLG'
     if applied.get('season') is not None:
         season_id = applied.get('season')
     if applied.get('game_type') is not None:
         game_type = applied.get('game_type')
     if not team or team == TEAM_ALL:
-        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT)
+        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT), True
     try:
         source = rotation_games(
             league, season_id, game_type, opponent, stadium, site, team,
@@ -1600,49 +1764,60 @@ def _open_team_source(
         )
     except Exception:
         log_unexpected.exception(failure)
-        return error_alert(ERROR_GAME)
+        return error_alert(ERROR_GAME), False
     if not source.get('ok'):
-        return error_alert(source.get('message') or ERROR_GAME)
+        return error_alert(source.get('message') or ERROR_GAME), False
     if source.get('select_team'):
-        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT)
+        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT), True
     if source.get('empty') or not source.get('games'):
-        return empty_state(EMPTY_TEAM_STATS, EMPTY_TEAM_STATS_NEXT)
-    return source
+        return empty_state(EMPTY_TEAM_STATS, EMPTY_TEAM_STATS_NEXT), True
+    return source, True
 
 
 @callback(
     Output('ts-lineup-body', 'children'),
-    Input('ts-tabs', 'value'),
+    Output('ts-tab-versions', 'data', allow_duplicate=True),
+    Input('ts-tab-lineup-fetch', 'data'),
     Input('ts-applied', 'data'),
     Input('ts-team', 'value'),
     Input('ts-opponent', 'value'),
     Input('ts-stadium', 'value'),
     Input('ts-site', 'value'),
     Input('ts-lineup-size', 'value'),
+    State('ts-tabs', 'value'),
     State('ts-lineup-show-opp', 'checked'),
     State('ts-league', 'value'),
     State('ts-season', 'value'),
     State('ts-game-type', 'value'),
     State('ts-intent', 'data'),
+    State('ts-tab-versions', 'data'),
     prevent_initial_call=True,
 )
 def render_team_lineup(
-    tab, applied, team, opponent, stadium, site, size, show_opp,
-    league, season_id, game_type, intent=None,
+    _tab_fetch, applied, team, opponent, stadium, site, size, tab, show_opp,
+    league, season_id, game_type, intent=None, tab_versions=None,
 ):
-    source = _open_team_source(
+    applied_dict = applied if isinstance(applied, dict) else {}
+    eff_league = applied_dict.get('league') or league or 'PLG'
+    eff_season = applied_dict.get('season') if applied_dict.get('season') is not None else season_id
+    eff_type = applied_dict.get('game_type') if applied_dict.get('game_type') is not None else game_type
+    ver = _commit_tab_version(
+        tab_versions, 'tab-lineup', eff_league, eff_season, applied_dict, eff_type,
+        team, opponent, stadium, site, lineup_size=size,
+    )
+    source, cacheable = _open_team_source(
         tab, 'tab-lineup', applied, team, opponent, stadium, site,
         league, season_id, game_type, intent, 'team lineup page load failed',
     )
     if not isinstance(source, dict):
-        return source
+        return source, (ver if cacheable else no_update)
     try:
         records = season_lineup_records(source, size)
     except Exception:
         log_unexpected.exception('team lineup aggregate failed')
-        return error_alert(ERROR_GAME)
+        return error_alert(ERROR_GAME), no_update
     if not records:
-        return empty_state(EMPTY_LINEUPS, EMPTY_TEAM_STATS_NEXT)
+        return empty_state(EMPTY_LINEUPS, EMPTY_TEAM_STATS_NEXT), ver
     grid = team_lineup_grid(records, size, show_opp)
     games_matched = int(source.get('_games_matched') or 0)
     games_ok = int(source.get('_walked_ok') or games_matched)
@@ -1650,41 +1825,52 @@ def render_team_lineup(
         {'matched': games_matched, 'ok': games_ok, 'missing': max(0, games_matched - games_ok)},
     )
     if caption:
-        return dmc.Stack([dmc.Text(caption, size='xs', c='dimmed'), grid], gap='xs')
-    return grid
+        return dmc.Stack([dmc.Text(caption, size='xs', c='dimmed'), grid], gap='xs'), ver
+    return grid, ver
 
 
 @callback(
     Output('ts-matchups-body', 'children'),
-    Input('ts-tabs', 'value'),
+    Output('ts-tab-versions', 'data', allow_duplicate=True),
+    Input('ts-tab-matchups-fetch', 'data'),
     Input('ts-applied', 'data'),
     Input('ts-team', 'value'),
     Input('ts-opponent', 'value'),
     Input('ts-stadium', 'value'),
     Input('ts-site', 'value'),
+    State('ts-tabs', 'value'),
     State('ts-league', 'value'),
     State('ts-season', 'value'),
     State('ts-game-type', 'value'),
     State('ts-intent', 'data'),
+    State('ts-tab-versions', 'data'),
     prevent_initial_call=True,
 )
 def render_team_matchups(
-    tab, applied, team, opponent, stadium, site,
-    league, season_id, game_type, intent=None,
+    _tab_fetch, applied, team, opponent, stadium, site, tab,
+    league, season_id, game_type, intent=None, tab_versions=None,
 ):
-    source = _open_team_source(
+    applied_dict = applied if isinstance(applied, dict) else {}
+    eff_league = applied_dict.get('league') or league or 'PLG'
+    eff_season = applied_dict.get('season') if applied_dict.get('season') is not None else season_id
+    eff_type = applied_dict.get('game_type') if applied_dict.get('game_type') is not None else game_type
+    ver = _commit_tab_version(
+        tab_versions, 'tab-matchups', eff_league, eff_season, applied_dict, eff_type,
+        team, opponent, stadium, site,
+    )
+    source, cacheable = _open_team_source(
         tab, 'tab-matchups', applied, team, opponent, stadium, site,
         league, season_id, game_type, intent, 'team matchups page load failed',
     )
     if not isinstance(source, dict):
-        return source
+        return source, (ver if cacheable else no_update)
     try:
         records = season_matchup_records(source)
     except Exception:
         log_unexpected.exception('team matchups aggregate failed')
-        return error_alert(ERROR_GAME)
+        return error_alert(ERROR_GAME), no_update
     if not records:
-        return empty_state(EMPTY_MATCHUPS, EMPTY_TEAM_STATS_NEXT)
+        return empty_state(EMPTY_MATCHUPS, EMPTY_TEAM_STATS_NEXT), ver
     grid = team_matchup_grid(records)
     games_matched = int(source.get('_games_matched') or 0)
     games_ok = int(source.get('_walked_ok') or games_matched)
@@ -1692,8 +1878,8 @@ def render_team_matchups(
         {'matched': games_matched, 'ok': games_ok, 'missing': max(0, games_matched - games_ok)},
     )
     if caption:
-        return dmc.Stack([dmc.Text(caption, size='xs', c='dimmed'), grid], gap='xs')
-    return grid
+        return dmc.Stack([dmc.Text(caption, size='xs', c='dimmed'), grid], gap='xs'), ver
+    return grid, ver
 
 
 def _game_logs_view(payload, sort=None):
@@ -1718,41 +1904,47 @@ def _game_logs_view(payload, sort=None):
 
 @callback(
     Output('ts-game-logs', 'children'),
-    Input('ts-tabs', 'value'),
+    Output('ts-tab-versions', 'data', allow_duplicate=True),
+    Input('ts-tab-gl-fetch', 'data'),
     Input('ts-applied', 'data'),
     Input('ts-team', 'value'),
     Input('ts-opponent', 'value'),
     Input('ts-stadium', 'value'),
     Input('ts-site', 'value'),
     Input('ts-period', 'value'),
-    Input('ts-seen', 'data'),
+    State('ts-tabs', 'value'),
     State('ts-league', 'value'),
     State('ts-season', 'value'),
     State('ts-game-type', 'value'),
     State('ts-intent', 'data'),
     State('ts-game-logs-sort', 'data'),
+    State('ts-tab-versions', 'data'),
     prevent_initial_call=True,
 )
 def render_team_game_logs(
-    tab, applied, team, opponent, stadium, site, period, _seen,
-    league, season_id, game_type, intent=None, sort=None,
+    _tab_fetch, applied, team, opponent, stadium, site, period, tab,
+    league, season_id, game_type, intent=None, sort=None, tab_versions=None,
 ):
     if tab != 'tab-game-logs':
         raise PreventUpdate
     applied = applied if isinstance(applied, dict) else {}
     if _scope_pending(intent, applied):
-        return _loading_body()
+        return _loading_body(), no_update
     if applied.get('ok') is False:
-        return error_alert(ERROR_GAME)
+        return error_alert(ERROR_GAME), no_update
     league = applied.get('league') or league or 'PLG'
     if applied.get('season') is not None:
         season_id = applied.get('season')
     if applied.get('game_type') is not None:
         game_type = applied.get('game_type')
+    ver = _commit_tab_version(
+        tab_versions, 'tab-game-logs', league, season_id, applied, game_type,
+        team, opponent, stadium, site, period=period,
+    )
     if not team or team == TEAM_ALL:
-        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT)
+        return empty_state(ROTATION_SELECT, ROTATION_SELECT_NEXT), ver
     triggered = _triggered_id()
-    active_sort = sort if triggered in ('ts-tabs', 'ts-period', 'ts-seen') else None
+    active_sort = sort if triggered in ('ts-tab-gl-fetch', 'ts-period') else None
     try:
         payload = team_game_logs_payload(
             league,
@@ -1766,8 +1958,9 @@ def render_team_game_logs(
         )
     except Exception:
         log_unexpected.exception('team game logs page load failed')
-        return error_alert(ERROR_GAME)
-    return _game_logs_view(payload, active_sort)
+        return error_alert(ERROR_GAME), no_update
+    cacheable = bool(payload and payload.get('ok'))
+    return _game_logs_view(payload, active_sort), (ver if cacheable else no_update)
 
 
 @callback(

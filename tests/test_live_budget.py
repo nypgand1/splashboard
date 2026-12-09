@@ -149,7 +149,7 @@ class LiveReportFailureTests(unittest.TestCase):
 
         with patch('synergy_reporter.post_game_report.PostGameReport', Scripted), \
                 patch('synergy_inbounder.runtime_cache.lookup_game_status', return_value='IN_PROGRESS'), \
-                patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+                patch('synergy_inbounder.runtime_cache.wall_now', side_effect=monotonic):
             first = get_cached_report('g', 'org-budget')
             label = report_refresh_state('g', 'org-budget')['label']
             Scripted.mode = 'boom'
@@ -182,7 +182,7 @@ class LiveReportFailureTests(unittest.TestCase):
 
         with patch('synergy_reporter.post_game_report.PostGameReport', Scripted), \
                 patch('synergy_inbounder.runtime_cache.lookup_game_status', return_value='IN_PROGRESS'), \
-                patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+                patch('synergy_inbounder.runtime_cache.wall_now', side_effect=monotonic):
             get_cached_report('g', 'org-auth')
             Scripted.mode = 'auth'
             clock['now'] = 1030.0
@@ -260,7 +260,7 @@ class LiveReportFailureTests(unittest.TestCase):
 
         with patch('synergy_reporter.post_game_report.PostGameReport', Scripted), \
                 patch('synergy_inbounder.runtime_cache.lookup_game_status', return_value='IN_PROGRESS'), \
-                patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+                patch('synergy_inbounder.runtime_cache.wall_now', side_effect=monotonic):
             get_cached_report('g', 'org-stats')
             first = report_refresh_state('g', 'org-stats')
             Scripted.mode = 'stats'
@@ -295,7 +295,7 @@ class LiveReportFailureTests(unittest.TestCase):
 
         with patch('synergy_reporter.post_game_report.PostGameReport', Scripted), \
                 patch('synergy_inbounder.runtime_cache.lookup_game_status', side_effect=lookup), \
-                patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+                patch('synergy_inbounder.runtime_cache.wall_now', side_effect=monotonic):
             get_cached_report('g', 'org-finish')
             phase['status'] = 'FINISHED'
             clock['now'] = 1001.0
@@ -320,7 +320,7 @@ class LiveReportFailureTests(unittest.TestCase):
 
         with patch('synergy_reporter.post_game_report.PostGameReport', Scripted), \
                 patch('synergy_inbounder.runtime_cache.lookup_game_status', side_effect=lambda *_a, **_k: phase['status']), \
-                patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+                patch('synergy_inbounder.runtime_cache.wall_now', side_effect=monotonic):
             first = get_cached_report('g', 'org-official-fail')
             phase['status'] = 'FINISHED'
             clock['now'] = 1001.0
@@ -351,7 +351,7 @@ class LiveReportFailureTests(unittest.TestCase):
 
         with patch('synergy_reporter.post_game_report.PostGameReport', Scripted), \
                 patch('synergy_inbounder.runtime_cache.lookup_game_status', return_value='IN_PROGRESS'), \
-                patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+                patch('synergy_inbounder.runtime_cache.wall_now', side_effect=monotonic):
             get_cached_report('g', 'org-paint')
             Scripted.mode = 'boom'
             clock['now'] = 1030.0
@@ -379,7 +379,7 @@ class SeasonMetaTests(unittest.TestCase):
         def boom():
             raise RuntimeError('down')
 
-        with patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+        with patch('inbound.cache.catalog_cache.wall_now', side_effect=monotonic):
             self.assertEqual(get_cached_season_df('org-s', 'season', lambda: 'v1'), 'v1')
             label = season_refresh_state('org-s', 'season')['label']
             clock['now'] = 1031.0
@@ -394,7 +394,7 @@ class SeasonMetaTests(unittest.TestCase):
         def boom():
             raise SynergyAuthError('401')
 
-        with patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+        with patch('inbound.cache.catalog_cache.wall_now', side_effect=monotonic):
             get_cached_season_df('org-s', 'season', lambda: 'v1')
             clock['now'] = 1031.0
             with self.assertRaises(SynergyAuthError):
@@ -409,7 +409,7 @@ class SeasonMetaTests(unittest.TestCase):
         def boom():
             raise RuntimeError('down')
 
-        with patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+        with patch('inbound.cache.catalog_cache.wall_now', side_effect=monotonic):
             self.assertEqual(get_cached_id_table('org-id', lambda: {'p': 'A'}), {'p': 'A'})
             clock['now'] = 1000.0 + (2 * 60 * 60) + 1
             self.assertEqual(get_cached_id_table('org-id', boom), {'p': 'A'})
@@ -439,7 +439,7 @@ class HomeDelayTests(unittest.TestCase):
 
     def test_stale_season_renders_the_old_stamp_and_the_delay_line(self):
         clock, monotonic = _clock()
-        with patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+        with patch('inbound.cache.catalog_cache.wall_now', side_effect=monotonic):
             get_cached_season_df(SYNERGY_ORGANIZATION_ID, SYNERGY_SEASON_ID, lambda: 'rows')
             label = season_refresh_state(SYNERGY_ORGANIZATION_ID, SYNERGY_SEASON_ID)['label']
             clock['now'] = 1031.0
@@ -448,7 +448,7 @@ class HomeDelayTests(unittest.TestCase):
                 raise RuntimeError('down')
 
             get_cached_season_df(SYNERGY_ORGANIZATION_ID, SYNERGY_SEASON_ID, boom)
-        page, _store = self._page(1)
+        page, _store, _disabled = self._page(1)
         text = str(page)
         self.assertIn(label, text)
         self.assertIn(REFRESH_DELAYED, text)
@@ -460,17 +460,18 @@ class HomeDelayTests(unittest.TestCase):
         def boom():
             raise RuntimeError('down')
 
-        with patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+        with patch('inbound.cache.catalog_cache.wall_now', side_effect=monotonic):
             get_cached_season_df(SYNERGY_ORGANIZATION_ID, SYNERGY_SEASON_ID, lambda: 'rows')
             get_cached_id_table(SYNERGY_ORGANIZATION_ID, lambda: {'p': 'A'})
             clock['now'] = 1000.0 + (2 * 60 * 60) + 1
             get_cached_id_table(SYNERGY_ORGANIZATION_ID, boom)
         self.assertFalse(season_refresh_state(SYNERGY_ORGANIZATION_ID, SYNERGY_SEASON_ID)['delayed'])
-        page, _store = self._page(1)
+        page, _store, _disabled = self._page(1)
         self.assertIn(REFRESH_DELAYED, str(page))
 
     def test_auth_on_a_later_tick_is_the_red_alert(self):
-        page, _store = self._page(2, df_side_effect=SynergyAuthError('401'))
+        page, _store, disabled = self._page(2, df_side_effect=SynergyAuthError('401'))
+        self.assertFalse(disabled)
         text = str(page)
         self.assertIn(ERROR_HOME, text)
         self.assertIn('Last Update: —', text)
@@ -478,9 +479,10 @@ class HomeDelayTests(unittest.TestCase):
 
     def test_a_later_tick_with_no_snapshot_leaves_the_page(self):
         from dash import no_update
-        page, store = self._page(3, df_side_effect=RuntimeError('down'))
+        page, store, disabled = self._page(3, df_side_effect=RuntimeError('down'))
         self.assertIs(page, no_update)
         self.assertIs(store, no_update)
+        self.assertIs(disabled, no_update)
 
 
 class GameFailureSurfaceTests(unittest.TestCase):
@@ -527,7 +529,8 @@ class LiveHttpBudgetTests(unittest.TestCase):
         )
 
     def test_a_full_live_route_does_not_send_the_5xx_retry(self):
-        now = time.monotonic()
+        from inbound.cache.wall_clock import wall_now
+        now = wall_now()
         self.assertTrue(BUDGET.try_spend('org-http', 'pbp', now))
         calls = []
 
@@ -590,7 +593,7 @@ class LiveHttpBudgetTests(unittest.TestCase):
             return response
 
         with self._token(), patch.object(Communicator, 'get', side_effect=get), \
-                patch('synergy_inbounder.live_budget.time.monotonic', return_value=5000.0):
+                patch('synergy_inbounder.live_budget.wall_now', return_value=5000.0):
             Communicator.get_synergy(LIVE_PBP, organization_id='org-429')
             action = BUDGET.acquire('org-429', 'g', True, 30, 5000.0)
         self.assertEqual(action, 'delay')
@@ -606,7 +609,8 @@ class LiveHttpBudgetTests(unittest.TestCase):
                 Communicator.get_synergy(LIVE_PBP, organization_id='org-hit')
 
     def test_a_held_bundle_is_not_counted_twice(self):
-        now = time.monotonic()
+        from inbound.cache.wall_clock import wall_now
+        now = wall_now()
         self.assertEqual(BUDGET.acquire('org-hold', 'g', False, 30, now), 'fetch')
         self.assertTrue(BUDGET.try_spend('org-hold', 'pbp', now))
         calls = []
