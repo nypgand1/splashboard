@@ -175,21 +175,74 @@ def _add_totals(total, part):
         slot["attempts"] += bucket["attempts"]
 
 
-def season_zones(games, team_id, period="all"):
-    """Sum one team's zones and the other side's zones across games.
+def fixture_shot_summary(events, fixture_id=None):
+    """Per-team, per-period 13-zone totals for one fixture's play-by-play.
+
+    Votes each team's basket per period using all shots in that period, then
+    aggregates ``{two_m, three_m, attempts}`` per ``(team_str, period_int)``
+    so season shot charts can aggregate past raw play-by-play LRU eviction.
+    """
+    all_rows = [
+        row for row in _shot_rows(events)
+        if row["team"] is not None and row["x"] is not None and row["y"] is not None
+    ]
+    by_team_period = {}
+    for row in all_rows:
+        team_key = str(row["team"])
+        by_team_period.setdefault(team_key, {}).setdefault(row["period"], []).append(row)
+    by_team = {}
+    for team_key, period_groups in by_team_period.items():
+        per_period = {}
+        for period_id, group in period_groups.items():
+            lefts, rights = _side_counts(group)
+            _log_tied_basket(fixture_id, team_key, period_id, lefts, rights)
+            side = "right" if rights >= lefts else "left"
+            totals = _blank_totals()
+            placed = 0
+            for row in group:
+                area = _classify_shot(row, side)
+                if area is None:
+                    continue
+                bucket = totals[area]
+                bucket["attempts"] += 1
+                placed += 1
+                if row["made"]:
+                    if row["kind"] == "3pt":
+                        bucket["three_m"] += 1
+                    else:
+                        bucket["two_m"] += 1
+            per_period[period_id] = {"totals": totals, "placed": placed}
+        by_team[team_key] = per_period
+    return {"by_team": by_team}
+
+
+def _sum_summary_periods(summary, team_key, period):
+    totals = _blank_totals()
+    placed = 0
+    per_period = ((summary or {}).get("by_team") or {}).get(str(team_key)) or {}
+    for period_id, entry in per_period.items():
+        if not period_matches(period_id, period):
+            continue
+        _add_totals(totals, entry.get("totals") or {})
+        placed += int(entry.get("placed") or 0)
+    return totals, placed
+
+
+def season_zones_with_coverage(games, team_id, period="all"):
+    """Sum one team's zones and the other side's zones across games, with coverage counts.
 
     Each game votes its own baskets, then the makes and attempts are added.
-    A game with no play-by-play is skipped.
+    Uses ``game["shot_summary"]`` when raw ``pbp`` was evicted. Returns
+    ``(own_zones, opp_zones, games_ok, games_matched)``.
     """
     own_totals = _blank_totals()
     opp_totals = _blank_totals()
     own_placed = 0
     opp_placed = 0
     own = str(team_id)
+    matched = 0
+    ok = 0
     for game in games or []:
-        events = game.get("pbp")
-        if events is None:
-            continue
         home = "" if game.get("home") is None else str(game.get("home"))
         away = "" if game.get("away") is None else str(game.get("away"))
         if own == home:
@@ -198,16 +251,40 @@ def season_zones(games, team_id, period="all"):
             other = home
         else:
             continue
+        matched += 1
+        events = game.get("pbp")
+        summary = game.get("shot_summary")
+        if events is None and summary is None:
+            continue
+        ok += 1
         fixture_id = game.get("fixture_id")
-        part, placed = court_totals(events, own, period=period, fixture_id=fixture_id)
+        if events is not None:
+            part, placed = court_totals(events, own, period=period, fixture_id=fixture_id)
+        else:
+            part, placed = _sum_summary_periods(summary, own, period)
         _add_totals(own_totals, part)
         own_placed += placed
         if not other:
             continue
-        part, placed = court_totals(events, other, period=period, fixture_id=fixture_id)
+        if events is not None:
+            part, placed = court_totals(events, other, period=period, fixture_id=fixture_id)
+        else:
+            part, placed = _sum_summary_periods(summary, other, period)
         _add_totals(opp_totals, part)
         opp_placed += placed
-    return _appearances(own_totals, own_placed), _appearances(opp_totals, opp_placed)
+    return _appearances(own_totals, own_placed), _appearances(opp_totals, opp_placed), ok, matched
+
+
+def season_zones(games, team_id, period="all"):
+    """Sum one team's zones and the other side's zones across games.
+
+    Each game votes its own baskets, then the makes and attempts are added.
+    A game with neither play-by-play nor a cached shot summary is skipped.
+    """
+    own_zones, opp_zones, _ok, _matched = season_zones_with_coverage(
+        games, team_id, period=period,
+    )
+    return own_zones, opp_zones
 
 
 def _rows(events):

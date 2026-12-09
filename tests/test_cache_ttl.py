@@ -55,7 +55,7 @@ class LiveReportTtlTests(unittest.TestCase):
 
         with patch('synergy_reporter.post_game_report.PostGameReport', DummyReport), \
                 patch('synergy_inbounder.runtime_cache.lookup_game_status', return_value='IN_PROGRESS'), \
-                patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+                patch('synergy_inbounder.runtime_cache.wall_now', side_effect=monotonic):
             get_cached_report('live-1')
             get_cached_report('live-1')
             clock['now'] = 1000.0 + LIVE_REPORT_TTL_SECONDS
@@ -67,7 +67,7 @@ class LiveReportTtlTests(unittest.TestCase):
         clock['now'] = 2000.0
         with patch('synergy_reporter.post_game_report.PostGameReport', DummyReport), \
                 patch('synergy_inbounder.runtime_cache.lookup_game_status', return_value='FINISHED'), \
-                patch('synergy_inbounder.runtime_cache.time.monotonic', side_effect=monotonic):
+                patch('synergy_inbounder.runtime_cache.wall_now', side_effect=monotonic):
             get_cached_report('done-1')
             clock['now'] = 2000.0 + LIVE_REPORT_TTL_SECONDS + 10
             get_cached_report('done-1')

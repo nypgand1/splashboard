@@ -73,7 +73,11 @@ class AuthRoutesTests(unittest.TestCase):
     def test_post_login_without_google_client_returns_503(self):
         with patch('auth.routes.oauth_client', return_value=None):
             with TestClient(app.server, base_url=self.base_url, follow_redirects=False) as client:
-                resp = client.post('/login', data={'next': '/team-stats'})
+                resp = client.post(
+                    '/login',
+                    data={'next': '/team-stats'},
+                    headers={'Origin': self.base_url},
+                )
                 self.assertEqual(resp.status_code, 503)
                 self.assertIn('Sign-in is unavailable. Try again later.', resp.text)
 
@@ -90,7 +94,7 @@ class AuthRoutesTests(unittest.TestCase):
             self.assertEqual(get_resp.headers.get('cache-control'), 'no-store')
             self.assertNotIn(COOKIE_NAME, get_resp.headers.get('set-cookie', ''))
 
-            post_resp = client.post('/logout')
+            post_resp = client.post('/logout', headers={'Origin': self.base_url})
             self.assertEqual(post_resp.status_code, 303)
             self.assertEqual(post_resp.headers.get('location'), '/login')
             self.assertEqual(post_resp.headers.get('cache-control'), 'no-store')

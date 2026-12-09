@@ -124,6 +124,8 @@ clientside_callback(
 # clears the global callback list tests read. Copy it back. The flag stays
 # set, so a later request does not register those callbacks twice.
 import dash._callback as _dash_callback
+from starlette.datastructures import MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
 from auth.config import load_config, prepare_storage
@@ -132,11 +134,44 @@ from auth.gate import AuthGate
 from auth.policy import SESSION_MAX_AGE
 from auth.routes import mount as mount_auth
 
+
+class _SecurityAndAssetHeadersMiddleware:
+    """Attach baseline browser security headers and immutable caching for ?m= assets."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get('type') != 'http':
+            await self.app(scope, receive, send)
+            return
+        method = str(scope.get('method') or '').upper()
+        path = str(scope.get('path') or '')
+        query = (scope.get('query_string') or b'').decode('latin-1')
+        is_hashed_asset = (
+            method in ('GET', 'HEAD')
+            and path.startswith('/assets/')
+            and ('m=' in query.split('&') or any(part.startswith('m=') and len(part) > 2 for part in query.split('&')))
+        )
+
+        async def _send(message):
+            if message.get('type') == 'http.response.start':
+                headers = MutableHeaders(scope=message)
+                headers.setdefault('x-content-type-options', 'nosniff')
+                headers.setdefault('x-frame-options', 'DENY')
+                headers.setdefault('referrer-policy', 'same-origin')
+                if is_hashed_asset and int(message.get('status') or 0) == 200:
+                    headers['cache-control'] = 'public, max-age=31536000, immutable'
+            await send(message)
+
+        await self.app(scope, receive, _send)
+
+
 _auth_config = load_config()
 prepare_storage()
 mount_auth(server)
-# add_middleware inserts at the front. Register the gate first, then the
-# session, so a request sees Session -> Gate -> Dash.
+# add_middleware inserts at the front. Register inner middlewares first so a
+# request flows SecurityHeaders -> GZip -> Session -> Gate -> Dash.
 server.add_middleware(AuthGate)
 server.add_middleware(
     SessionMiddleware,
@@ -147,6 +182,8 @@ server.add_middleware(
     https_only=_auth_config.https_only,
     path='/',
 )
+server.add_middleware(GZipMiddleware, minimum_size=1000)
+server.add_middleware(_SecurityAndAssetHeadersMiddleware)
 
 app._setup_server()
 _dash_callback.GLOBAL_CALLBACK_LIST.extend(app._callback_list)

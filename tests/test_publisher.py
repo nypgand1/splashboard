@@ -97,6 +97,32 @@ class PublisherClockTests(unittest.TestCase):
         self.assertEqual(publisher.run_once(now=0), 'season')
         self.assertEqual(order, ['game', 'season'])
 
+    def test_pregame_schedules_at_60s_and_keeps_watch_for_150s(self):
+        calls = []
+
+        def builder(org, game_id, league, previous, fp):
+            calls.append((game_id, len(calls)))
+            return {
+                'stores': {'info': json.dumps({'status': 'PENDING', 'pregame': True})},
+                'kind': 'pregame',
+                'fingerprint': f'fp-{len(calls)}',
+            }
+
+        publisher.register_game_builder(builder)
+        publisher.note_game('org', 'g-pre', 'plg', now=0)
+        self.assertEqual(publisher.run_once(now=0), 'game')
+        self.assertEqual(publisher.peek_game('org', 'g-pre')['kind'], 'pregame')
+        # Not due at 59s, due at 60s; watch stays alive past 70s up to 149s
+        self.assertIsNone(publisher.run_once(now=59))
+        self.assertEqual(publisher.run_once(now=60), 'game')
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(publisher.run_once(now=119))
+        self.assertEqual(publisher.run_once(now=120), 'game')
+        self.assertEqual(len(calls), 3)
+        # Watch expires at 150s without a note
+        self.assertIsNone(publisher.run_once(now=150))
+        self.assertIsNone(publisher._games.get(('org', 'g-pre')))
+
 
 class GameDrawerTests(unittest.TestCase):
     def setUp(self):

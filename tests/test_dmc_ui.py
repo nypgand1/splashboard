@@ -79,8 +79,9 @@ class FourStateTests(unittest.TestCase):
 
     def test_home_error_and_empty(self):
         with patch.object(home_page, 'df_data', side_effect=RuntimeError('boom')):
-            err, err_store = home_page.load_home_game_list('home-game-list')
+            err, err_store, err_disabled = home_page.load_home_game_list('home-game-list')
         self.assertIs(err_store, no_update)
+        self.assertFalse(err_disabled)
         alerts = find_type(err, dmc.Alert)
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0].children, ERROR_HOME)
@@ -178,9 +179,10 @@ class FourStateTests(unittest.TestCase):
 
     def test_later_home_tick_keeps_the_list_when_reload_fails(self):
         with patch.object(home_page, 'df_data', side_effect=RuntimeError('boom')):
-            page, stored = home_page.load_home_game_list(1, None, {'show': 'results'})
+            page, stored, disabled = home_page.load_home_game_list(1, None, {'show': 'results'})
         self.assertIs(page, no_update)
         self.assertIs(stored, no_update)
+        self.assertIs(disabled, no_update)
 
     def test_home_refresh_does_not_prefetch(self):
         frame = pd.DataFrame([{
@@ -877,7 +879,8 @@ class HomeScheduleTests(unittest.TestCase):
                     'synergy_inbounder.communicator.Communicator.get_fixture_live_summary',
                     return_value={},
                 ):
-            return home_page.load_home_game_list(n_intervals, scope, filters)
+            page, stored, _disabled = home_page.load_home_game_list(n_intervals, scope, filters)
+            return page, stored
 
     def test_empty_upcoming_uses_the_latest_finished_stage(self):
         page, stored = self._load_filtered([
@@ -1004,7 +1007,8 @@ class HomeScheduleTests(unittest.TestCase):
 
     def test_empty_season_does_not_switch_show(self):
         with patch.object(home_page, 'df_data', return_value=pd.DataFrame()):
-            page, stored = home_page.load_home_game_list('home-game-list')
+            page, stored, disabled = home_page.load_home_game_list('home-game-list')
+        self.assertTrue(disabled)
         self.assertEqual(_segmented(page, 'home-show').value, 'upcoming')
         self.assertIn(EMPTY_HOME, str(_by_class(page, 'home-schedule-list')[0]))
         self.assertEqual(stored['show'], 'upcoming')
@@ -1164,7 +1168,7 @@ class HomeScheduleTests(unittest.TestCase):
                 startTimeLocal='2026-06-01T19:00:00', away_team='Easl Final',
             ),
         ])), patch.object(home_page, '_triggered_id', return_value='home-scope-store'):
-            page, stored = home_page.load_home_game_list(
+            page, stored, _disabled = home_page.load_home_game_list(
                 4,
                 {'league': 'EASL', 'season_id': EASL_SEASON_ID},
                 filters,
@@ -1250,11 +1254,12 @@ class HomeScheduleTests(unittest.TestCase):
 
         with patch.object(home_page, 'df_data', side_effect=RuntimeError('boom')), \
                 patch.object(home_page, '_triggered_id', return_value='home-scope-store'):
-            tree, stored = home_page.load_home_game_list(
+            tree, stored, disabled = home_page.load_home_game_list(
                 4,
                 {'league': 'EASL', 'season_id': EASL_SEASON_ID},
                 {'show': 'results', 'game_type': 'REGULAR', 'league': 'PLG'},
             )
+        self.assertFalse(disabled)
         self.assertIs(stored, no_update)
         self.assertEqual(_last_update_text(tree), 'Last Update: —')
         self.assertEqual(find_type(tree, dmc.Alert)[0].children, ERROR_HOME)

@@ -211,7 +211,7 @@ class HomeLeagueScheduleTests(unittest.TestCase):
         self.assertEqual(seen['league'], 'EASL')
         self.assertEqual(seen['season_id'], dict(EASL_SEASONS)['2025-26'])
         self.assertTrue(seen['prefetch'])
-        page, stored = tree
+        page, stored, _poll_disabled = tree
         from tests.test_dmc_ui import _by_class, _segmented
         self.assertEqual(_segmented(page, 'home-show').value, 'upcoming')
         self.assertIsNone(_segmented(page, 'home-game-type').value)

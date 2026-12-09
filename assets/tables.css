@@ -483,3 +483,122 @@ tr.braves-summary-end > td {
         margin-right: -18px;
     }
 }
+
+.braves-clean-table.oo-roster-table {
+    --oo-jersey-w: 42px;
+    border-collapse: separate;
+    border-spacing: 0;
+}
+
+.braves-clean-table.oo-roster-table col.oo-col-jersey-col {
+    width: var(--oo-jersey-w);
+}
+
+.braves-clean-table.oo-roster-table th.oo-col-jersey,
+.braves-clean-table.oo-roster-table td.oo-col-jersey {
+    width: var(--oo-jersey-w);
+    min-width: var(--oo-jersey-w);
+    max-width: var(--oo-jersey-w);
+    padding-inline: 4px;
+    overflow: hidden;
+    box-sizing: border-box;
+}
+
+.braves-clean-table.oo-roster-table thead tr:first-child > th:nth-child(2) {
+    position: sticky;
+    left: var(--oo-jersey-w);
+    z-index: 3;
+    background-color: #f8fafc;
+    min-width: 95px;
+    box-sizing: border-box;
+}
+
+.braves-clean-table.oo-roster-table thead tr:first-child > th:nth-child(2).is-header-stuck {
+    position: sticky;
+    left: var(--oo-jersey-w);
+    z-index: 6;
+    background-color: #f8fafc;
+}
+
+.braves-clean-table.oo-roster-table tbody td:nth-child(2) {
+    position: sticky;
+    left: var(--oo-jersey-w);
+    z-index: 2;
+    background-color: #ffffff;
+    min-width: 95px;
+    box-sizing: border-box;
+}
+
+.braves-clean-table.oo-roster-table tbody td:nth-child(2).braves-group-end {
+    border-right: 0;
+    box-shadow: inset -1px 0 0 #cbd5e1;
+}
+
+.braves-clean-table.oo-roster-table tbody tr.braves-clean-row:hover td:first-child,
+.braves-clean-table.oo-roster-table tbody tr.braves-clean-row:hover td:nth-child(2) {
+    background-color: var(--row-hover) !important;
+}
+
+@media (max-width: 768px) {
+    .braves-clean-table.oo-roster-table td.oo-col-player > span {
+        display: inline-block;
+        max-width: 100px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        vertical-align: middle;
+    }
+}
+
+.oo-wowy-grid {
+    align-items: start;
+}
+
+.oo-wowy-grid .oo-wowy-card-full {
+    grid-column: 1 / -1;
+}
+
+.braves-clean-table.oo-wowy-table {
+    --oo-wowy-combo-min: 150px;
+    --oo-wowy-combo-max: 220px;
+}
+
+.braves-clean-table.oo-wowy-table col.oo-wowy-combo-col {
+    width: 1%;
+}
+
+.braves-clean-table.oo-wowy-table th.oo-wowy-combo-th,
+.braves-clean-table.oo-wowy-table td.oo-wowy-combo-cell {
+    width: 1%;
+    min-width: var(--oo-wowy-combo-min);
+    max-width: var(--oo-wowy-combo-max);
+    box-sizing: border-box;
+}
+
+.braves-clean-table.oo-wowy-table td.oo-wowy-combo-cell {
+    white-space: nowrap;
+    vertical-align: middle;
+}
+
+.braves-clean-table.oo-wowy-table td.oo-wowy-combo-cell .oo-wowy-combo-stack {
+    max-width: calc(var(--oo-wowy-combo-max) - 20px);
+    min-width: 0;
+}
+
+.braves-clean-table.oo-wowy-table td.oo-wowy-combo-cell .oo-wowy-combo-stack > * {
+    min-width: 0;
+    max-width: 100%;
+}
+
+.braves-clean-table.oo-wowy-table td.oo-wowy-combo-cell .oo-wowy-player-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+}
+
+@media (max-width: 768px) {
+    .braves-clean-table.oo-wowy-table {
+        --oo-wowy-combo-min: 0px;
+        --oo-wowy-combo-max: 155px;
+    }
+}

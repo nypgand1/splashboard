@@ -120,7 +120,7 @@ class TokenTests(unittest.TestCase):
 
         with patch.object(Communicator, 'post_synergy_for_token', side_effect=post), \
                 patch.object(Communicator, 'get', side_effect=get), \
-                patch('synergy_inbounder.communicator.time.monotonic', side_effect=lambda: clock['now']):
+                patch('synergy_inbounder.communicator.wall_now', side_effect=lambda: clock['now']):
             Communicator.get_synergy('https://example.test/stats')
             self.assertEqual(len(posts), 1)
             clock['now'] = 1070.0

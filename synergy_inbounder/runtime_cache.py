@@ -4,7 +4,6 @@ from collections import OrderedDict
 from concurrent.futures import Future
 import datetime
 import threading
-import time
 
 import pandas as pd
 
@@ -19,12 +18,15 @@ from inbound.cache.catalog_cache import (
     _season_inflight,
     cached_fixture_match as _cached_fixture_match,
     clear_catalog_cache,
+    get_cached_id_table,
+    get_cached_season_df,
     id_refresh_state,
     load_meta as _load_meta,
     season_refresh_state,
     taipei_now_label,
 )
 from inbound.cache.frame_store import REPORT_CACHE_LIMIT, report_pinned_ids
+from inbound.cache.wall_clock import elapsed_since, wall_now
 from synergy_inbounder.game_status import (
     FINISHED_STATUSES,
     is_finished_status,
@@ -243,13 +245,14 @@ def cached_fixture_status(organization_id, game_id):
 
 
 def cached_regulation_minutes(organization_id, game_id):
-    """Season-id minutes when that season list is already cached, else 48."""
-    from synergy_inbounder.settings import regulation_minutes
+    """Season-id minutes when that season list is already cached, else org default (40 EASL, 48 PLG)."""
+    from synergy_inbounder.settings import SYNERGY_EASL_ORGANIZATION_ID, regulation_minutes
+    fallback = 40 if str(organization_id or '') == str(SYNERGY_EASL_ORGANIZATION_ID) else 48
     season_id, row = _cached_fixture_match(organization_id, game_id)
     if row is None:
-        return 48
+        return fallback
     minutes = regulation_minutes(season_id)
-    return minutes if minutes else 48
+    return minutes if minutes else fallback
 
 
 def get_cached_report(game_id, organization_id=None, pin=None):
@@ -264,7 +267,7 @@ def get_cached_report(game_id, organization_id=None, pin=None):
         from synergy_inbounder.frame_store import pin_open
         pin_open(org, game_id)
     key = _report_key(game_id, organization_id)
-    now = time.monotonic()
+    now = wall_now()
 
     with _report_lock:
         entry = _report_cache.get(key)
@@ -287,7 +290,7 @@ def get_cached_report(game_id, organization_id=None, pin=None):
         else:
             entry = _report_cache.get(key)
             has_snapshot = entry is not None
-            age = (now - entry['fetched_at']) if entry else SHORT_CACHE_SECONDS
+            age = elapsed_since(entry['fetched_at'], now=now) if entry else SHORT_CACHE_SECONDS
             action = BUDGET.acquire(org, str(game_id), has_snapshot, age, now)
             if action != 'fetch':
                 if action == 'delay':
@@ -333,7 +336,7 @@ def _build_report(key, game_id, org, now, live, future=None, observed_status=Non
             status = observed_status
         with _report_lock:
             if live or is_finished_status(status):
-                _store_report(key, report, status, time.monotonic())
+                _store_report(key, report, status, wall_now())
                 stored = _report_cache[key]['report']
             else:
                 stored = report
@@ -399,28 +402,6 @@ def _drop_partial_live_http(game_id, live):
         from synergy_inbounder.logs import unexpected
         unexpected.exception('drop partial live http cache failed: %s', exc)
         return
-
-
-def get_cached_season_df(org_id, season_id, builder):
-    return _load_meta(
-        _season_cache,
-        _season_inflight,
-        (org_id, season_id),
-        SEASON_LIST_TTL_SECONDS,
-        builder,
-        time.monotonic(),
-    )
-
-
-def get_cached_id_table(org_id, builder):
-    return _load_meta(
-        _id_table_cache,
-        _id_inflight,
-        org_id,
-        ID_TABLE_TTL_SECONDS,
-        builder,
-        time.monotonic(),
-    )
 
 
 def warmup_game_report(game_id, match_info=None, organization_id=None):
@@ -507,7 +488,7 @@ def prefetch_latest_games(
     """Queue P2 Home hotspot finished reports and P3 season warmup on the unified publisher."""
     from synergy_inbounder.frame_store import pin_home
     from synergy_inbounder.publisher import note_prefetch_games, note_prefetch_season
-    from synergy_inbounder.settings import SYNERGY_ORGANIZATION_ID
+    from synergy_inbounder.settings import SYNERGY_ORGANIZATION_ID, is_latest_season
     org = organization_id or SYNERGY_ORGANIZATION_ID
     target_ids = latest_finished_fixture_ids(
         season_df, max_games, team=team, game_type=game_type,
@@ -515,7 +496,7 @@ def prefetch_latest_games(
     if target_ids:
         pin_home(org, target_ids)
         note_prefetch_games(org, target_ids, league=league)
-    if season_id:
+    if season_id and not is_latest_season(org, season_id):
         note_prefetch_season(org, season_id, league=league, game_type=game_type)
 
 
@@ -537,3 +518,5 @@ def clear_runtime_caches():
     reset_publisher()
     from synergy_inbounder.player_minutes_log import reset_player_minutes_log
     reset_player_minutes_log()
+    from synergy_reporter.latest_season_sync import clear_sync_state
+    clear_sync_state()

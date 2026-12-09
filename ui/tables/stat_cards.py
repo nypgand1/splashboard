@@ -549,19 +549,21 @@ def team_stats_paper(card, sort_state=None, sort_type='ts-sort-th'):
     )
 
 
-def team_stats_cards_view(cards, sort_state=None, sort_type='ts-sort-th'):
-    return dmc.Stack(
-        [
-            dmc.SimpleGrid(
-                cols={'base': 1, 'lg': 2},
-                spacing='12px',
-                children=[
-                    team_stats_paper(cards['pace'], sort_state, sort_type=sort_type),
-                    team_stats_paper(cards['advanced'], sort_state, sort_type=sort_type),
-                ],
-            ),
-            team_stats_paper(cards['key'], sort_state, sort_type=sort_type),
-            team_stats_paper(cards['team'], sort_state, sort_type=sort_type),
-        ],
-        gap='sm',
-    )
+def team_stats_cards_view(
+    cards, sort_state=None, sort_type='ts-sort-th', coverage_caption=None,
+):
+    children = [
+        dmc.SimpleGrid(
+            cols={'base': 1, 'lg': 2},
+            spacing='12px',
+            children=[
+                team_stats_paper(cards['pace'], sort_state, sort_type=sort_type),
+                team_stats_paper(cards['advanced'], sort_state, sort_type=sort_type),
+            ],
+        ),
+        team_stats_paper(cards['key'], sort_state, sort_type=sort_type),
+        team_stats_paper(cards['team'], sort_state, sort_type=sort_type),
+    ]
+    if coverage_caption:
+        children.insert(0, dmc.Text(coverage_caption, size='xs', c='dimmed'))
+    return dmc.Stack(children, gap='sm')

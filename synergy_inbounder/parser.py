@@ -70,7 +70,12 @@ class Parser:
 
     @staticmethod
     def _pbp_df_from_json(pbp_json):
-        df = pd.DataFrame(pbp_json.get('data') or [])
+        raw_rows = pbp_json.get('data') or []
+        rows = [
+            row for row in raw_rows
+            if not (isinstance(row, dict) and str(row.get('status') or '').strip().lower() == 'deleted')
+        ]
+        df = pd.DataFrame(rows)
         for col in ['entityId', 'personId', 'eventType', 'subType', 'timestamp',
                     'sequence', 'periodId', 'clock', 'success', 'options', 'scores', 'x', 'y']:
             if col not in df.columns:
@@ -185,6 +190,7 @@ class Parser:
         if not fixture_roster:
             return stats_roster
         by_id = {row['personId']: row for row in stats_roster}
+        has_stats = bool(by_id)
         merged = []
         seen = set()
         for row in fixture_roster:
@@ -195,7 +201,7 @@ class Parser:
                 'personId': person_id,
                 'entityId': row.get('entityId') or extra.get('entityId'),
                 'starter': bool(row.get('starter') or extra.get('starter')),
-                'participated': extra.get('participated', True),
+                'participated': extra.get('participated', not has_stats),
                 'shirtNumber': row.get('shirtNumber') or extra.get('shirtNumber'),
             })
         for person_id, extra in by_id.items():

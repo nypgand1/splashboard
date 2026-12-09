@@ -21,6 +21,9 @@
         if (path === '/team-stats') {
             return {section: 'team-stats', page: true};
         }
+        if (path === '/on-off') {
+            return {section: 'on-off', page: true};
+        }
         return {section: '', page: false};
     }
 

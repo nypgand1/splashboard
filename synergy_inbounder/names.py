@@ -6,10 +6,11 @@ Latin player labels are shortened at paint; CJK names stay full.
 """
 import re
 
+from domain.ids import player_sort_key
+
 TEAM_TBD = 'TBD'
 
 _CJK = re.compile(r'[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af\uf900-\ufaff]')
-_LABEL_KEY = re.compile(r'^((?:[A-Z]\.)+)(.+)$')
 _SUFFIXES = {'JR', 'SR', 'II', 'III', 'IV'}
 _PARTICLES = {'DE', 'DEL', 'VAN', 'VON', 'DA', 'DI', 'ST', 'LA', 'LE', 'BIN', 'AL'}
 
@@ -159,15 +160,6 @@ def player_label(name):
     if len(tokens) == 1:
         return tokens[0]
     return _label_from_tokens(tokens)
-
-
-def player_sort_key(label):
-    """Family, then initials, so J.Lee sorts with K.Lee."""
-    text = '' if label is None else str(label).strip()
-    match = _LABEL_KEY.match(text)
-    if not match:
-        return (text.casefold(), '')
-    return (match.group(2).casefold(), match.group(1).casefold())
 
 
 def _table_get(id_table, entity_id):

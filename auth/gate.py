@@ -66,9 +66,11 @@ def _is_cross_site_mutation(scope, method):
     if method in _SAFE_METHODS:
         return False
     sec_fetch_site = _header(scope, 'sec-fetch-site').lower()
+    origin = _header(scope, 'origin')
+    if not sec_fetch_site and not origin:
+        return True
     if sec_fetch_site and sec_fetch_site not in ('same-origin', 'none'):
         return True
-    origin = _header(scope, 'origin')
     if origin:
         norm = _origin_of(origin)
         if not norm:

@@ -1509,7 +1509,7 @@ class NavbarDmcContractTests(unittest.TestCase):
         self.assertIn('Log in', markup)
         self.assertNotIn('tabler:user-circle', markup)
         self.assertFalse(_credit_is_inside_anchor(nav))
-        self.assertEqual([page['label'] for page in PAGE_LINKS], ['Schedule', 'Team Stats'])
+        self.assertEqual([page['label'] for page in PAGE_LINKS], ['Schedule', 'Team Stats', 'On/Off'])
 
     def test_signed_in_account_trigger_is_user_circle(self):
         from types import SimpleNamespace
@@ -1547,8 +1547,12 @@ class NavbarDmcContractTests(unittest.TestCase):
         self.assertEqual(logout_icons[0]['props'].get('width'), 16)
         self.assertEqual(logout_icons[0]['props'].get('height'), 16)
         self.assertNotIn('Admin', str(spec))
+        self.assertNotIn('On/Off', str(spec))
+        self.assertNotIn('app-section-on-off', str(spec))
 
         admin_spec = to_jsonable(create_navbar(SimpleNamespace(email='admin@example.com', role='admin')))
+        self.assertIn('On/Off', str(admin_spec))
+        self.assertIn('app-section-on-off', str(admin_spec))
         admin_icons = [
             node for node in _walk_layout(admin_spec)
             if node.get('props', {}).get('icon') == 'tabler:settings'

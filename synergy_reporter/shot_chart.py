@@ -26,6 +26,7 @@ from domain.shot_zones import (
     period_chips,
     player_options,
     season_zones,
+    season_zones_with_coverage,
     zone_appearance,
 )
 from ui.charts.shot_svg import (

@@ -2151,6 +2151,15 @@
         return Array.prototype.map.call(papers, paperPageId);
     }
 
+    var reactPaperOrder = null;
+
+    function ensureReactPaperOrder() {
+        if (!Array.isArray(reactPaperOrder)) {
+            reactPaperOrder = currentPaperIds();
+        }
+        return reactPaperOrder;
+    }
+
     function paperPageId(paper) {
         if (!paper) {
             return '';
@@ -2277,14 +2286,17 @@
     function askAlert(message) {
         return askConfirm(message, 'OK', true);
     }
+    R.askAlert = askAlert;
 
     function addEmptyPaper() {
+        var order = ensureReactPaperOrder();
         var ids = currentPaperIds();
         var newId = uniqueId('page');
         ids.push(newId);
         if (!dispatchPageCmd({ op: 'add', id: newId, ids: ids })) {
             return Promise.resolve(null);
         }
+        order.push(newId);
         return waitForPaperCount(ids.length).then(function () {
             spyObservedCount = -1;
             hydrateLocks = {};
@@ -2313,6 +2325,7 @@
     }
 
     function reorderPages(fromIndex, toIndex) {
+        ensureReactPaperOrder();
         var papersWrap = document.getElementById('report-papers');
         var papers = paperNodes();
         var n = papers.length;
@@ -2368,6 +2381,7 @@
             return page.id || ('page-' + (index + 1));
         });
         var oldPapers = paperNodes();
+        reactPaperOrder = ids.slice();
         dispatchPageCmd({ op: 'reset', ids: ids });
         return waitForNewPapers(oldPapers, ids.length).then(function () {
             hydrateLocks = {};
@@ -2546,14 +2560,22 @@
                 return readLayoutFromDom();
             }
             var removedId = ids[index];
+            var order = ensureReactPaperOrder();
+            var reactIndex = order.indexOf(removedId);
+            if (reactIndex === -1) {
+                reactIndex = index;
+            }
             persistLocal(readLayoutFromDom());
             ids.splice(index, 1);
+            if (reactIndex >= 0 && reactIndex < order.length) {
+                order.splice(reactIndex, 1);
+            }
             if (currentPageIndex === index) {
                 currentPageIndex = index > 0 ? index - 1 : 0;
             } else if (currentPageIndex > index) {
                 currentPageIndex = currentPageIndex - 1;
             }
-            dispatchPageCmd({ op: 'delete', id: removedId, index: index, ids: ids });
+            dispatchPageCmd({ op: 'delete', id: removedId, index: reactIndex, ids: ids });
             return waitForPaperCount(ids.length).then(function () {
                 spyObservedCount = -1;
                 hydrateLocks = {};

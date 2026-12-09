@@ -2,6 +2,7 @@ import unittest
 
 from synergy_inbounder.game_status import (
     BADGE_STYLES,
+    PRE_TIPOFF_STATUSES,
     SCORE_AT,
     SCORE_EM_DASH,
     SCORE_VS,
@@ -9,6 +10,7 @@ from synergy_inbounder.game_status import (
     format_score_display,
     is_finished_status,
     is_live_play_status,
+    is_pre_tipoff_status,
     score_is_clickable,
     status_bucket,
 )
@@ -29,6 +31,11 @@ class StatusBucketTests(unittest.TestCase):
         self.assertEqual(status_bucket('ABANDONED'), 'void')
         self.assertTrue(is_finished_status('FINISHED'))
         self.assertFalse(is_finished_status('PENDING'))
+        self.assertEqual(PRE_TIPOFF_STATUSES, frozenset({'PENDING', 'ABOUT_TO_START', 'WARM_UP', 'ON_PITCH'}))
+        for status in ('PENDING', 'ABOUT_TO_START', 'WARM_UP', 'ON_PITCH'):
+            self.assertTrue(is_pre_tipoff_status(status), status)
+        for status in ('IN_PROGRESS', 'FINISHED', 'CONFIRMED', 'SCHEDULED', ''):
+            self.assertFalse(is_pre_tipoff_status(status), status)
 
     def test_live_endpoints_only_for_live_play(self):
         self.assertTrue(should_use_live_endpoints(status='PENDING'))

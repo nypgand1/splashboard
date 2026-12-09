@@ -741,19 +741,20 @@ class FrameStoreTests(unittest.TestCase):
         self.assertIsNotNone(peek('org', 'g4'))
 
     def test_confirmed_stays_and_finished_expires(self):
+        from inbound.cache.wall_clock import wall_now
         confirmed = store(
             'org', 'c', status='CONFIRMED',
             playbyplay_df=pd.DataFrame({'eventType': ['2pt']}),
             touch=('playbyplay_df',),
         )
-        confirmed.times['playbyplay_df'] = time.monotonic() - 100
+        confirmed.times['playbyplay_df'] = wall_now() - 100
         self.assertTrue(piece_fresh(confirmed, 'playbyplay_df'))
         finished = store(
             'org', 'f', status='FINISHED',
             playbyplay_df=pd.DataFrame({'eventType': ['2pt']}),
             touch=('playbyplay_df',),
         )
-        finished.times['playbyplay_df'] = time.monotonic() - (SHORT_CACHE_SECONDS + 1)
+        finished.times['playbyplay_df'] = wall_now() - (SHORT_CACHE_SECONDS + 1)
         self.assertFalse(piece_fresh(finished, 'playbyplay_df'))
         self.assertIn('CONFIRMED', FINISHED_STATUSES)
 

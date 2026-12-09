@@ -5,9 +5,12 @@ import time
 from tests.e2e.fixtures import (
     AWAY,
     CANCELLED_ID,
+    FINISHED_2_ID,
     FINISHED_ID,
     HOME,
     LIVE_ID,
+    PENDING_ID,
+    PENDING_LIVE_ID,
     UPCOMING_ID,
 )
 
@@ -361,6 +364,7 @@ def _nav_box(page):
             const credit = document.querySelector('.app-navbar-credit');
             const link = document.querySelector('.app-page-link.app-section-schedule');
             const stats = document.querySelector('.app-page-link.app-section-team-stats');
+            const onOff = document.querySelector('.app-page-link.app-section-on-off');
             const header = document.querySelector('.app-navbar');
             const nav = document.querySelector('.app-page-nav');
             const account = document.querySelector('.app-account-menu');
@@ -369,15 +373,19 @@ def _nav_box(page):
             const cr = credit.getBoundingClientRect();
             const lr = link.getBoundingClientRect();
             const sr = stats ? stats.getBoundingClientRect() : null;
+            const orr = onOff ? onOff.getBoundingClientRect() : null;
             const hr = header.getBoundingClientRect();
             const nr = nav.getBoundingClientRect();
             const ar = account.getBoundingClientRect();
             const headerStyle = getComputedStyle(header);
             const scheduleStyle = getComputedStyle(link);
             const statsStyle = stats ? getComputedStyle(stats) : null;
+            const onOffStyle = onOff ? getComputedStyle(onOff) : null;
             const headerCenterY = hr.top + hr.height / 2;
             const navCenterY = nr.top + nr.height / 2;
             const accountCenterY = ar.top + ar.height / 2;
+            const brandCenterY = bgr.top + bgr.height / 2;
+            const rightPill = orr || sr;
             return {
                 header: Math.round(hr.height),
                 borderBottomW: headerStyle.borderBottomWidth,
@@ -386,9 +394,13 @@ def _nav_box(page):
                 creditLeft: Math.abs(cr.left - br.left),
                 navCentered: Math.abs(navCenterY - headerCenterY) <= 2,
                 accountCentered: Math.abs(accountCenterY - headerCenterY) <= 2,
+                row1Aligned: Math.abs(brandCenterY - accountCenterY) <= 6,
+                navBelowRow1: nr.top >= Math.max(bgr.bottom, ar.bottom) - 1,
+                navInsideHeader: nr.left >= hr.left - 1 && nr.right <= hr.right + 1 && nr.bottom <= hr.bottom + 1,
+                pillsNoOverlap: !!(sr && orr && lr.right <= sr.left + 1 && sr.right <= orr.left + 1),
                 linkGap: Math.round(lr.left - bgr.right),
                 pillGap: sr ? Math.round(sr.left - lr.right) : 0,
-                accountGap: sr ? Math.round(ar.left - sr.right) : 0,
+                accountGap: rightPill ? Math.round(ar.left - rightPill.right) : 0,
                 scheduleSize: scheduleStyle.fontSize,
                 scheduleWeight: scheduleStyle.fontWeight,
                 scheduleColor: scheduleStyle.color,
@@ -399,6 +411,7 @@ def _nav_box(page):
                 statsColor: statsStyle ? statsStyle.color : '',
                 statsBg: statsStyle ? statsStyle.backgroundColor : '',
                 statsRadius: statsStyle ? statsStyle.borderTopLeftRadius : '',
+                onOffSize: onOffStyle ? onOffStyle.fontSize : '',
             };
         }"""
     )
@@ -412,10 +425,13 @@ def test_page_nav_links_menu_and_current_section(page, e2e_server):
     )
     schedule = page.locator('.app-page-link.app-section-schedule')
     stats = page.locator('.app-page-link.app-section-team-stats')
+    on_off = page.locator('.app-page-link.app-section-on-off')
     assert schedule.inner_text() == 'Schedule'
     assert stats.inner_text() == 'Team Stats'
+    assert on_off.inner_text() == 'On/Off'
     assert schedule.get_attribute('aria-current') == 'page'
     assert stats.get_attribute('aria-current') is None
+    assert on_off.get_attribute('aria-current') is None
     assert page.locator('.app-navbar-menu-button').count() == 0
     box = _nav_box(page)
     assert box['header'] == 60
@@ -477,15 +493,24 @@ def test_page_nav_links_menu_and_current_section(page, e2e_server):
     page.set_viewport_size({'width': 375, 'height': 700})
     assert schedule.is_visible() is True
     assert stats.is_visible() is True
+    assert on_off.is_visible() is True
     narrow = _nav_box(page)
-    assert narrow['header'] == 60
+    assert narrow['header'] >= 76
     assert narrow['creditBelow'] is True
-    assert narrow['navCentered'] is True
-    assert narrow['accountCentered'] is True
+    assert narrow['row1Aligned'] is True
+    assert narrow['navBelowRow1'] is True
+    assert narrow['navInsideHeader'] is True
+    assert narrow['pillsNoOverlap'] is True
     assert narrow['scheduleSize'] == '13px'
     assert narrow['statsSize'] == '13px'
+    assert narrow['onOffSize'] == '13px'
     assert narrow['pillGap'] == 4
-    assert narrow['accountGap'] >= 4
+
+    on_off.click()
+    page.wait_for_url('**/on-off', timeout=15000)
+    page.wait_for_function(
+        """() => document.querySelector('.app-page-link.app-section-on-off')?.getAttribute('aria-current') === 'page'"""
+    )
 
 
 def _select_tab(page, name):
@@ -2014,7 +2039,8 @@ def test_team_stats_game_logs_tab(page, e2e_server):
             const gl = document.getElementById('ts-game-logs');
             const tables = [...gl.querySelectorAll('.braves-clean-table')];
             const last = tables[tables.length - 1];
-            const splits = [...last.querySelectorAll('tbody tr.braves-clean-row:not(.braves-opp-row) .ts-team-label.is-split')];
+            const firstRow = last.querySelector('tbody tr.braves-clean-row:not(.braves-opp-row)');
+            const splits = firstRow ? [...firstRow.querySelectorAll('.ts-team-label.is-split')] : [];
             return {
                 overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 4,
                 splitCount: splits.length,
@@ -2037,3 +2063,121 @@ def test_team_stats_game_logs_tab(page, e2e_server):
     # Clicking DATE navigates to the game page
     page.locator('#ts-game-logs a.ts-game-log-date-link').first.click()
     page.wait_for_url(f'**/game/plg/{FINISHED_ID}', timeout=15000)
+
+
+def test_pregame_pending_roster_view_transition_and_confirmed_poll_stop(page, e2e_server):
+    page.set_viewport_size({'width': 1280, 'height': 900})
+
+    # 1. Pre-tipoff PENDING fixture shows Minimal Roster view and hides all 7 game tab wrappers
+    page.goto(e2e_server + f'/game/plg/{PENDING_ID}', wait_until='domcontentloaded')
+    page.locator('#wrap-pregame .pregame-roster-card').first.wait_for(state='visible', timeout=20000)
+    assert page.locator('#wrap-pregame .pregame-roster-card').count() == 2
+    assert page.locator('#game-tabs-shell').is_visible() is False
+    pregame_text = page.locator('#wrap-pregame').inner_text()
+    assert 'Tip-off pending' in pregame_text
+    assert 'STARTERS' in pregame_text.upper()
+    assert 'BENCH' in pregame_text.upper()
+    assert '#None' not in pregame_text
+    assert page.evaluate("() => document.body.getAttribute('data-game-poll-active')") == '1'
+
+    # 2. PENDING fixture whose summary/live reports periodId >= 1 transitions to 6-tab live view
+    page.goto(e2e_server + f'/game/plg/{PENDING_LIVE_ID}', wait_until='domcontentloaded')
+    page.locator('#pane-bs table').first.wait_for(state='visible', timeout=20000)
+    assert page.locator('#game-tabs-shell').is_visible() is True
+    assert page.locator('#wrap-pregame').is_visible() is False
+    assert page.locator('#report-tab').is_visible() is False
+
+    # 3. Settled CONFIRMED game disables polling (data-game-poll-active="0")
+    page.goto(e2e_server + f'/game/plg/{FINISHED_2_ID}', wait_until='domcontentloaded')
+    page.locator('#pane-bs table').first.wait_for(state='visible', timeout=20000)
+    page.wait_for_function(
+        "() => document.body.getAttribute('data-game-poll-active') === '0'",
+        timeout=10000,
+    )
+
+
+def test_team_stats_warm_tab_revisit_zero_requests_and_admin_refresh(page, e2e_server):
+    page.set_viewport_size({'width': 1280, 'height': 900})
+    page.goto(e2e_server + '/team-stats', wait_until='domcontentloaded')
+    _wait(page, '#ts-tabs')
+    _wait(page, '#ts-body .braves-clean-table')
+
+    # Background polling interval removed; admin Refresh visible on latest season (2026-27)
+    assert page.locator('#ts-interval').count() == 0
+    assert page.locator('#ts-admin-refresh').is_visible() is True
+
+    # Select a team and warm Game Logs once
+    page.locator('#ts-team').click()
+    page.get_by_role('option', name=HOME, exact=True).click()
+    _select_tab(page, 'Game Logs')
+    page.locator('#ts-game-logs a.ts-game-log-date-link').first.wait_for(state='visible', timeout=20000)
+
+    # Warm revisits between Box Score and Game Logs fire zero /_dash-update-component requests
+    dash_requests = []
+
+    def _on_request(req):
+        if '/_dash-update-component' in req.url:
+            dash_requests.append(req.post_data or '')
+
+    page.on('request', _on_request)
+    try:
+        _select_tab(page, 'Box Score')
+        page.wait_for_timeout(400)
+        _select_tab(page, 'Game Logs')
+        page.wait_for_timeout(400)
+        _select_tab(page, 'Box Score')
+        page.wait_for_timeout(400)
+    finally:
+        page.remove_listener('request', _on_request)
+
+    assert dash_requests == []
+
+    # Historical season hides Refresh; returning to latest season shows it again
+    page.locator('#ts-season').click()
+    page.get_by_role('option', name='2025-26', exact=True).click()
+    page.wait_for_function(
+        """() => {
+            const el = document.getElementById('ts-refresh-wrap');
+            return !!el && getComputedStyle(el).display === 'none';
+        }""",
+        timeout=15000,
+    )
+    assert page.locator('#ts-admin-refresh').is_visible() is False
+
+    page.locator('#ts-season').click()
+    page.get_by_role('option', name='2026-27', exact=True).click()
+    page.wait_for_function(
+        """() => {
+            const el = document.getElementById('ts-refresh-wrap');
+            return !!el && getComputedStyle(el).display !== 'none';
+        }""",
+        timeout=15000,
+    )
+    assert page.locator('#ts-admin-refresh').is_visible() is True
+
+    # Clicking Refresh re-renders cleanly
+    page.locator('#ts-admin-refresh').click()
+    _wait(page, '#ts-body .braves-clean-table')
+
+
+def test_home_utc_idle_polling_gate_plg_vs_easl(page, e2e_server):
+    page.set_viewport_size({'width': 1280, 'height': 900})
+    page.goto(e2e_server + '/', wait_until='domcontentloaded')
+    _wait(page, '#home-game-list a')
+
+    # Default PLG schedule has IN_PROGRESS and PENDING games -> active polling
+    page.wait_for_function(
+        "() => document.body.getAttribute('data-home-poll-active') === '1'",
+        timeout=10000,
+    )
+
+    # EASL schedule has only CONFIRMED + far-future DRAFT games -> idle polling disabled
+    page.locator('#home-league').get_by_text('EASL', exact=True).click()
+    page.wait_for_function(
+        "() => document.body.innerText.includes('TBD')",
+        timeout=15000,
+    )
+    page.wait_for_function(
+        "() => document.body.getAttribute('data-home-poll-active') === '0'",
+        timeout=10000,
+    )

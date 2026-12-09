@@ -71,13 +71,136 @@ class WarmupGateTests(unittest.TestCase):
 class IntervalGateTests(unittest.TestCase):
     def test_finished_keeps_the_interval_on(self):
         self.assertFalse(game_page.set_interval_disabled(json.dumps({'status': 'FINISHED'})))
-        self.assertFalse(game_page.set_interval_disabled(json.dumps({'status': 'CONFIRMED'})))
+        self.assertTrue(game_page.set_interval_disabled(json.dumps({'status': 'CONFIRMED'})))
         self.assertTrue(game_page.set_interval_disabled(json.dumps({'status': 'SCHEDULED'})))
         self.assertTrue(game_page.set_interval_disabled(json.dumps({'status': 'CANCELLED'})))
         self.assertFalse(game_page.set_interval_disabled(json.dumps({'status': 'IN_PROGRESS'})))
         self.assertFalse(game_page.set_interval_disabled(json.dumps({'status': 'PENDING'})))
         self.assertFalse(game_page.set_interval_disabled('not-json'))
         self.assertFalse(game_page.set_interval_disabled(None))
+
+
+class PregameRosterViewTests(unittest.TestCase):
+    def test_pregame_roster_component_handles_four_states_and_missing_bib(self):
+        from ui.components import to_jsonable
+        from ui.game_tabs.pregame import (
+            PREGAME_EMPTY,
+            PREGAME_NOTE,
+            build_pregame_roster_payload,
+            pregame_roster_error,
+            pregame_roster_skeleton,
+            render_pregame_roster_view,
+        )
+
+        self.assertIn('Skeleton', str(to_jsonable(pregame_roster_skeleton())))
+        self.assertIn('Alert', str(to_jsonable(pregame_roster_error())))
+
+        empty_payload = build_pregame_roster_payload([], {}, 'a', 'Away', 'h', 'Home')
+        empty_view = str(to_jsonable(render_pregame_roster_view(empty_payload)))
+        self.assertIn(PREGAME_NOTE, empty_view)
+        self.assertIn(PREGAME_EMPTY, empty_view)
+
+        err_payload = build_pregame_roster_payload([], {}, 'a', 'Away', 'h', 'Home', error=True)
+        self.assertIn('Alert', str(to_jsonable(render_pregame_roster_view(err_payload))))
+
+        rows = [
+            {'entityId': 'a', 'personId': 'p1', 'bib': '12', 'starter': True},
+            {'entityId': 'a', 'personId': 'p2', 'bib': None, 'starter': False},
+            {'entityId': 'h', 'personId': 'p3', 'bib': '0', 'starter': True},
+        ]
+        names = {'p1': 'Chen Wei', 'p2': 'No Bib Player', 'p3': 'Lin Zero'}
+        payload = build_pregame_roster_payload(rows, names, 'a', 'Away Club', 'h', 'Home Club')
+        rendered = str(to_jsonable(render_pregame_roster_view(payload)))
+        self.assertIn('Starters', rendered)
+        self.assertIn('Bench', rendered)
+        self.assertIn('#12', rendered)
+        self.assertIn('#0', rendered)
+        self.assertIn('No Bib Player', rendered)
+        self.assertNotIn('#None', rendered)
+
+    def test_pregame_snapshot_skips_live_routes_and_transitions_on_summary_period(self):
+        from synergy_inbounder.communicator import Communicator, SynergyAuthError
+        from synergy_inbounder.live_clock import clear_live_clocks, summary_period_id
+        from synergy_inbounder.publisher import PREGAME_CADENCE_SECONDS
+
+        clear_live_clocks()
+        self.assertEqual(summary_period_id({'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT11M'}}]}), 1)
+        self.assertIsNone(summary_period_id({'data': []}))
+
+        info = {
+            'date': '2026-03-01',
+            'time': '19:00',
+            'start_time_local': '2026-03-01T19:00:00',
+            'start_time_utc': '',
+            'venue': 'Arena',
+            'home_team': 'Home',
+            'away_team': 'Away',
+            'home_team_id': 'h1',
+            'away_team_id': 'a1',
+            'home_score': '',
+            'away_score': '',
+            'status': 'PENDING',
+            'organization_id': 'b1vqz',
+            'season_id': 's1',
+        }
+        roster_resp = {
+            'data': [
+                {'entityId': 'a1', 'personId': 'pa', 'bib': '7', 'starter': True},
+                {'entityId': 'h1', 'personId': 'ph', 'bib': '10', 'starter': True},
+            ]
+        }
+
+        # Prefetch short-circuits without touching roster or summary/live
+        with patch.object(game_page, 'lookup_game_status', return_value='PENDING'), \
+                patch.object(game_page, '_open_report', side_effect=AssertionError('must not call live routes')):
+            pf = game_page.background_game_snapshot('b1vqz', 'g-pre', 'plg', None, None, prefetch=True)
+            self.assertEqual(pf['kind'], 'pregame')
+            self.assertTrue(pf['unchanged'])
+
+        # Normal pregame builds Minimal Roster snapshot with zero LIVE_ROUTES calls
+        with patch.object(game_page, 'lookup_game_status', return_value='PENDING'), \
+                patch.object(game_page, '_info_dict', return_value=dict(info)), \
+                patch.object(game_page, 'probe_pregame_period_id', return_value=None), \
+                patch.object(Communicator, 'get_fixture_roster_synergy', return_value=roster_resp), \
+                patch.object(game_page.Parser, 'parse_id_tables', return_value={'pa': 'Away One', 'ph': 'Home One'}), \
+                patch.object(game_page, '_open_report', side_effect=AssertionError('must not call live routes')):
+            snap = game_page.background_game_snapshot('b1vqz', 'g-pre', 'plg', None, None)
+            self.assertEqual(snap['kind'], 'pregame')
+            parsed = json.loads(snap['stores']['info'])
+            self.assertTrue(parsed['pregame'])
+            self.assertEqual(len(parsed['roster']['away']['starters']), 1)
+            self.assertEqual(len(parsed['roster']['home']['starters']), 1)
+            self.assertEqual(
+                game_page._reader_interval(2000, False, pregame=True),
+                PREGAME_CADENCE_SECONDS * 1000,
+            )
+
+        # Auth error fails closed to error store
+        with patch.object(game_page, 'lookup_game_status', return_value='PENDING'), \
+                patch.object(game_page, '_info_dict', return_value=dict(info)), \
+                patch.object(game_page, 'probe_pregame_period_id', side_effect=SynergyAuthError('401')):
+            err_snap = game_page.background_game_snapshot('b1vqz', 'g-pre', 'plg', None, None)
+            self.assertEqual(json.loads(err_snap['stores']['info']).get('_ui'), 'error')
+
+        # When summary/live reports periodId >= 1, promotes to IN_PROGRESS live builder
+        seen_statuses = []
+        def _fake_info_store(_n, _gid, _lg, _prev, _info=None):
+            seen_statuses.append((_info or {}).get('status'))
+            return json.dumps(_info or {})
+
+        with patch.object(game_page, 'lookup_game_status', return_value='PENDING'), \
+                patch.object(game_page, '_info_dict', return_value=dict(info)), \
+                patch.object(game_page, 'probe_pregame_period_id', return_value=1), \
+                patch.object(game_page, 'update_bs_store', return_value='{}'), \
+                patch.object(game_page, 'update_pbp_store', return_value='{}'), \
+                patch.object(game_page, 'update_lineup_store', return_value='{}'), \
+                patch.object(game_page, 'update_matchup_store', return_value='{}'), \
+                patch.object(game_page, 'update_rotation_store', return_value='{}'), \
+                patch.object(game_page, 'update_match_info_store', side_effect=_fake_info_store):
+            live_snap = game_page.background_game_snapshot('b1vqz', 'g-pre', 'plg', snap['stores'], None)
+            self.assertEqual(live_snap['kind'], 'live')
+            self.assertEqual(seen_statuses, ['IN_PROGRESS'])
+            self.assertNotIn('pregame', json.loads(live_snap['stores']['info']))
 
 
 class HiddenTabTests(unittest.TestCase):

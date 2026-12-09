@@ -51,8 +51,6 @@ def _shot_chart_court(side):
 def _shot_chart_wrap(hidden=True):
     style = {'display': 'none'} if hidden else {}
     pane = html.Div(id='pane-shot-chart', children=loading_skeleton('chart'))
-    if not os.environ.get('SPLASHBOARD_E2E'):
-        pane = dcc.Loading(custom_spinner=loading_skeleton('chart'), children=pane)
     return html.Div(
         [
             html.Div(id='shot-chart-last-update', children=_last_update_span()),

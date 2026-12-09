@@ -85,15 +85,11 @@ def _rotation_graph_paper():
 def _rotation_wrap(hidden=True):
     style = {'display': 'none'} if hidden else {}
     pane = html.Div(id='pane-rotation', children=loading_skeleton('chart'))
-    if os.environ.get('SPLASHBOARD_E2E'):
-        body = pane
-    else:
-        body = dcc.Loading(custom_spinner=loading_skeleton('chart'), children=pane)
     return html.Div(
         [
             html.Div(id='rotation-last-update', children=_last_update_span()),
             _rotation_controls(),
-            body,
+            pane,
             _rotation_graph_paper(),
         ],
         id='wrap-rotation',

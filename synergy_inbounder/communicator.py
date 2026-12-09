@@ -8,6 +8,7 @@ import urllib.parse
 import requests
 import requests_cache
 
+from inbound.cache.wall_clock import wall_now
 from synergy_inbounder.game_status import normalize_status
 from synergy_inbounder.settings import LOGGER
 from synergy_inbounder.live_budget import BUDGET, SHORT_CACHE_SECONDS, LONG_CACHE_SECONDS, live_route
@@ -30,6 +31,8 @@ TOKEN_EXPIRY_SKEW_SECONDS = 60
 TOKEN_HTTP_TIMEOUT = (5, 15)
 LIVE_HTTP_TIMEOUT = (5, 15)
 OFFICIAL_HTTP_TIMEOUT = (5, 30)
+MAX_DATACORE_LIMIT = 1000
+MAX_DATACORE_PAGES = 25
 _SAFE_FIXTURE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 
 
@@ -70,6 +73,8 @@ requests_cache.install_cache(
         allowable_codes=(200,),
         check_same_thread=False,
         timeout=30.0,
+        wal=True,
+        busy_timeout=5000,
 )
 
 _token_locks_guard = threading.Lock()
@@ -253,7 +258,7 @@ class Communicator:
 
     @staticmethod
     def _token_is_fresh(slot):
-        return bool(slot['bearer']) and time.monotonic() < slot['expires_at']
+        return bool(slot['bearer']) and wall_now() < slot['expires_at']
 
     @staticmethod
     def _current_token(org_id):
@@ -273,9 +278,9 @@ class Communicator:
         except (TypeError, ValueError):
             lifetime = 0.0
         if lifetime > 0:
-            slot['expires_at'] = time.monotonic() + max(1.0, lifetime - TOKEN_EXPIRY_SKEW_SECONDS)
+            slot['expires_at'] = wall_now() + max(1.0, lifetime - TOKEN_EXPIRY_SKEW_SECONDS)
         else:
-            slot['expires_at'] = time.monotonic() + 3600.0
+            slot['expires_at'] = wall_now() + 3600.0
         LOGGER.info('Refreshed Synergy bearer token (generation {g})'.format(g=slot['generation']))
 
     @staticmethod
@@ -327,7 +332,7 @@ class Communicator:
             return response
         if response.status_code == 429:
             header = getattr(response, 'headers', {}) or {}
-            BUDGET.note_429(org_id, header.get('Retry-After'))
+            BUDGET.note_429(org_id, header.get('Retry-After'), route=route)
         return response
 
     @staticmethod
@@ -373,26 +378,89 @@ class Communicator:
         return live_url if live else official_url
 
     @staticmethod
+    def _paged_payload(org_id, url, params=None, limit=MAX_DATACORE_LIMIT, expire_after=None, max_pages=MAX_DATACORE_PAGES):
+        page_limit = min(max(1, int(limit)), MAX_DATACORE_LIMIT)
+        base_params = dict(params or {})
+        next_url = url
+        next_params = dict(base_params, limit=page_limit)
+        first_payload = None
+        rows = []
+        offset = 0
+        pages = 0
+        while pages < max_pages:
+            pages += 1
+            r = Communicator.get_synergy(
+                next_url, params=next_params, organization_id=org_id, expire_after=expire_after,
+            )
+            payload = payload_from_response(r, url=next_url)
+            if first_payload is None:
+                first_payload = payload
+            data = payload.get('data')
+            if not isinstance(data, list):
+                return payload
+            rows.extend(data)
+            links = payload.get('links') if isinstance(payload.get('links'), dict) else {}
+            next_link = links.get('next')
+            if isinstance(next_link, str) and next_link.strip():
+                if not data or pages >= max_pages:
+                    break
+                next_url = urllib.parse.urljoin(next_url, next_link.strip())
+                next_params = None
+                continue
+            meta = payload.get('meta') if isinstance(payload.get('meta'), dict) else {}
+            try:
+                count = int(meta.get('count'))
+            except (TypeError, ValueError):
+                count = None
+            offset += len(data)
+            if not data or len(data) < page_limit:
+                break
+            if count is not None and offset >= count:
+                break
+            if offset > 20000 or pages >= max_pages:
+                break
+            next_url = url
+            next_params = dict(base_params, limit=page_limit, offset=offset)
+        if first_payload is None:
+            return {'data': []}
+        if pages == 1:
+            return first_payload
+        out = dict(first_payload)
+        out['data'] = rows
+        return out
+
+    @staticmethod
     def get_season_game_list(org_id, season_id):
         safe_season = validate_season_id(season_id)
         url = SYNERGY_SEASON_GAME_LIST_URL.format(organizationId=org_id, seasonId=safe_season)
-        params = {'limit': 1000, 'sortBy': 'startTimeUTC'}
-        r = Communicator.get_synergy(url, params=params, organization_id=org_id)
-        return payload_from_response(r, url=url)
+        return Communicator._paged_payload(
+            org_id, url, params={'sortBy': 'startTimeUTC'}, limit=MAX_DATACORE_LIMIT,
+        )
 
     @staticmethod
     def _paged_rows(org_id, url):
         rows = []
         offset = 0
         limit = 300
-        while True:
-            params = {'limit': limit, 'offset': offset}
-            r = Communicator.get_synergy(url, params=params, organization_id=org_id)
-            payload = payload_from_response(r, url=url)
+        next_url = url
+        next_params = {'limit': limit, 'offset': offset}
+        pages = 0
+        while pages < MAX_DATACORE_PAGES:
+            pages += 1
+            r = Communicator.get_synergy(next_url, params=next_params, organization_id=org_id)
+            payload = payload_from_response(r, url=next_url)
             data = payload.get('data') or []
             if not isinstance(data, list):
                 break
             rows.extend(data)
+            links = payload.get('links') if isinstance(payload.get('links'), dict) else {}
+            next_link = links.get('next')
+            if isinstance(next_link, str) and next_link.strip():
+                if not data or pages >= MAX_DATACORE_PAGES:
+                    break
+                next_url = urllib.parse.urljoin(next_url, next_link.strip())
+                next_params = None
+                continue
             meta = payload.get('meta') if isinstance(payload.get('meta'), dict) else {}
             try:
                 count = int(meta.get('count'))
@@ -405,6 +473,8 @@ class Communicator:
                 break
             if offset > 20000:
                 break
+            next_url = url
+            next_params = {'limit': limit, 'offset': offset}
         return rows
 
     @staticmethod
@@ -446,12 +516,10 @@ class Communicator:
         safe_id = validate_fixture_id(game_id)
         url = Communicator._stats_url(SYNERGY_PLAYER_STATS_URL, SYNERGY_PLAYER_STATS_LIVE_URL, live)
         url = url.format(organizationId=org_id, fixtureId=safe_id)
-        params = {'limit': 1000, 'isPlayer': 'true'}
-        r = Communicator.get_synergy(
-            url, params=params, organization_id=org_id,
+        return Communicator._paged_payload(
+            org_id, url, params={'isPlayer': 'true'}, limit=MAX_DATACORE_LIMIT,
             expire_after=fixture_body_expire(fixture_status, live),
         )
-        return payload_from_response(r, url=url)
 
     @staticmethod
     def get_game_player_stats_periods_synergy(org_id, game_id, live=True, fixture_status=None):
@@ -462,26 +530,21 @@ class Communicator:
             live,
         )
         url = url.format(organizationId=org_id, fixtureId=safe_id)
-        params = {'limit': 1000}
-        r = Communicator.get_synergy(
-            url, params=params, organization_id=org_id,
+        return Communicator._paged_payload(
+            org_id, url, limit=MAX_DATACORE_LIMIT,
             expire_after=fixture_body_expire(fixture_status, live),
         )
-        return payload_from_response(r, url=url)
 
     @staticmethod
     def get_game_play_by_play_synergy(org_id, game_id, period_id=None, live=True, fixture_status=None):
         safe_id = validate_fixture_id(game_id)
         url = Communicator._stats_url(SYNERGY_PLAY_BY_PLAY_URL, SYNERGY_PLAY_BY_PLAY_LIVE_URL, live)
         url = url.format(organizationId=org_id, fixtureId=safe_id)
-        params = {'limit': 2000}
-        if period_id:
-            params['periodId'] = period_id
-        r = Communicator.get_synergy(
-            url, params=params, organization_id=org_id,
+        params = {'periodId': period_id} if period_id else {}
+        return Communicator._paged_payload(
+            org_id, url, params=params, limit=MAX_DATACORE_LIMIT,
             expire_after=fixture_body_expire(fixture_status, live),
         )
-        return payload_from_response(r, url=url)
 
     @staticmethod
     def get_fixture_live_summary(org_id, game_id):
@@ -496,30 +559,22 @@ class Communicator:
     def get_fixture_roster_synergy(org_id, game_id, fixture_status=None):
         safe_id = validate_fixture_id(game_id)
         url = SYNERGY_FIXTURE_ROSTER_URL.format(organizationId=org_id, fixtureId=safe_id)
-        params = {'limit': 1000}
-        r = Communicator.get_synergy(
-            url, params=params, organization_id=org_id,
+        return Communicator._paged_payload(
+            org_id, url, limit=MAX_DATACORE_LIMIT,
             expire_after=fixture_body_expire(fixture_status, live=False),
         )
-        return payload_from_response(r, url=url)
 
     @staticmethod
     def get_org_persons_synergy(org_id):
         url = SYNERGY_ORG_PERSONS_URL.format(organizationId=org_id)
-        params = {'limit': 1000}
-        r = Communicator.get_synergy(url, params=params, organization_id=org_id)
-        return payload_from_response(r, url=url)
+        return Communicator._paged_payload(org_id, url, limit=MAX_DATACORE_LIMIT)
 
     @staticmethod
     def get_org_entities_synergy(org_id):
         url = SYNERGY_ORG_ENTITIES_URL.format(organizationId=org_id)
-        params = {'limit': 1000}
-        r = Communicator.get_synergy(url, params=params, organization_id=org_id)
-        return payload_from_response(r, url=url)
+        return Communicator._paged_payload(org_id, url, limit=MAX_DATACORE_LIMIT)
 
     @staticmethod
     def get_org_venues_synergy(org_id):
         url = SYNERGY_ORG_VENUES_URL.format(organizationId=org_id)
-        params = {'limit': 1000}
-        r = Communicator.get_synergy(url, params=params, organization_id=org_id)
-        return payload_from_response(r, url=url)
+        return Communicator._paged_payload(org_id, url, limit=MAX_DATACORE_LIMIT)

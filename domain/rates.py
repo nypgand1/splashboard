@@ -131,6 +131,63 @@ def true_shooting(points, fga, fta):
     return f'{100.0 * float(points) / (2.0 * denom):0.1f}%'
 
 
+def pace_from_possessions(own_poss, opp_poss, duration_sec, reg_minutes, symmetric=True):
+    """Pace normalized to regulation minutes (48 PLG / 40 EASL). None when duration <= 0."""
+    if duration_sec is None or reg_minutes is None:
+        return None
+    try:
+        seconds = float(duration_sec)
+        minutes = float(reg_minutes)
+    except (TypeError, ValueError):
+        return None
+    if seconds <= 0.0 or minutes <= 0.0:
+        return None
+    own = num(own_poss)
+    opp = num(opp_poss)
+    poss = 0.5 * (own + opp) if symmetric else own
+    return minutes * 60.0 * poss / seconds
+
+
+def format_signed_diff(on_text, off_text, kind):
+    """Subtract rounded display values (On - Off) and return (formatted_text, numeric_diff).
+
+    ``kind`` must be one of ``'rate1'``, ``'pct1'``, ``'ratio2'``, ``'prop3'``.
+    Normalizes ``-0.0`` / ``-.000`` to unsigned zero (``0.0`` / ``0.0%`` / ``0.00`` / ``.000``).
+    Returns ``('', None)`` when either input is blank or unparseable.
+    """
+    if on_text in ('', None) or off_text in ('', None):
+        return '', None
+    try:
+        on_val = float(str(on_text).strip().rstrip('%'))
+        off_val = float(str(off_text).strip().rstrip('%'))
+    except (TypeError, ValueError):
+        return '', None
+    if kind == 'rate1':
+        digits, suffix = 1, ''
+    elif kind == 'pct1':
+        digits, suffix = 1, '%'
+    elif kind == 'ratio2':
+        digits, suffix = 2, ''
+    elif kind == 'prop3':
+        digits, suffix = 3, ''
+    else:
+        raise ValueError(f'Unknown diff format kind: {kind!r}')
+    diff = round(on_val - off_val, digits)
+    if diff == 0.0:
+        diff = 0.0
+        if kind == 'prop3':
+            return '.000', 0.0
+        return f'{0.0:.{digits}f}{suffix}', 0.0
+    sign = '+' if diff > 0 else '-'
+    mag = abs(diff)
+    if kind == 'prop3':
+        text = f'{mag:.3f}'
+        if mag < 1.0 and text.startswith('0'):
+            return f'{sign}{text[1:]}', diff
+        return f'{sign}{text}', diff
+    return f'{sign}{mag:.{digits}f}{suffix}', diff
+
+
 def sum_fields(rows, fields):
     summed = {}
     for field in fields:
