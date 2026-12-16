@@ -263,3 +263,41 @@ class SecurityAndAssetHeadersTests(unittest.TestCase):
         without_hsts = TestClient(main_app._SecurityAndAssetHeadersMiddleware(_ok_app, emit_hsts=False))
         res_off = without_hsts.get('/login')
         self.assertIsNone(res_off.headers.get('strict-transport-security'))
+
+    def test_gzip_level_5_and_fingerprinted_suite_immutable_headers(self):
+        import re
+        from starlette.responses import PlainTextResponse
+        from starlette.testclient import TestClient
+        import app as main_app
+
+        gzip_mw = next(
+            mw for mw in main_app.server.user_middleware
+            if getattr(mw.cls, '__name__', '') == 'GZipMiddleware'
+        )
+        self.assertEqual(gzip_mw.kwargs.get('minimum_size'), 1000)
+        self.assertEqual(gzip_mw.kwargs.get('compresslevel'), 5)
+
+        client = TestClient(main_app.server)
+        scripts_html = main_app.app._generate_scripts_html()
+        suite_urls = re.findall(r'src="([^"]*/_dash-component-suites/[^"]+)"', scripts_html)
+        self.assertGreater(len(suite_urls), 0)
+        for url in suite_urls:
+            resp = client.get(url, follow_redirects=False)
+            self.assertEqual(resp.status_code, 200, url)
+            self.assertEqual(
+                resp.headers.get('cache-control'),
+                'public, max-age=31536000, immutable',
+                url,
+            )
+
+        empty_m = client.get('/assets/app.css?m=', follow_redirects=False)
+        self.assertEqual(empty_m.status_code, 200)
+        self.assertNotIn('immutable', empty_m.headers.get('cache-control', ''))
+
+        async def _suite_ok(scope, receive, send):
+            await PlainTextResponse('console.log(1)')(scope, receive, send)
+
+        unfingerprinted_client = TestClient(main_app._SecurityAndAssetHeadersMiddleware(_suite_ok))
+        res_plain = unfingerprinted_client.get('/_dash-component-suites/dash/unversioned.js')
+        self.assertEqual(res_plain.status_code, 200)
+        self.assertNotIn('immutable', res_plain.headers.get('cache-control', ''))

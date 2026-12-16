@@ -28,6 +28,7 @@ PREFETCH_FACTS_BATCH = 4
 SLOW_JOB_WARNING_MS = 15000.0
 
 _LOCK = threading.Lock()
+_WAKE = threading.Event()
 _epoch = 0
 _games = {}
 _seasons = {}
@@ -102,6 +103,7 @@ def note_game(org, game_id, league, now=None):
     with _LOCK:
         _touch_game(org, game_id, league, moment)
     if _autostart:
+        _WAKE.set()
         start()
 
 
@@ -134,6 +136,7 @@ def note_season(org, season_id, view, now=None):
             slot['seen'] = moment
             slot['view'] = dict(view or {})
     if _autostart:
+        _WAKE.set()
         start()
 
 
@@ -144,12 +147,15 @@ def _league_slug(org, league=None):
     return 'easl' if str(org) == str(SYNERGY_EASL_ORGANIZATION_ID) else 'plg'
 
 
-def note_prefetch_games(org, game_ids, league=None):
+def note_prefetch_games(org, game_ids, league=None, defer_seconds=0.0, now=None):
     """Queue P2 Home hotspot finished games for Game Drawer pre-assembly + 4/3/2 lineup warmup."""
     if not org or not game_ids:
         return
     slug = _league_slug(org, league)
-    moment = wall_now()
+    moment = wall_now() if now is None else now
+    delay = max(0.0, float(defer_seconds or 0.0))
+    not_before = (moment + delay) if delay > 0 else None
+    eligible_at = not_before if not_before is not None else moment
     added = False
     with _LOCK:
         for gid in game_ids:
@@ -164,7 +170,8 @@ def note_prefetch_games(org, game_ids, league=None):
                     'league': slug,
                     'phase': 'warmup' if has_snap else 'drawer',
                     'pending': False,
-                    'noted_at': moment,
+                    'not_before': not_before,
+                    'noted_at': eligible_at,
                 }
                 added = True
             else:
@@ -172,13 +179,15 @@ def note_prefetch_games(org, game_ids, league=None):
                 _prefetch_games.move_to_end(key)
                 if slot.get('phase') == 'done' and key not in _game_snaps:
                     slot['phase'] = 'drawer'
-                    slot['noted_at'] = moment
+                    slot['not_before'] = not_before
+                    slot['noted_at'] = eligible_at
                     added = True
     if added and _autostart:
+        _WAKE.set()
         start()
 
 
-def note_prefetch_season(org, season_id, league=None, game_type=None):
+def note_prefetch_season(org, season_id, league=None, game_type=None, defer_seconds=0.0, now=None):
     """Queue P3 cross-page Team Stats incremental warmup for one season."""
     if not org or not season_id:
         return
@@ -186,7 +195,10 @@ def note_prefetch_season(org, season_id, league=None, game_type=None):
     if is_latest_season(org, season_id):
         return
     slug = _league_slug(org, league)
-    moment = wall_now()
+    moment = wall_now() if now is None else now
+    delay = max(0.0, float(defer_seconds or 0.0))
+    not_before = (moment + delay) if delay > 0 else None
+    eligible_at = not_before if not_before is not None else moment
     key = (org, str(season_id))
     with _LOCK:
         slot = _prefetch_seasons.get(key)
@@ -196,7 +208,8 @@ def note_prefetch_season(org, season_id, league=None, game_type=None):
                 'game_type': game_type,
                 'phase': 'bundle',
                 'pending': False,
-                'noted_at': moment,
+                'not_before': not_before,
+                'noted_at': eligible_at,
                 'state': {
                     'league': slug,
                     'game_type': game_type,
@@ -211,11 +224,13 @@ def note_prefetch_season(org, season_id, league=None, game_type=None):
                 state['game_type'] = game_type
                 if slot.get('phase') == 'done':
                     slot['phase'] = 'pbp'
-                    slot['noted_at'] = moment
+                    slot['not_before'] = not_before
+                    slot['noted_at'] = eligible_at
                     state['phase'] = 'pbp'
                 slot['state'] = state
             _prefetch_seasons.move_to_end(key)
     if _autostart:
+        _WAKE.set()
         start()
 
 
@@ -233,12 +248,15 @@ def note_warmup_game(org, game_id, league=None):
                 'league': slug,
                 'phase': 'warmup',
                 'pending': False,
+                'not_before': None,
                 'noted_at': moment,
             }
         elif slot.get('phase') == 'done':
             slot['phase'] = 'warmup'
+            slot['not_before'] = None
             slot['noted_at'] = moment
     if _autostart:
+        _WAKE.set()
         start()
 
 
@@ -397,19 +415,25 @@ def _season_job(now):
     return None
 
 
-def _prefetch_game_job(phase):
+def _prefetch_game_job(phase, now=None):
     for key in reversed(list(_prefetch_games.keys())):
         slot = _prefetch_games.get(key)
         if not slot or slot.get('pending') or slot.get('phase') != phase:
+            continue
+        not_before = slot.get('not_before')
+        if not_before is not None and now is not None and float(now) < float(not_before):
             continue
         return key
     return None
 
 
-def _prefetch_season_job():
+def _prefetch_season_job(now=None):
     for key in reversed(list(_prefetch_seasons.keys())):
         slot = _prefetch_seasons.get(key)
         if not slot or slot.get('pending') or slot.get('phase') == 'done':
+            continue
+        not_before = slot.get('not_before')
+        if not_before is not None and now is not None and float(now) < float(not_before):
             continue
         return key
     return None
@@ -432,13 +456,13 @@ def _pick(now):
         return ('game', official_key)
     if season_key is not None and _season_step is not None:
         return ('season', season_key)
-    pf_drawer = _prefetch_game_job('drawer')
+    pf_drawer = _prefetch_game_job('drawer', now)
     if pf_drawer is not None:
         return ('prefetch_game', pf_drawer)
-    pf_warmup = _prefetch_game_job('warmup')
+    pf_warmup = _prefetch_game_job('warmup', now)
     if pf_warmup is not None:
         return ('prefetch_game', pf_warmup)
-    pf_season = _prefetch_season_job()
+    pf_season = _prefetch_season_job(now)
     if pf_season is not None and _prefetch_season_step is not None:
         return ('prefetch_season', pf_season)
     return None
@@ -669,13 +693,20 @@ def run_once(now=None):
 
 def _loop():
     while True:
+        _WAKE.clear()
+        if not _autostart:
+            _WAKE.wait(timeout=1.0)
+            continue
         worked = None
         try:
             worked = run_once()
         except Exception:
             from synergy_inbounder.logs import unexpected
             unexpected.exception('publisher loop failed')
-        time.sleep(0.4 if worked else 1.0)
+        if worked is None:
+            _WAKE.wait(timeout=1.0)
+        elif worked in ('prefetch_game', 'prefetch_season'):
+            _WAKE.wait(timeout=0.4)
 
 
 def start():

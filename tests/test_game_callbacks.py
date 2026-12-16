@@ -1889,3 +1889,108 @@ class Stage23ObservabilityTests(unittest.TestCase):
         self.assertTrue(any('tipoff local parse failed' in line for line in cm_tip.output))
 
 
+class Stage31RamPaintAndDigestRuleTests(unittest.TestCase):
+    def test_paint_info_is_ram_only_and_guarded_at_all_4_call_sites(self):
+        from inbound.cache.catalog_cache import _id_table_cache, _season_cache, clear_catalog_cache
+        from synergy_inbounder.publisher import reset as reset_pub
+
+        clear_catalog_cache()
+        reset_pub()
+        try:
+            with patch.object(game_page, '_info_dict', side_effect=AssertionError('must never fetch')):
+                # 1. Resolves from peek_game RAM drawer
+                with patch.object(
+                    game_page,
+                    'peek_game',
+                    return_value={
+                        'stores': {
+                            'info': json.dumps({
+                                'home_team': 'Braves',
+                                'away_team': 'Kings',
+                                'home_team_id': 'h1',
+                                'away_team_id': 'a1',
+                                'organization_id': 'b1vqz',
+                            }),
+                        },
+                    },
+                ):
+                    painted = game_page._paint_info({'status': 'FINISHED'}, 'g-ram-1', 'plg')
+                self.assertEqual(painted['home_team'], 'Braves')
+                self.assertEqual(painted['status'], 'FINISHED')
+
+                # 2. Falls back to RAM cached_fixture_match + cached_id_table without network
+                _season_cache[('b1vqz', 's1')] = {
+                    'value': pd.DataFrame([{
+                        'fixtureId': 'g-ram-2',
+                        'startTimeLocal': '2026-04-01T19:00:00',
+                        'startTimeUTC': '2026-04-01T11:00:00Z',
+                        'venueId': 'v1',
+                        'teamIdHome': 'h1',
+                        'teamIdAway': 'a1',
+                        'teamScoreHome': '90',
+                        'teamScoreAway': '80',
+                        'status': 'CONFIRMED',
+                    }]),
+                    'fetched_at': 100.0,
+                }
+                _id_table_cache['b1vqz'] = {
+                    'value': {'h1': 'Braves', 'a1': 'Kings', 'v1': 'Arena'},
+                    'fetched_at': 100.0,
+                }
+                with patch.object(game_page, 'peek_game', return_value=None):
+                    painted2 = game_page._paint_info({}, 'g-ram-2', 'plg')
+                self.assertEqual(painted2['home_team'], 'Braves')
+                self.assertEqual(painted2['away_team'], 'Kings')
+                self.assertEqual(painted2['venue'], 'Arena')
+
+            # All 4 call sites skip _paint_info on waiting/error/empty/inactive
+            waiting = json.dumps({'_ui': 'waiting', 'game_id': 'g1'})
+            err = json.dumps({'_ui': 'error', 'message': 'err'})
+            with patch.object(game_page, 'ctx') as fake_ctx, \
+                    patch.object(game_page, '_paint_info', side_effect=AssertionError('must skip _paint_info')):
+                fake_ctx.triggered_id = 'bs_store'
+                game_page.sync_box_score(waiting, 'all', 'g1', 'tab-bs', '{}', {})
+                game_page.sync_box_score('{}', 'all', 'g1', 'tab-rotation', '{}', {})
+                game_page.update_shot_chart_players(waiting, 'tab-shot-chart', '{}', 'g1', 'plg')
+                game_page.update_shot_chart_players('{}', 'tab-shot-chart', '{}', 'g1', 'plg')
+                game_page.update_shot_chart(err, 'all', 'all', 'all', 'tab-shot-chart', '{}', 'g1', 'plg')
+                game_page.update_pane_lineup('5', 'tab-lineup', waiting, 'g1', False, 'plg', '{}')
+        finally:
+            clear_catalog_cache()
+            reset_pub()
+
+    def test_confirmed_and_cold_finished_digest_skip_rules(self):
+        stores = ('{"box": 1}', '{}', '{}', '{}', '{}', json.dumps({'status': 'CONFIRMED'}))
+        with patch.object(game_page, 'lookup_game_status', return_value='CONFIRMED'), \
+                patch('synergy_inbounder.publisher.note_warmup_game'), \
+                patch.object(game_page, '_official_digest', side_effect=AssertionError('cold CONFIRMED skips digest')), \
+                patch.object(game_page, 'mark_stale', side_effect=AssertionError('cold CONFIRMED skips mark_stale')), \
+                patch.object(game_page, 'forget_finished_report', side_effect=AssertionError('cold CONFIRMED skips forget')), \
+                patch.object(game_page, 'publish_finished_snapshot', return_value=stores) as pub_cold:
+            cold_conf = game_page.background_game_snapshot('b1vqz', 'g-conf', 'plg', None, None)
+            self.assertEqual(pub_cold.call_count, 1)
+            self.assertEqual(cold_conf['kind'], 'official')
+
+        # Warm CONFIRMED short-circuits without digest or publish
+        with patch.object(game_page, 'lookup_game_status', return_value='CONFIRMED'), \
+                patch('synergy_inbounder.publisher.note_warmup_game'), \
+                patch.object(game_page, '_official_digest', side_effect=AssertionError('warm CONFIRMED skips digest')), \
+                patch.object(game_page, 'publish_finished_snapshot', side_effect=AssertionError('warm CONFIRMED skips publish')):
+            warm_conf = game_page.background_game_snapshot('b1vqz', 'g-conf', 'plg', cold_conf['stores'], 'fp-1')
+            self.assertTrue(warm_conf.get('unchanged'))
+
+        # FINISHED -> CONFIRMED transition still verifies official digest
+        prev_fin = {'info': json.dumps({'status': 'FINISHED'})}
+        with patch.object(game_page, 'lookup_game_status', return_value='CONFIRMED'), \
+                patch('synergy_inbounder.publisher.note_warmup_game'), \
+                patch.object(game_page, '_official_digest', return_value='dig-trans') as dig_mock, \
+                patch.object(game_page, 'mark_stale') as stale_mock, \
+                patch.object(game_page, 'forget_finished_report') as forget_mock, \
+                patch.object(game_page, 'publish_finished_snapshot', return_value=stores):
+            trans = game_page.background_game_snapshot('b1vqz', 'g-conf', 'plg', prev_fin, 'old-fp')
+        self.assertEqual(dig_mock.call_count, 1)
+        self.assertEqual(stale_mock.call_count, 1)
+        self.assertEqual(forget_mock.call_count, 1)
+        self.assertEqual(trans['fingerprint'], 'dig-trans')
+
+

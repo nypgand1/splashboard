@@ -290,3 +290,33 @@ class ParseGameBundleTests(unittest.TestCase):
     def test_official_stats_failure_raises(self):
         with self.assertRaises(RuntimeError):
             self._bundle(False, periods='down')
+
+    def test_load_id_tables_uses_flat_run_wave_and_propagates_auth_error(self):
+        from synergy_inbounder import http_wave
+        from synergy_inbounder.communicator import Communicator, SynergyAuthError
+
+        with patch.object(Communicator, 'get_org_persons_synergy', return_value={'data': [{'personId': 'p1', 'nameFullLocal': 'Lin'}]}), \
+                patch.object(Communicator, 'get_org_entities_synergy', return_value={'data': [{'entityId': 't1', 'nameFullLocal': 'Braves'}]}), \
+                patch.object(Communicator, 'get_org_venues_synergy', return_value={'data': [{'venueId': 'v1', 'nameLocal': 'Arena'}]}), \
+                patch('synergy_inbounder.parser.run_wave', wraps=http_wave.run_wave) as wave_spy:
+            out = Parser._load_id_tables('org')
+            self.assertEqual(wave_spy.call_count, 1)
+            self.assertEqual(out, {'p1': 'Lin', 't1': 'Braves', 'v1': 'Arena'})
+
+        with patch.object(Communicator, 'get_org_persons_synergy', side_effect=SynergyAuthError('401')), \
+                patch.object(Communicator, 'get_org_entities_synergy', return_value={'data': []}), \
+                patch.object(Communicator, 'get_org_venues_synergy', return_value={'data': []}):
+            with self.assertRaises(SynergyAuthError):
+                Parser._load_id_tables('org')
+
+        # Inside an active run_wave, nested run_wave runs sequentially without ThreadPoolExecutor
+        with patch.object(Communicator, 'get_org_persons_synergy', return_value={'data': [{'personId': 'p1', 'nameFullLocal': 'Lin'}]}), \
+                patch.object(Communicator, 'get_org_entities_synergy', return_value={'data': []}), \
+                patch.object(Communicator, 'get_org_venues_synergy', return_value={'data': []}), \
+                patch('synergy_inbounder.http_wave.ThreadPoolExecutor', wraps=http_wave.ThreadPoolExecutor) as pool_spy:
+            res = http_wave.run_wave([
+                lambda: Parser._load_id_tables('org'),
+                lambda: {'extra': True},
+            ])
+        self.assertEqual(res, [{'p1': 'Lin'}, {'extra': True}])
+        self.assertEqual(pool_spy.call_count, 1)

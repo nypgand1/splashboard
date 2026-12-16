@@ -79,7 +79,7 @@ fly secrets set \
 fly deploy
 ```
 
-Set secrets before the first deploy. Subsequent `fly deploy` runs preserve existing secrets. On Fly, the `splashboard_auth` 1 GB volume must be mounted at `/data` (storing both `/data/auth.db` and `/data/season_cache.db`), `fly.toml` uses `strategy = "immediate"` (single machine) with `min_machines_running = 0`, `auto_stop_machines = "suspend"`, and `--workers 1`, and FastAPI compresses responses (`GZipMiddleware`, `minimum_size=1000`). See [Authentication](docs/spec.md#authentication).
+Set secrets before the first deploy. Subsequent `fly deploy` runs preserve existing secrets. On Fly, the `splashboard_auth` 1 GB volume must be mounted at `/data` (storing both `/data/auth.db` and `/data/season_cache.db`), `fly.toml` uses `strategy = "immediate"` (single machine) with `min_machines_running = 0`, `auto_stop_machines = "suspend"`, and `--workers 1`, and FastAPI compresses responses (`GZipMiddleware`, `minimum_size=1000`, `compresslevel=5`). See [Authentication](docs/spec.md#authentication).
 
 Dash links each file in `assets/` with `?m=` set to a content hash (`asset_url.py`), not the file mtime. The Paketo buildpack freezes mtimes at 1980-01-01, so an mtime query never changes and a mobile browser would keep previous CSS and JS.
 

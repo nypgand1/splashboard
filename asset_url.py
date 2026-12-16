@@ -8,14 +8,27 @@ import os
 
 _FONT_URL = '/assets/NotoSansTC-Regular.ttf'
 _font_fetch_url = None
+_TOKEN_CACHE = {}
 
 
 def asset_token(path):
+    key = None
+    try:
+        st = os.stat(path)
+        key = (os.fspath(path), st.st_size, st.st_mtime_ns)
+        cached = _TOKEN_CACHE.get(key)
+        if cached is not None:
+            return cached
+    except OSError:
+        pass
     digest = hashlib.sha256()
     with open(path, 'rb') as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b''):
             digest.update(chunk)
-    return digest.hexdigest()[:16]
+    token = digest.hexdigest()[:16]
+    if key is not None:
+        _TOKEN_CACHE[key] = token
+    return token
 
 
 def stamp_asset_urls(resources):

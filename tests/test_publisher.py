@@ -191,12 +191,20 @@ class GameDrawerTests(unittest.TestCase):
         self.addCleanup(lambda: [item.stop() for item in patches])
         with patch.object(game_page, 'lookup_game_status', return_value='FINISHED'), \
                 patch.object(game_page, 'publish_finished_snapshot', side_effect=published):
-            first = game_page.background_game_snapshot('org', 'g1', 'plg', None, None)
+            cold = game_page.background_game_snapshot('org', 'g1', 'plg', None, None)
+            self.assertEqual(calls['publish'], 1)
+            self.assertEqual(calls['fetch'], 0)
+            self.assertIsNone(cold['fingerprint'])
+
+            first = game_page.background_game_snapshot(
+                'org', 'g1', 'plg', cold['stores'], cold['fingerprint'],
+            )
             second = game_page.background_game_snapshot(
                 'org', 'g1', 'plg', first['stores'], first['fingerprint'],
             )
-        self.assertEqual(calls['publish'], 1)
-        self.assertGreater(calls['fetch'], 6)
+        self.assertEqual(calls['publish'], 2)
+        self.assertEqual(calls['fetch'], 12)
+        self.assertTrue(first['fingerprint'])
         self.assertTrue(second.get('unchanged'))
         self.assertEqual(second['fingerprint'], first['fingerprint'])
 
@@ -511,3 +519,36 @@ class UnifiedPrefetchAndEvictionTests(unittest.TestCase):
             self.assertEqual(publisher.run_once(now=200.0), 'game')
         self.assertTrue(any("publisher job failed kind=game key=('org', 'g-fail')" in line for line in err_cm.output))
         self.assertTrue(any("key=('org', 'g-fail')" in line and 'ok=False' in line for line in fail_build_cm.output))
+
+    def test_wake_event_and_deferred_prefetch_not_before(self):
+        with patch.object(publisher._WAKE, 'set') as quiet_spy:
+            publisher.note_game('org', 'g-quiet', 'plg', now=100.0)
+            self.assertEqual(quiet_spy.call_count, 0)
+
+        with patch.object(publisher, '_autostart', True), \
+                patch.object(publisher, 'start'), \
+                patch.object(publisher._WAKE, 'set') as set_spy:
+            publisher.note_game('org', 'g-wake', 'plg', now=100.0)
+            self.assertEqual(set_spy.call_count, 1)
+            publisher.note_prefetch_games('org', ['g-pf'], league='plg', defer_seconds=2.0, now=100.0)
+            self.assertEqual(set_spy.call_count, 2)
+            publisher.note_warmup_game('org', 'g-warm', league='plg')
+            self.assertEqual(set_spy.call_count, 3)
+
+        publisher.reset()
+        publisher._WAKE.clear()
+        publisher.register_game_builder(lambda *_a, **_k: {
+            'stores': {'bs': '{"ok": 1}', 'info': '{"status": "CONFIRMED"}'},
+            'fingerprint': None,
+            'kind': 'official',
+        })
+        seen_pf = []
+        publisher.register_prefetch_season_step(lambda org, sid, state: seen_pf.append((org, sid)) or {'phase': 'done'})
+        publisher.note_prefetch_games('org', ['g-def'], league='plg', defer_seconds=2.0, now=100.0)
+        publisher.note_prefetch_season('org', 'hist-s1', league='plg', defer_seconds=2.0, now=100.0)
+
+        self.assertIsNone(publisher.run_once(now=101.0))
+        self.assertEqual(publisher.run_once(now=102.0), 'prefetch_game')
+        self.assertEqual(publisher.run_once(now=102.0), 'prefetch_game')
+        self.assertEqual(publisher.run_once(now=102.0), 'prefetch_season')
+        self.assertEqual(seen_pf, [('org', 'hist-s1')])

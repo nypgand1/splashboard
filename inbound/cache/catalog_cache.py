@@ -140,6 +140,14 @@ def cached_fixture_match(organization_id, game_id):
     return None, None
 
 
+def cached_id_table(org_id):
+    with _meta_lock:
+        entry = _id_table_cache.get(org_id)
+        if isinstance(entry, dict) and isinstance(entry.get('value'), dict):
+            return entry['value']
+        return None
+
+
 def clear_catalog_cache():
     with _meta_lock:
         _season_cache.clear()

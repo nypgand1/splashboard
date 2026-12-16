@@ -19,11 +19,18 @@ def _make_worker_session(pool_size):
     return session
 
 
+def in_wave():
+    """True inside a worker invocation already holding a per-wave Session."""
+    return getattr(_wave_local, 'session', None) is not None
+
+
 def run_wave(calls):
     """Run callables concurrently using one isolated ``requests.Session`` per worker thread."""
     jobs = list(calls or [])
     if not jobs:
         return []
+    if in_wave():
+        return [call() for call in jobs]
     size = len(jobs)
     workers = min(size, MAX_WAVE_WORKERS)
     thread_sessions = threading.local()

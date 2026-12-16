@@ -384,13 +384,18 @@ class Parser:
 
     @staticmethod
     def _load_id_tables(org_id):
-        persons_json_list = Communicator.get_org_persons_synergy(org_id)['data']
+        persons_payload, entities_payload, venues_payload = run_wave([
+            lambda: Communicator.get_org_persons_synergy(org_id),
+            lambda: Communicator.get_org_entities_synergy(org_id),
+            lambda: Communicator.get_org_venues_synergy(org_id),
+        ])
+        persons_json_list = persons_payload['data']
         id_table = {p['personId']: p['nameFullLocal'] for p in persons_json_list}
 
-        entities_json_list = Communicator.get_org_entities_synergy(org_id)['data']
+        entities_json_list = entities_payload['data']
         id_table.update({t['entityId']: t['nameFullLocal'] for t in entities_json_list})
 
-        venues_json_list = Communicator.get_org_venues_synergy(org_id)['data']
+        venues_json_list = venues_payload['data']
         id_table.update({t['venueId']: t['nameLocal'] for t in venues_json_list})
-        
+
         return id_table

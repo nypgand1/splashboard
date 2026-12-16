@@ -2081,7 +2081,7 @@ def team_stats_payload(
     }
     if view_reason not in ('chip', 'slice') and not latest:
         from synergy_inbounder.publisher import note_prefetch_season
-        note_prefetch_season(org_id, selected_season, league=key, game_type=built['game_type'])
+        note_prefetch_season(org_id, selected_season, league=key, game_type=built['game_type'], defer_seconds=2.0)
     return payload
 
 

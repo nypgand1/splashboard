@@ -374,6 +374,31 @@ class HomeTeamFilterTests(unittest.TestCase):
                 home_page.load_home_game_list(0, None, None)
         self.assertTrue(any('season_ms=0 id_table_ms=0' in msg and 'rows=1' in msg for msg in cm2.output))
 
+    def test_df_data_uses_wave_when_id_table_cold_and_defers_prefetch(self):
+        from synergy_inbounder import http_wave
+
+        row_df = pd.DataFrame([{
+            'startTimeLocal': '2026-05-01T18:45:00',
+            'startTimeUTC': '2026-05-01T10:45:00Z',
+            'fixtureId': 'g-1',
+            'fixtureType': 'REGULAR',
+            'venueId': 'v1',
+            'status': 'CONFIRMED',
+            'teamIdHome': 'h1',
+            'teamScoreHome': 90,
+            'teamIdAway': 'a1',
+            'teamScoreAway': 80,
+        }])
+        with patch.object(home_page, 'cached_id_table', return_value=None), \
+                patch.object(home_page, 'run_wave', wraps=http_wave.run_wave) as wave_spy, \
+                patch.object(home_page.Parser, 'parse_season_game_list_df', return_value=row_df), \
+                patch.object(home_page.Parser, 'parse_id_tables', return_value={'h1': 'Braves', 'a1': 'Kings'}), \
+                patch('synergy_inbounder.runtime_cache.prefetch_latest_games') as prefetch_mock:
+            out = home_page.df_data(prefetch=True)
+        self.assertEqual(wave_spy.call_count, 1)
+        self.assertEqual(prefetch_mock.call_args.kwargs.get('defer_seconds'), 2.0)
+        self.assertEqual(set(out.attrs['timings'].keys()), {'season_ms', 'id_table_ms'})
+
 
 def _by_class(node, class_name):
     found = []

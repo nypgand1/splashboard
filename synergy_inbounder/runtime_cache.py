@@ -16,7 +16,9 @@ from inbound.cache.catalog_cache import (
     _meta_lock,
     _season_cache,
     _season_inflight,
+    cached_fixture_match,
     cached_fixture_match as _cached_fixture_match,
+    cached_id_table,
     clear_catalog_cache,
     get_cached_id_table,
     get_cached_season_df,
@@ -483,7 +485,7 @@ def latest_finished_fixture_ids(season_df, max_games=2, team=None, game_type=Non
 
 def prefetch_latest_games(
     season_df, max_games=2, organization_id=None, team=None, game_type=None,
-    season_id=None, league=None,
+    season_id=None, league=None, defer_seconds=0.0,
 ):
     """Queue P2 Home hotspot finished reports and P3 season warmup on the unified publisher."""
     from synergy_inbounder.frame_store import pin_home
@@ -495,9 +497,9 @@ def prefetch_latest_games(
     )
     if target_ids:
         pin_home(org, target_ids)
-        note_prefetch_games(org, target_ids, league=league)
+        note_prefetch_games(org, target_ids, league=league, defer_seconds=defer_seconds)
     if season_id and not is_latest_season(org, season_id):
-        note_prefetch_season(org, season_id, league=league, game_type=game_type)
+        note_prefetch_season(org, season_id, league=league, game_type=game_type, defer_seconds=defer_seconds)
 
 
 def clear_runtime_caches():

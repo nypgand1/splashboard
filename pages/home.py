@@ -19,7 +19,9 @@ from dash.development.base_component import Component
 import dash_mantine_components as dmc
 import pandas as pd
 
+from inbound.cache.catalog_cache import cached_id_table
 from synergy_inbounder.communicator import SynergyAuthError
+from synergy_inbounder.http_wave import run_wave
 from synergy_inbounder.logs import auth as log_auth
 from synergy_inbounder.logs import data as log_data
 from synergy_inbounder.logs import season as log_season
@@ -1149,12 +1151,25 @@ def df_data(prefetch=True, league=LEAGUE_PLG, season_id=None):
     org = _organization_for_home_league(league)
     default_season = EASL_SEASON_ID if league == LEAGUE_EASL else SYNERGY_SEASON_ID
     resolved_season = season_id or default_season
-    t_season = time.monotonic()
-    game_list_df = Parser.parse_season_game_list_df(org, resolved_season)
-    season_ms = (time.monotonic() - t_season) * 1000.0
-    t_id = time.monotonic()
-    id_table = Parser.parse_id_tables(org)
-    id_table_ms = (time.monotonic() - t_id) * 1000.0
+    timings = {'season_ms': 0.0, 'id_table_ms': 0.0}
+
+    def _fetch_season():
+        t0 = time.monotonic()
+        res = Parser.parse_season_game_list_df(org, resolved_season)
+        timings['season_ms'] = (time.monotonic() - t0) * 1000.0
+        return res
+
+    def _fetch_ids():
+        t0 = time.monotonic()
+        res = Parser.parse_id_tables(org)
+        timings['id_table_ms'] = (time.monotonic() - t0) * 1000.0
+        return res
+
+    if cached_id_table(org) is None:
+        game_list_df, id_table = run_wave([_fetch_season, _fetch_ids])
+    else:
+        game_list_df = _fetch_season()
+        id_table = _fetch_ids()
 
     if prefetch:
         try:
@@ -1165,6 +1180,7 @@ def df_data(prefetch=True, league=LEAGUE_PLG, season_id=None):
                 organization_id=org,
                 season_id=resolved_season,
                 league=league,
+                defer_seconds=2.0,
             )
         except Exception:
             log_unexpected.exception('home prefetch failed to start')
@@ -1180,8 +1196,5 @@ def df_data(prefetch=True, league=LEAGUE_PLG, season_id=None):
         df['Away Team'] = df['teamIdAway'].map(lambda v: display_name(id_table, v))
         out = _decorate_schedule(df)
     if isinstance(out, pd.DataFrame):
-        out.attrs['timings'] = {
-            'season_ms': season_ms,
-            'id_table_ms': id_table_ms,
-        }
+        out.attrs['timings'] = timings
     return out
