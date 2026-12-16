@@ -286,10 +286,16 @@ class PregameRosterViewTests(unittest.TestCase):
 
 class HiddenTabTests(unittest.TestCase):
     def test_hidden_tabs_do_not_rebuild(self):
-        self.assertEqual(
-            game_page.update_pane_bs('{}', 'tab-lineup'),
-            (no_update, no_update),
+        self.assertFalse(hasattr(game_page, 'update_pane_bs'))
+        tree = game_page.layout('g1', 'plg')
+        ids = {getattr(node, 'id', None) for node in _walk(tree)}
+        self.assertNotIn('dummy-grid', ids)
+        self.assertIn('game-drawer-hashes', ids)
+        interval_node = next(
+            node for node in _walk(tree)
+            if getattr(node, 'id', None) == 'interval-component'
         )
+        self.assertEqual(interval_node.interval, 400)
         self.assertIs(game_page.update_pane_rotation('{}', 'tab-bs'), no_update)
         self.assertEqual(
             game_page.update_rotation_graph('{}', {}, 'tab-bs'),
@@ -540,18 +546,27 @@ class LiveRefreshWiringTests(unittest.TestCase):
 
         playhead = specs('rotation_view_store.data')
         self.assertEqual(len(playhead), 1)
-        self.assertIn(('match_info_store', 'data'), _dep_pairs(playhead[0]['inputs']))
+        self.assertIn(('tabs', 'value'), _dep_pairs(playhead[0]['inputs']))
+        self.assertNotIn(('match_info_store', 'data'), _dep_pairs(playhead[0]['inputs']))
+        self.assertIn(('match_info_store', 'data'), _dep_pairs(playhead[0]['state']))
+        self.assertTrue(playhead[0].get('prevent_initial_call'))
         playhead_ids = {item['id'] for item in playhead[0]['inputs']}
         self.assertNotIn('rotation-period', playhead_ids)
         self.assertNotIn('rotation-graph', playhead_ids)
 
         chip = specs('rotation-live.style')
         self.assertEqual(len(chip), 1)
-        self.assertIn(('match_info_store', 'data'), _dep_pairs(chip[0]['inputs']))
+        self.assertIn(('tabs', 'value'), _dep_pairs(chip[0]['inputs']))
+        self.assertNotIn(('match_info_store', 'data'), _dep_pairs(chip[0]['inputs']))
+        self.assertIn(('match_info_store', 'data'), _dep_pairs(chip[0]['state']))
+        self.assertTrue(chip[0].get('prevent_initial_call'))
 
         matchup = specs('matchup-team.data')
         self.assertEqual(len(matchup), 1)
-        self.assertIn(('match_info_store', 'data'), _dep_pairs(matchup[0]['inputs']))
+        self.assertIn(('tabs', 'value'), _dep_pairs(matchup[0]['inputs']))
+        self.assertNotIn(('match_info_store', 'data'), _dep_pairs(matchup[0]['inputs']))
+        self.assertIn(('match_info_store', 'data'), _dep_pairs(matchup[0]['state']))
+        self.assertTrue(matchup[0].get('prevent_initial_call'))
 
 
 class RotationViewTests(unittest.TestCase):
@@ -840,17 +855,44 @@ class RotationViewTests(unittest.TestCase):
         self.assertEqual(view['t'], 80.0)
 
     def test_live_chip_hidden_when_finished(self):
+        self.assertEqual(
+            game_page.update_rotation_live_chip('{}', {'follow_live': True}, 'tab-bs', json.dumps({'status': 'IN_PROGRESS'})),
+            (no_update, no_update),
+        )
         style, variant = game_page.update_rotation_live_chip(
-            json.dumps({'status': 'FINISHED'}),
+            '{}',
             {'follow_live': True},
+            'tab-rotation',
+            json.dumps({'status': 'FINISHED'}),
         )
         self.assertEqual(style.get('display'), 'none')
         style_live, variant_live = game_page.update_rotation_live_chip(
-            json.dumps({'status': 'IN_PROGRESS'}),
+            '{}',
             {'follow_live': True},
+            'tab-rotation',
+            json.dumps({'status': 'IN_PROGRESS'}),
         )
         self.assertNotEqual(style_live.get('display'), 'none')
         self.assertEqual(variant_live, 'filled')
+
+        tab_store = json.dumps({
+            'periods': [{'id': 1, 'start': 0.0, 'end': 120.0}],
+            'margin': [{'t': 80.0, 'desc': 'Lin 3PT'}],
+            'teams': [],
+        })
+        live_view = game_page.apply_rotation_view_event(
+            'tabs', False, [], None, tab_store, 'g1', None, {'status': 'IN_PROGRESS'},
+        )
+        self.assertTrue(live_view['saw_live'])
+        self.assertEqual(live_view['t'], 80.0)
+        done_view = game_page.apply_rotation_view_event(
+            'tabs', False, [], None, tab_store, 'g1',
+            {'follow_live': True, 'saw_live': True, 't': 80.0},
+            {'status': 'FINISHED'},
+        )
+        self.assertTrue(done_view['finished_reset'])
+        self.assertFalse(done_view['follow_live'])
+        self.assertIsNone(done_view['t'])
 
 
 def _split(frame):
@@ -1057,10 +1099,6 @@ class BoxScorePeriodUiTests(unittest.TestCase):
         self.assertLess(
             shell_texts.index('ADVANCED'),
             shell_texts.index('PAINT / 2ND CHANCE / FASTBREAK / OFF TO / BENCH'),
-        )
-        self.assertEqual(
-            game_page.update_pane_bs(json.dumps(self._payload()), 'tab-bs', '1'),
-            (no_update, no_update),
         )
 
     def test_period_change_keeps_score_shell_and_swaps_slice_numbers(self):
@@ -1696,12 +1734,20 @@ class DuplicateOutputKeyTests(unittest.TestCase):
                 ('interval-component', 'n_intervals'),
                 ('game_id', 'children'),
                 ('game_league', 'children'),
+                ('tabs', 'value'),
             ],
         )
+        outputs = {
+            part.split('.')[0]
+            for part in str(readers[0]['output']).strip('.').split('...')
+            if part
+        }
+        self.assertIn('game-drawer-hashes', outputs)
         state = {(item['id'], item['property']) for item in readers[0]['state']}
-        self.assertIn(('bs_store', 'data'), state)
-        self.assertIn(('match_info_store', 'data'), state)
+        self.assertIn(('game-drawer-hashes', 'data'), state)
         self.assertIn(('interval-component', 'interval'), state)
+        self.assertNotIn(('bs_store', 'data'), state)
+        self.assertNotIn(('match_info_store', 'data'), state)
         self.assertNotIn('finished-snapshot-sentinel', {item['id'] for item in readers[0]['inputs']})
 
     def test_game_layout_has_no_sentinel_store(self):
@@ -1992,5 +2038,50 @@ class Stage31RamPaintAndDigestRuleTests(unittest.TestCase):
         self.assertEqual(stale_mock.call_count, 1)
         self.assertEqual(forget_mock.call_count, 1)
         self.assertEqual(trans['fingerprint'], 'dig-trans')
+
+
+class Stage32ReportFallbackAndPreventInitialTests(unittest.TestCase):
+    def test_update_pane_report_reads_peek_game_when_stores_missing_and_hidden_callbacks_prevent_initial(self):
+        from dash._callback import GLOBAL_CALLBACK_LIST
+
+        done = json.dumps({'status': 'CONFIRMED', 'organization_id': 'b1vqz'})
+        snap = {'stores': {'bs': '{"box": 1}', 'lineup': '{"5": {}}'}}
+        with patch.object(game_page, '_viewer_role', return_value='admin'), \
+                patch.object(game_page, 'peek_game', return_value=snap) as peek_mock, \
+                patch.object(game_page, 'render_report_children', return_value=['report-ui']) as render_mock:
+            out = game_page.update_pane_report('tab-report', '', None, None, done, 'g1', 'plg')
+        self.assertEqual(out, ['report-ui'])
+        peek_mock.assert_called_once_with('b1vqz', 'g1')
+        render_mock.assert_called_once_with('{"box": 1}', '{"5": {}}', done, game_id='g1')
+
+        expected_prevented = {
+            'game-info-banner-wrap.children',
+            'interval-component.disabled',
+            'wrap-pregame.children',
+            'report-tab.style',
+            'pane-rotation.children',
+            'shot-chart-period.data',
+            'shot-chart-player-away.data',
+            'pane-shot-chart.children',
+            'rotation-graph.figure',
+            'rotation_view_store.data',
+            'rotation-live.style',
+            'rotation-last-update.children',
+            'lineup-last-update.children',
+            'matchup-team.data',
+            'matchup-last-update.children',
+            'matchup-grid.rowData',
+            'shot-chart-last-update.children',
+            'pane-pbp.children',
+            'pane-lineup.children',
+            'pane-report.children',
+        }
+        for frag in expected_prevented:
+            specs = [item for item in GLOBAL_CALLBACK_LIST if frag in item['output']]
+            self.assertEqual(len(specs), 1, frag)
+            self.assertTrue(specs[0].get('prevent_initial_call'), frag)
+        box_specs = [item for item in GLOBAL_CALLBACK_LIST if 'bs-score-scroll.children' in item['output']]
+        self.assertEqual(len(box_specs), 1)
+        self.assertTrue(box_specs[0].get('prevent_initial_call'))
 
 

@@ -518,10 +518,6 @@ class PaneRenderGateTests(unittest.TestCase):
         import app  # noqa: F401
         from dash import no_update
         from pages import game as game_page
-        self.assertEqual(
-            game_page.update_pane_bs('{}', 'tab-lineup'),
-            (no_update, no_update),
-        )
         self.assertIs(game_page.update_pane_rotation('{}', 'tab-bs'), no_update)
         self.assertIs(game_page.update_pane_pbp('{}', 'tab-bs'), no_update)
         self.assertIs(game_page.update_pane_lineup(5, 'tab-bs', '{}', None), no_update)

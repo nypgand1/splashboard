@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -7,7 +8,6 @@ import time
 
 from dash import ALL, ctx, dcc, html, Input, Output, State, callback, register_page, clientside_callback, no_update
 import dash_mantine_components as dmc
-import dash_ag_grid as dag
 import pandas as pd
 
 from auth.config import load_config
@@ -33,6 +33,7 @@ from synergy_inbounder.frame_store import mark_stale
 from synergy_inbounder.publisher import (
     PREGAME_CADENCE_SECONDS,
     READER_WAIT_MS,
+    READER_WAIT_STEPS_MS,
     game_pending,
     note_game,
     peek_game,
@@ -291,7 +292,7 @@ def layout(game_id=None, league='plg'):
         # Background Stores & Intervals
         dcc.Interval(
             id='interval-component',
-            interval=READER_WAIT_MS,
+            interval=READER_WAIT_STEPS_MS[0],
             n_intervals=0
         ),
         dcc.Store(id='bs_store'),
@@ -314,9 +315,7 @@ def layout(game_id=None, league='plg'):
         }),
         dcc.Store(id='match_info_store'),
         dcc.Store(id='report-pane-ready', data=''),
-        
-        # Dummy grid to force Dash to load AG Grid JS/CSS resources on initial load
-        html.Div(dag.AgGrid(id="dummy-grid", rowData=[], columnDefs=[]), style={'display': 'none'})
+        dcc.Store(id='game-drawer-hashes', data={}),
     ])
 
 
@@ -812,6 +811,7 @@ def update_match_info_store(n, game_id, league='plg', previous=None, *, _info=No
 @callback(
     Output('game-info-banner-wrap', 'children'),
     Input('match_info_store', 'data'),
+    prevent_initial_call=True,
 )
 def render_game_info_banner(match_info_store):
     info = safe_loads(match_info_store)
@@ -832,6 +832,7 @@ def render_game_info_banner(match_info_store):
 @callback(
     Output('interval-component', 'disabled'),
     Input('match_info_store', 'data'),
+    prevent_initial_call=True,
 )
 def set_interval_disabled(match_info_store):
     """Keep polling on for live-play and unconfirmed FINISHED; stop on CONFIRMED/unplayed/void."""
@@ -849,6 +850,7 @@ def set_interval_disabled(match_info_store):
 @callback(
     Output('wrap-pregame', 'children'),
     Input('match_info_store', 'data'),
+    prevent_initial_call=True,
 )
 def render_pregame_pane(match_info_store):
     info = safe_loads(match_info_store)
@@ -923,6 +925,7 @@ def _report_allowed(match_info_store):
     Output('tabs', 'value'),
     Input('match_info_store', 'data'),
     State('tabs', 'value'),
+    prevent_initial_call=True,
 )
 def toggle_report_tab(match_info_store, active_tab):
     info = safe_loads(match_info_store)
@@ -1150,8 +1153,6 @@ _GAME_STORE_KEYS = ('bs', 'pbp', 'lineup', 'matchup', 'rotation', 'info')
 
 def _official_digest(org, game_id, status):
     """Hash the official bodies. The fetch is the refresh; the hash only gates the rebuild."""
-    import hashlib
-
     from synergy_inbounder.communicator import Communicator, force_body_refresh
     from synergy_inbounder.http_wave import run_wave
     from synergy_inbounder.live_budget import SHORT_CACHE_SECONDS
@@ -1242,8 +1243,6 @@ def _pregame_summary_probe_allowed(status, info, org, now_utc=None):
 
 
 def _build_pregame_snapshot(org, game_id, status, shared_info):
-    import hashlib
-
     from synergy_inbounder.communicator import Communicator
 
     info = dict(shared_info) if isinstance(shared_info, dict) else {
@@ -1470,9 +1469,28 @@ def background_game_snapshot(org, game_id, league, previous, fingerprint, prefet
         _BUILD_TIMINGS.active = False
 
 
-def _reader_interval(current, pending, pregame=False):
+_TAB_STORE_KEYS = {
+    'tab-bs': ('bs',),
+    'tab-rotation': ('rotation',),
+    'tab-shot-chart': ('pbp',),
+    'tab-pbp': ('pbp',),
+    'tab-lineup': ('lineup',),
+    'tab-matchups': ('matchup',),
+    'tab-report': ('bs', 'lineup'),
+}
+
+
+def _store_hash(value):
+    return hashlib.sha1(str(value).encode('utf-8')).hexdigest()[:16]
+
+
+def _reader_interval(current, pending, pregame=False, n_intervals=0, reset=False):
     if pending:
-        want = READER_WAIT_MS
+        if reset or not n_intervals or current not in READER_WAIT_STEPS_MS:
+            want = READER_WAIT_STEPS_MS[0]
+        else:
+            idx = READER_WAIT_STEPS_MS.index(current)
+            want = READER_WAIT_STEPS_MS[min(idx + 1, len(READER_WAIT_STEPS_MS) - 1)]
     elif pregame:
         want = PREGAME_CADENCE_SECONDS * 1000
     else:
@@ -1490,69 +1508,99 @@ def _reader_interval(current, pending, pregame=False):
     Output('rotation_store', 'data'),
     Output('match_info_store', 'data'),
     Output('interval-component', 'interval'),
+    Output('game-drawer-hashes', 'data'),
     Input('interval-component', 'n_intervals'),
     Input('game_id', 'children'),
     Input('game_league', 'children'),
-    State('bs_store', 'data'),
-    State('pbp_store', 'data'),
-    State('lineup_store', 'data'),
-    State('matchup_store', 'data'),
-    State('rotation_store', 'data'),
-    State('match_info_store', 'data'),
+    Input('tabs', 'value'),
+    State('game-drawer-hashes', 'data'),
     State('interval-component', 'interval'),
     prevent_initial_call=False,
 )
-def read_game_drawer(n, game_id, league, bs, pbp, lineup, matchup, rotation, info, interval):
-    """Note the watch and copy the drawer. This callback does not call Synergy."""
+def read_game_drawer(
+    n,
+    game_id,
+    league,
+    active_tab='tab-bs',
+    drawer_hashes=None,
+    interval=READER_WAIT_STEPS_MS[0],
+):
+    """Note the watch and copy only active-tab + info stores. Never calls Synergy."""
     hold = (no_update, no_update, no_update, no_update, no_update, no_update)
     if not game_id:
-        return hold + (no_update,)
+        return hold + (no_update, no_update)
+    triggered = _triggered_id()
+    game_changed = triggered in ('game_id', 'game_league')
+    tab_trigger = triggered == 'tabs'
+    game_key = f'{league or ""}:{game_id or ""}'
+    prev_hashes = dict(drawer_hashes) if isinstance(drawer_hashes, dict) else {}
+    if game_changed or (prev_hashes.get('_game') and prev_hashes.get('_game') != game_key):
+        hashes = {'_game': game_key}
+    else:
+        hashes = dict(prev_hashes)
+
     org = _organization(league)
     if org is None or not is_valid_fixture_id(game_id):
         err = _error_store(game_id=game_id)
-        vals = (bs, pbp, lineup, matchup, rotation, info)
-        out = tuple(no_update if cur == err else err for cur in vals)
-        return out + (_reader_interval(interval, False),)
+        err_hash = _store_hash(err)
+        out = []
+        for key in _GAME_STORE_KEYS:
+            if hashes.get(key) == err_hash:
+                out.append(no_update)
+            else:
+                out.append(err)
+                hashes[key] = err_hash
+                hashes['_game'] = game_key
+        interval_out = no_update if tab_trigger else _reader_interval(
+            interval, False, n_intervals=n, reset=game_changed,
+        )
+        hashes_out = hashes if hashes != prev_hashes else no_update
+        return tuple(out) + (interval_out, hashes_out)
+
     note_game(org, game_id, league)
     snap = peek_game(org, game_id)
     pending = game_pending(org, game_id)
     snap_info = safe_loads((snap.get('stores') or {}).get('info')) if snap is not None else {}
     is_pregame = bool(snap is not None and (snap.get('kind') == 'pregame' or snap_info.get('pregame')))
-    interval_out = _reader_interval(interval, pending or snap is None, pregame=is_pregame)
+    interval_out = no_update if tab_trigger else _reader_interval(
+        interval, pending or snap is None, pregame=is_pregame, n_intervals=n, reset=game_changed,
+    )
     if snap is None:
-        return hold + (interval_out,)
+        hashes_out = hashes if hashes != prev_hashes else no_update
+        return hold + (interval_out, hashes_out)
+
     stores = snap.get('stores') or {}
-    current = {
-        'bs': bs,
-        'pbp': pbp,
-        'lineup': lineup,
-        'matchup': matchup,
-        'rotation': rotation,
-        'info': info,
-    }
+    tab_key = active_tab or 'tab-bs'
+    emit_keys = {'info'} | set(_TAB_STORE_KEYS.get(tab_key, ('bs',)))
+    new_status = snap_info.get('status')
+    prev_status = hashes.get('_status')
+    status_changed = bool(new_status and prev_status is not None and new_status != prev_status)
 
-    def _cell(key):
+    out = []
+    for key in _GAME_STORE_KEYS:
+        if key not in emit_keys:
+            out.append(no_update)
+            continue
         value = stores.get(key)
-        if value is None or value == current.get(key):
-            return no_update
-        return value
+        if value is None:
+            out.append(no_update)
+            continue
+        digest = _store_hash(value)
+        force_rotation = (key == 'rotation' and tab_key == 'tab-rotation' and status_changed)
+        if not force_rotation and hashes.get(key) == digest:
+            out.append(no_update)
+            continue
+        out.append(value)
+        hashes[key] = digest
+        hashes['_game'] = game_key
 
-    return tuple(_cell(key) for key in _GAME_STORE_KEYS) + (interval_out,)
+    if new_status:
+        hashes['_status'] = new_status
+    hashes_out = hashes if hashes != prev_hashes else no_update
+    return tuple(out) + (interval_out, hashes_out)
 
 
 register_game_builder(background_game_snapshot)
-
-
-@callback(
-    Output('bs-matrix', 'children'),
-    Output('bs-detail', 'children'),
-    Input('bs_store', 'data'),
-    Input('tabs', 'value'),
-    Input('bs-period', 'data'),
-)
-def update_pane_bs(bs_store, active_tab, period='all'):
-    # The shell is mounted in the layout. sync_box_score patches the hosts.
-    return no_update, no_update
 
 
 @callback(
@@ -1589,6 +1637,7 @@ def update_pane_bs(bs_store, active_tab, period='all'):
     State('match_info_store', 'data'),
     State('bs-player-columns', 'data'),
     State('game_league', 'children'),
+    prevent_initial_call=True,
 )
 def sync_box_score(bs_store, period, game_id, active_tab, match_info, column_state, league='plg'):
     bs_meta = safe_loads(bs_store)
@@ -1644,6 +1693,7 @@ def update_bs_period(control_value, game_id):
     Input('rotation_store', 'data'),
     Input('tabs', 'value'),
     State('match_info_store', 'data'),
+    prevent_initial_call=True,
 )
 def update_pane_rotation(rotation_store, active_tab, match_info_store=None):
     if active_tab != 'tab-rotation':
@@ -1656,6 +1706,7 @@ def update_pane_rotation(rotation_store, active_tab, match_info_store=None):
     Output('shot-chart-period-bar', 'style'),
     Input('pbp_store', 'data'),
     Input('tabs', 'value'),
+    prevent_initial_call=True,
 )
 def update_shot_chart_period_options(pbp_store, active_tab='tab-shot-chart'):
     if active_tab != 'tab-shot-chart':
@@ -1671,6 +1722,7 @@ def update_shot_chart_period_options(pbp_store, active_tab='tab-shot-chart'):
     State('match_info_store', 'data'),
     State('game_id', 'children'),
     State('game_league', 'children'),
+    prevent_initial_call=True,
 )
 def update_shot_chart_players(pbp_store, active_tab, match_info_store=None, game_id=None, league='plg'):
     if active_tab != 'tab-shot-chart':
@@ -1717,6 +1769,7 @@ def reset_shot_chart_filters(game_id, period, away_player, home_player):
     State('match_info_store', 'data'),
     State('game_id', 'children'),
     State('game_league', 'children'),
+    prevent_initial_call=True,
 )
 def update_shot_chart(
     pbp_store, period, away_player, home_player, active_tab,
@@ -1751,6 +1804,7 @@ def update_shot_chart(
     Input('rotation_view_store', 'data'),
     Input('tabs', 'value'),
     State('match_info_store', 'data'),
+    prevent_initial_call=True,
 )
 def update_rotation_graph(rotation_store, view_store, active_tab, match_info_store=None):
     if active_tab != 'tab-rotation':
@@ -1783,9 +1837,10 @@ def update_rotation_graph(rotation_store, view_store, active_tab, match_info_sto
     Input('rotation-live', 'n_clicks'),
     Input('rotation-click-t', 'data'),
     Input('rotation_store', 'data'),
+    Input('tabs', 'value'),
     Input('game_id', 'children'),
     State('rotation_view_store', 'data'),
-    Input('match_info_store', 'data'),
+    State('match_info_store', 'data'),
     prevent_initial_call=True,
 )
 def update_rotation_view(
@@ -1794,11 +1849,14 @@ def update_rotation_view(
     live_clicks,
     click_t,
     rotation_store,
+    active_tab,
     game_id,
     view_store,
     match_info_store,
 ):
-    triggered_id = ctx.triggered_id
+    triggered_id = _triggered_id()
+    if active_tab != 'tab-rotation' and triggered_id != 'game_id':
+        return no_update, no_update
     if triggered_id == 'rotation-live' and not live_clicks:
         return no_update, no_update
     result = apply_rotation_view_event(
@@ -1837,10 +1895,20 @@ clientside_callback(
 @callback(
     Output('rotation-live', 'style'),
     Output('rotation-live', 'variant'),
-    Input('match_info_store', 'data'),
+    Input('rotation_store', 'data'),
     Input('rotation_view_store', 'data'),
+    Input('tabs', 'value'),
+    State('match_info_store', 'data'),
+    prevent_initial_call=True,
 )
-def update_rotation_live_chip(match_info_store, view_store):
+def update_rotation_live_chip(
+    _rotation_store,
+    view_store,
+    active_tab='tab-rotation',
+    match_info_store=None,
+):
+    if active_tab != 'tab-rotation':
+        return no_update, no_update
     live = is_live_play_status(safe_loads(match_info_store).get('status'))
     if not live:
         return {'display': 'none'}, 'light'
@@ -1854,6 +1922,7 @@ def update_rotation_live_chip(match_info_store, view_store):
     Input('tabs', 'value'),
     State('game_id', 'children'),
     State('game_league', 'children'),
+    prevent_initial_call=True,
 )
 def update_rotation_last_update(rotation_store, active_tab, game_id=None, league='plg'):
     if active_tab != 'tab-rotation':
@@ -1867,6 +1936,7 @@ def update_rotation_last_update(rotation_store, active_tab, game_id=None, league
     Input('tabs', 'value'),
     State('game_id', 'children'),
     State('game_league', 'children'),
+    prevent_initial_call=True,
 )
 def update_lineup_last_update(lineup_store, active_tab, game_id=None, league='plg'):
     if active_tab != 'tab-lineup':
@@ -1877,11 +1947,23 @@ def update_lineup_last_update(lineup_store, active_tab, game_id=None, league='pl
 @callback(
     Output('matchup-team', 'data'),
     Output('matchup-team', 'value'),
-    Input('match_info_store', 'data'),
+    Input('matchup_store', 'data'),
+    Input('tabs', 'value'),
     Input('game_id', 'children'),
+    State('match_info_store', 'data'),
     State('matchup-team', 'value'),
+    prevent_initial_call=True,
 )
-def sync_matchup_team(match_info_store, _game_id, current):
+def sync_matchup_team(
+    _matchup_store,
+    active_tab='tab-matchups',
+    _game_id=None,
+    match_info_store=None,
+    current=None,
+):
+    triggered = _triggered_id()
+    if active_tab != 'tab-matchups' and triggered != 'game_id':
+        return no_update, no_update
     info = safe_loads(match_info_store)
     away_id = info.get('away_team_id')
     home_id = info.get('home_team_id')
@@ -1894,11 +1976,6 @@ def sync_matchup_team(match_info_store, _game_id, current):
         options.append({'label': info.get('away_team') or 'Away', 'value': away_id})
     if home_id:
         options.append({'label': info.get('home_team') or 'Home', 'value': home_id})
-    try:
-        triggered = ctx.triggered_id
-    except Exception as exc:
-        log_data.debug('matchup triggered id unavailable: %s', exc)
-        triggered = None
     return options, matchup_team_value(current, away_id, home_id, triggered)
 
 
@@ -1908,6 +1985,7 @@ def sync_matchup_team(match_info_store, _game_id, current):
     Input('tabs', 'value'),
     State('game_id', 'children'),
     State('game_league', 'children'),
+    prevent_initial_call=True,
 )
 def update_matchup_last_update(matchup_store, active_tab, game_id=None, league='plg'):
     if active_tab != 'tab-matchups':
@@ -1923,6 +2001,7 @@ def update_matchup_last_update(matchup_store, active_tab, game_id=None, league='
     Input('matchup-team', 'value'),
     Input('tabs', 'value'),
     State('match_info_store', 'data'),
+    prevent_initial_call=True,
 )
 def update_matchup_rows(matchup_store, viewpoint, active_tab, match_info_store=None):
     if active_tab != 'tab-matchups':
@@ -1949,6 +2028,7 @@ def update_matchup_rows(matchup_store, viewpoint, active_tab, match_info_store=N
     Input('tabs', 'value'),
     State('game_id', 'children'),
     State('game_league', 'children'),
+    prevent_initial_call=True,
 )
 def update_shot_chart_last_update(pbp_store, active_tab, game_id=None, league='plg'):
     if active_tab != 'tab-shot-chart':
@@ -1963,6 +2043,7 @@ def update_shot_chart_last_update(pbp_store, active_tab, game_id=None, league='p
     State('game_id', 'children'),
     State('game_league', 'children'),
     State('match_info_store', 'data'),
+    prevent_initial_call=True,
 )
 def update_pane_pbp(pbp_store, active_tab, game_id=None, league='plg', match_info_store=None):
     if active_tab != 'tab-pbp':
@@ -1979,6 +2060,7 @@ def update_pane_pbp(pbp_store, active_tab, game_id=None, league='plg', match_inf
     State('lineup-show-opp', 'checked'),
     State('game_league', 'children'),
     State('match_info_store', 'data'),
+    prevent_initial_call=True,
 )
 def update_pane_lineup(lineup_size='5', active_tab='tab-lineup', lineup_store=None, game_id=None, show_opp=False, league='plg', match_info=None):
     if active_tab != 'tab-lineup':
@@ -2048,6 +2130,8 @@ clientside_callback(
     State('lineup_store', 'data'),
     State('match_info_store', 'data'),
     State('game_id', 'children'),
+    State('game_league', 'children'),
+    prevent_initial_call=True,
 )
 def update_pane_report(
     active_tab,
@@ -2056,11 +2140,19 @@ def update_pane_report(
     lineup_store=None,
     match_info_store=None,
     game_id=None,
+    league='plg',
 ):
     if active_tab != 'tab-report' or not _report_allowed(match_info_store):
         return no_update
     if str(pane_ready or '') in ('1', 'true', 'True'):
         return no_update
+    if (bs_store is None or lineup_store is None) and game_id:
+        org = safe_loads(match_info_store).get('organization_id') or _organization(league)
+        snap_stores = (peek_game(org, game_id) or {}).get('stores') or {}
+        if bs_store is None:
+            bs_store = snap_stores.get('bs')
+        if lineup_store is None:
+            lineup_store = snap_stores.get('lineup')
     try:
         return render_report_children(
             bs_store,

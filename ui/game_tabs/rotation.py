@@ -257,7 +257,7 @@ def apply_rotation_view_event(
         view.pop('reattached', None)
         return view
 
-    if triggered_id in ('rotation_store', 'match_info_store'):
+    if triggered_id in ('rotation_store', 'match_info_store', 'tabs'):
         info = match_info_store if isinstance(match_info_store, dict) else safe_loads(match_info_store)
         status = info.get('status')
         if is_live_play_status(status):

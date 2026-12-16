@@ -136,9 +136,10 @@ class GameDrawerTests(unittest.TestCase):
     def test_reader_does_not_open_the_report(self):
         with patch.object(game_page, 'get_cached_report') as cached:
             outputs = game_page.read_game_drawer(
-                0, 'g1', 'plg', None, None, None, None, None, None, 2000,
+                0, 'g1', 'plg', 'tab-bs', {}, 400,
             )
         cached.assert_not_called()
+        self.assertEqual(len(outputs), 8)
         self.assertTrue(all(item is no_update for item in outputs))
 
     def test_reader_copies_a_ready_drawer_and_settles_the_interval(self):
@@ -158,13 +159,78 @@ class GameDrawerTests(unittest.TestCase):
             publisher._games[('b1vqz', 'g1')]['last_run'] = 0
         with patch.object(game_page, 'get_cached_report') as cached:
             outputs = game_page.read_game_drawer(
-                1, 'g1', 'plg', None, '{}', '{}', '{}', '{}', None, 2000,
+                1, 'g1', 'plg', 'tab-bs', {}, 400,
             )
         cached.assert_not_called()
         self.assertEqual(outputs[0], '{"ok": 1}')
-        self.assertIs(outputs[1], no_update)
+        self.assertTrue(all(item is no_update for item in outputs[1:5]))
         self.assertEqual(outputs[5], '{"status": "FINISHED"}')
         self.assertEqual(outputs[6], 35000)
+        self.assertIn('_game', outputs[7])
+        self.assertIn('bs', outputs[7])
+        self.assertIn('info', outputs[7])
+        self.assertEqual(outputs[7].get('_status'), 'FINISHED')
+        for hidden_key in ('pbp', 'lineup', 'matchup', 'rotation'):
+            self.assertNotIn(hidden_key, outputs[7])
+
+    def test_progressive_reader_interval_and_active_tab_emission(self):
+        self.assertIs(game_page._reader_interval(400, True, n_intervals=0), no_update)
+        self.assertEqual(game_page._reader_interval(400, True, n_intervals=1), 600)
+        self.assertEqual(game_page._reader_interval(600, True, n_intervals=2), 800)
+        self.assertEqual(game_page._reader_interval(800, True, n_intervals=3), 1200)
+        self.assertEqual(game_page._reader_interval(1200, True, n_intervals=4), 2000)
+        self.assertIs(game_page._reader_interval(2000, True, n_intervals=5), no_update)
+        self.assertEqual(game_page._reader_interval(35000, True, n_intervals=5, reset=True), 400)
+        self.assertEqual(game_page._reader_interval(2000, True, n_intervals=5, reset=True), 400)
+
+        publisher.note_game('b1vqz', 'g1', 'plg', now=0)
+        with publisher._LOCK:
+            publisher._game_snaps[('b1vqz', 'g1')] = {
+                'stores': {
+                    'bs': '{"ok": 1}',
+                    'pbp': '{"pbp": 1}',
+                    'lineup': '{"lineup": 1}',
+                    'matchup': '{"matchup": 1}',
+                    'rotation': '{"rot": 1}',
+                    'info': '{"status": "IN_PROGRESS"}',
+                },
+            }
+            publisher._games[('b1vqz', 'g1')]['kind'] = 'live'
+            publisher._games[('b1vqz', 'g1')]['last_run'] = 0
+
+        first = game_page.read_game_drawer(1, 'g1', 'plg', 'tab-bs', {}, 400)
+        hashes = first[7]
+        self.assertEqual(first[0], '{"ok": 1}')
+        self.assertTrue(all(x is no_update for x in first[1:5]))
+        self.assertEqual(first[6], 35000)
+
+        # Tab switch emits only rotation, does not alter interval
+        with patch.object(game_page, '_triggered_id', return_value='tabs'):
+            rot_out = game_page.read_game_drawer(1, 'g1', 'plg', 'tab-rotation', hashes, 35000)
+        self.assertTrue(all(rot_out[i] is no_update for i in (0, 1, 2, 3, 5, 6)))
+        self.assertEqual(rot_out[4], '{"rot": 1}')
+        hashes = rot_out[7]
+        self.assertIn('rotation', hashes)
+
+        # Switching back to already-synced Box Score emits nothing
+        with patch.object(game_page, '_triggered_id', return_value='tabs'):
+            back_out = game_page.read_game_drawer(1, 'g1', 'plg', 'tab-bs', hashes, 35000)
+        self.assertTrue(all(x is no_update for x in back_out))
+
+        # Status flip IN_PROGRESS -> FINISHED on tab-rotation forces rotation re-emit even if payload identical
+        with publisher._LOCK:
+            publisher._game_snaps[('b1vqz', 'g1')]['stores']['info'] = '{"status": "FINISHED"}'
+        settled_out = game_page.read_game_drawer(2, 'g1', 'plg', 'tab-rotation', hashes, 35000)
+        self.assertEqual(settled_out[4], '{"rot": 1}')
+        self.assertEqual(settled_out[5], '{"status": "FINISHED"}')
+        hashes = settled_out[7]
+
+        # Switching game clears prior hashes and resets interval to 400 when pending
+        publisher.note_game('b1vqz', 'g2', 'plg', now=10)
+        with patch.object(game_page, '_triggered_id', return_value='game_id'):
+            reset_out = game_page.read_game_drawer(5, 'g2', 'plg', 'tab-bs', hashes, 35000)
+        self.assertEqual(reset_out[6], 400)
+        self.assertEqual(reset_out[7], {'_game': 'plg:g2'})
 
     def test_same_fingerprint_fetches_and_skips_the_rebuild(self):
         calls = {'fetch': 0, 'publish': 0}

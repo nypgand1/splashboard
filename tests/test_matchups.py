@@ -548,11 +548,14 @@ class MatchupTabTests(unittest.TestCase):
         self.assertIn(('matchup_store', 'data'), outputs)
         self.assertIn(('bs_store', 'data'), outputs)
         self.assertIn(('rotation_store', 'data'), outputs)
+        self.assertIn(('game-drawer-hashes', 'data'), outputs)
         store_inputs = {(item['id'], item['property']) for item in store_specs[0]['inputs']}
         self.assertIn(('interval-component', 'n_intervals'), store_inputs)
         self.assertIn(('game_id', 'children'), store_inputs)
+        self.assertIn(('tabs', 'value'), store_inputs)
         self.assertNotIn(('match_info_store', 'data'), store_inputs)
-        self.assertNotIn(('tabs', 'value'), store_inputs)
+        store_state = {(item['id'], item['property']) for item in store_specs[0]['state']}
+        self.assertIn(('game-drawer-hashes', 'data'), store_state)
 
     def test_live_match_info_keeps_a_valid_viewpoint(self):
         info = json.dumps({
@@ -561,15 +564,19 @@ class MatchupTabTests(unittest.TestCase):
             'away_team': 'Formosa Dreamers',
             'home_team': 'Taipei Fubon Braves',
         })
-        options, value = game_page.sync_matchup_team(info, 'g1', 'h')
+        options, value = game_page.sync_matchup_team('{}', 'tab-matchups', 'g1', info, 'h')
         self.assertIs(value, no_update)
         self.assertEqual([item['value'] for item in options], ['a', 'h'])
         self.assertEqual(
             [item['label'] for item in options],
             ['Formosa Dreamers', 'Taipei Fubon Braves'],
         )
-        _options, fresh = game_page.sync_matchup_team(info, 'g1', None)
+        _options, fresh = game_page.sync_matchup_team('{}', 'tab-matchups', 'g1', info, None)
         self.assertEqual(fresh, 'a')
+        self.assertEqual(
+            game_page.sync_matchup_team('{}', 'tab-bs', 'g1', info, 'h'),
+            (no_update, no_update),
+        )
         self.assertEqual(game_page.matchup_team_value('h', 'a', 'h', 'game_id'), 'a')
         self.assertIs(game_page.matchup_team_value('h', 'a', 'h', 'match_info_store'), no_update)
 
