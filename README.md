@@ -31,6 +31,12 @@ Unit suite (every change):
 python3 -m unittest discover -s tests -v
 ```
 
+You can also run the unit suite via pytest (using `pythonpath = .` from `pytest.ini`):
+
+```bash
+python3 -m pytest tests --ignore=tests/e2e -q
+```
+
 Browser smoke (before commit, or when UI work is done). First-time setup requires installing Chromium once:
 
 ```bash
@@ -39,7 +45,7 @@ python3 -m playwright install chromium
 python3 -m pytest tests/e2e -q
 ```
 
-Smoke drives a local app with fixtures. It does not call live Synergy. `tests/e2e` covers Home, Team Stats, On/Off & WOWY, Game, Auth, and Report (first-paint, delete page, reorder, notes, PDF, sticky). When Report PDF or font code changes, also run the PDF text-extraction check: `python3 -m pytest tests/e2e -q -m pdf_text -o addopts='-q --tb=short'`.
+Smoke drives a local app with fixtures and runs completely offline (`tests/e2e/conftest.py` stubs Iconify CDN hosts and blocks unexpected external origins). `tests/e2e` covers Home, Team Stats, On/Off & WOWY, Game, Auth, and Report (first-paint, delete page, reorder, notes, PDF, sticky). When Report PDF or font code changes, also run the PDF text-extraction check: `python3 -m pytest tests/e2e -q -m pdf_text -o addopts='-q --tb=short'`.
 
 ## Environment variables
 

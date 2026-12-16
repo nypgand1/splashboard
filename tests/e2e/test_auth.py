@@ -134,3 +134,44 @@ def test_member_hides_report_tab_on_desktop(context, page, e2e_server):
     page.wait_for_timeout(600)
     assert page.locator('#report-tab').is_visible() is False
     assert page.locator('.app-page-link.app-section-on-off').count() == 0
+
+
+def test_offline_routes_stub_iconify_and_block_external(page, e2e_server):
+    page.goto(e2e_server + '/', wait_until='domcontentloaded')
+    page.locator('header.app-navbar').wait_for(state='visible', timeout=15000)
+
+    with page.expect_response('https://api.iconify.design/**') as iconify_resp:
+        res = page.evaluate(
+            """async () => {
+                const checkIconify = async (url) => {
+                    const resp = await fetch(url, { mode: 'cors' });
+                    return {
+                        status: resp.status,
+                        respType: resp.type,
+                        body: await resp.json(),
+                    };
+                };
+                const primary = await checkIconify('https://api.iconify.design/tabler.json?icons=user-circle,settings');
+                const simplesvg = await checkIconify('https://api.simplesvg.com/mdi.json?icons=home');
+                const unisvg = await checkIconify('https://api.unisvg.com/mdi.json?icons=home');
+                let blocked = false;
+                try {
+                    await fetch('https://example.invalid/ping');
+                } catch (err) {
+                    blocked = true;
+                }
+                return { primary, simplesvg, unisvg, blocked };
+            }"""
+        )
+
+    assert iconify_resp.value.all_headers().get('access-control-allow-origin') == '*'
+    assert res['primary']['status'] == 200
+    assert res['primary']['respType'] == 'cors'
+    assert res['primary']['body']['prefix'] == 'tabler'
+    assert 'user-circle' in res['primary']['body']['icons']
+    assert 'settings' in res['primary']['body']['icons']
+    assert res['simplesvg']['status'] == 200
+    assert 'home' in res['simplesvg']['body']['icons']
+    assert res['unisvg']['status'] == 200
+    assert 'home' in res['unisvg']['body']['icons']
+    assert res['blocked'] is True
