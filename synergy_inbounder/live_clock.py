@@ -255,13 +255,28 @@ def summary_period_id(payload):
     return value if value >= 1 else None
 
 
-def probe_pregame_period_id(org_id, fixture_id, min_interval_seconds=60.0, now_fn=None):
-    """Probe summary/live at most once per interval for a pre-tipoff fixture.
+def summary_play_started(payload, quarter_seconds):
+    """True on verified quarter advancement (periodId >= 2) or moved Q1 clock."""
+    period = summary_period_id(payload)
+    if period is None:
+        return False
+    if period >= 2:
+        return True
+    _status, clock = _summary_clock(payload)
+    if not isinstance(clock, dict):
+        return False
+    secs = clock_to_seconds(clock.get('main'))
+    if secs is None:
+        return False
+    try:
+        limit = float(quarter_seconds)
+    except (TypeError, ValueError):
+        return False
+    return 0.0 < secs < limit
 
-    Skips when this organization already has active IN_PROGRESS live clocks so
-    Home live clocks are not starved of the 2 req/min summary quota.
-    Re-raises SynergyAuthError fail-closed.
-    """
+
+def _probe_pregame_payload(org_id, fixture_id, min_interval_seconds=60.0, now_fn=None):
+    """Fetch summary/live at most once per interval when no same-org game is active."""
     from synergy_inbounder.communicator import (
         Communicator,
         SynergyApiError,
@@ -301,7 +316,36 @@ def probe_pregame_period_id(org_id, fixture_id, min_interval_seconds=60.0, now_f
         return None
     with _LOCK:
         _PREGAME_ATTEMPT[(org, fid)] = clock()
-    return summary_period_id(payload)
+    return payload
+
+
+def probe_pregame_period_id(org_id, fixture_id, min_interval_seconds=60.0, now_fn=None):
+    """Compatibility wrapper returning summary periodId when pregame probe runs."""
+    payload = _probe_pregame_payload(
+        org_id,
+        fixture_id,
+        min_interval_seconds=min_interval_seconds,
+        now_fn=now_fn,
+    )
+    return summary_period_id(payload) if payload is not None else None
+
+
+def probe_pregame_started(org_id, fixture_id, quarter_seconds, min_interval_seconds=60.0, now_fn=None):
+    """Probe summary/live and return True only when verified live play has started.
+
+    Skips when this organization already has active IN_PROGRESS live clocks so
+    Home live clocks are not starved of the 2 req/min summary quota.
+    Re-raises SynergyAuthError fail-closed.
+    """
+    payload = _probe_pregame_payload(
+        org_id,
+        fixture_id,
+        min_interval_seconds=min_interval_seconds,
+        now_fn=now_fn,
+    )
+    if payload is None:
+        return False
+    return summary_play_started(payload, quarter_seconds)
 
 
 def _clock_pair(item):

@@ -19,6 +19,7 @@ from ui.components import loading_skeleton
 from ui.game_tabs.common import (
     _empty_view,
     _error_view,
+    _is_live_info,
     _last_update_span,
     safe_loads,
 )
@@ -197,13 +198,16 @@ def render_lineup_children(lineup_store, lineup_size=5, show_opp=False, match_in
         return [_error_view(payload)]
     lineup_dict = lineup_tables_for_size(lineup_store, size_int)
     if not lineup_dict:
-        return [_empty_view()]
+        return [_empty_view(live=_is_live_info(match_info))]
     children = []
     show_opp = bool(show_opp)
     page_size = (40 if show_opp else 20) if size_int < 5 else None
     away_name, home_name = side_names(match_info)
     ordered = order_named_items(lineup_dict.items(), away_name, home_name)
-    for idx, (team_name, l_json) in enumerate(ordered):
+    frames = [(team_name, read_split_frame(l_json)) for team_name, l_json in ordered]
+    if not any(not l_df.empty for _, l_df in frames):
+        return [_empty_view(live=_is_live_info(match_info))]
+    for idx, (team_name, l_df) in enumerate(frames):
         dot_color = section_dot(team_name, away_name, home_name, idx)
         title_section = dmc.Group(
             [
@@ -221,7 +225,6 @@ def render_lineup_children(lineup_store, lineup_size=5, show_opp=False, match_in
             mb=10,
         )
         children.append(title_section)
-        l_df = read_split_frame(l_json)
         visible = l_df.loc[:, _lineup_visible_columns(l_df)]
         children.append(_ag_grid_from_df(
             visible,

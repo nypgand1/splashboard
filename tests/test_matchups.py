@@ -12,7 +12,7 @@ from pages import game as game_page
 from synergy_reporter.matchups import build_matchup_payload, matchup_grid_records
 from synergy_reporter.post_game_report import PostGameReport
 from tests.test_dmc_ui import find_type, walk
-from ui_kit import EMPTY_GAME_NEXT, EMPTY_MATCHUPS, ERROR_GAME
+from ui_kit import EMPTY_GAME_LIVE, EMPTY_GAME_LIVE_NEXT, EMPTY_GAME_NEXT, EMPTY_MATCHUPS, ERROR_GAME
 
 HOME = 'home'
 AWAY = 'away'
@@ -490,6 +490,33 @@ class MatchupTabTests(unittest.TestCase):
         self.assertTrue(find_type(status, dmc.Alert))
         self.assertIn(ERROR_GAME, _plain(status))
 
+        rows, live_status, style = game_page.update_matchup_rows(
+            {'home_id': HOME, 'away_id': AWAY, 'pairs': []},
+            AWAY,
+            'tab-matchups',
+            json.dumps({'status': 'IN_PROGRESS'}),
+        )
+        self.assertEqual(rows, [])
+        self.assertEqual(style, {'display': 'none'})
+        self.assertIn(EMPTY_GAME_LIVE, _plain(live_status))
+        self.assertIn(EMPTY_GAME_LIVE_NEXT, _plain(live_status))
+
+    def test_fractional_clocks_and_minutes_formatting(self):
+        from synergy_reporter.matchups import _durations, _minutes
+
+        work = pd.DataFrame([
+            {'periodId': 1, 'clock': 'PT01M05.4S'},
+            {'periodId': 1, 'clock': 'PT00M05.8S'},
+            {'periodId': 1, 'clock': 'PT0S'},
+        ])
+        secs = _durations(work)
+        self.assertAlmostEqual(secs[0], 59.6, places=1)
+        self.assertAlmostEqual(secs[1], 5.8, places=1)
+        self.assertEqual(secs[2], 0.0)
+        self.assertEqual(_minutes(None), '0:00')
+        self.assertEqual(_minutes(59.6), '1:00')
+        self.assertEqual(_minutes(float('nan')), '')
+
     def test_open_tab_paints_viewpoint_rows_without_touching_column_state(self):
         payload = build_matchup_payload(_shared_frame(), HOME, AWAY, _names(), _shirts())
         rows, status, style = game_page.update_matchup_rows(
@@ -521,11 +548,14 @@ class MatchupTabTests(unittest.TestCase):
         self.assertIn(('matchup_store', 'data'), outputs)
         self.assertIn(('bs_store', 'data'), outputs)
         self.assertIn(('rotation_store', 'data'), outputs)
+        self.assertIn(('game-drawer-hashes', 'data'), outputs)
         store_inputs = {(item['id'], item['property']) for item in store_specs[0]['inputs']}
         self.assertIn(('interval-component', 'n_intervals'), store_inputs)
         self.assertIn(('game_id', 'children'), store_inputs)
+        self.assertIn(('tabs', 'value'), store_inputs)
         self.assertNotIn(('match_info_store', 'data'), store_inputs)
-        self.assertNotIn(('tabs', 'value'), store_inputs)
+        store_state = {(item['id'], item['property']) for item in store_specs[0]['state']}
+        self.assertIn(('game-drawer-hashes', 'data'), store_state)
 
     def test_live_match_info_keeps_a_valid_viewpoint(self):
         info = json.dumps({
@@ -534,15 +564,19 @@ class MatchupTabTests(unittest.TestCase):
             'away_team': 'Formosa Dreamers',
             'home_team': 'Taipei Fubon Braves',
         })
-        options, value = game_page.sync_matchup_team(info, 'g1', 'h')
+        options, value = game_page.sync_matchup_team('{}', 'tab-matchups', 'g1', info, 'h')
         self.assertIs(value, no_update)
         self.assertEqual([item['value'] for item in options], ['a', 'h'])
         self.assertEqual(
             [item['label'] for item in options],
             ['Formosa Dreamers', 'Taipei Fubon Braves'],
         )
-        _options, fresh = game_page.sync_matchup_team(info, 'g1', None)
+        _options, fresh = game_page.sync_matchup_team('{}', 'tab-matchups', 'g1', info, None)
         self.assertEqual(fresh, 'a')
+        self.assertEqual(
+            game_page.sync_matchup_team('{}', 'tab-bs', 'g1', info, 'h'),
+            (no_update, no_update),
+        )
         self.assertEqual(game_page.matchup_team_value('h', 'a', 'h', 'game_id'), 'a')
         self.assertIs(game_page.matchup_team_value('h', 'a', 'h', 'match_info_store'), no_update)
 

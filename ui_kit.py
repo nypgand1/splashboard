@@ -6,6 +6,8 @@ from dash.exceptions import PreventUpdate
 from auth.guard import is_admin as _is_admin
 from ui.components import (
     EMPTY_GAME,
+    EMPTY_GAME_LIVE,
+    EMPTY_GAME_LIVE_NEXT,
     EMPTY_GAME_NEXT,
     EMPTY_HOME,
     EMPTY_HOME_FILTER,

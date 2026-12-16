@@ -413,3 +413,92 @@ class LineupTableTests(unittest.TestCase):
         self.assertEqual(lineup.iloc[0]['PPP'], '0.00')
         self.assertEqual(lineup.iloc[0]['2FG%'], '.000')
         self.assertEqual(lineup.iloc[0]['PTS'], '')
+
+
+class LineupStage12SafetyTests(unittest.TestCase):
+    def test_zero_row_44col_frame_and_live_logging(self):
+        from synergy_reporter.post_game_report import LINEUP_OUTPUT_COLS
+
+        cols_44 = [
+            'home', 'duration', 'POSS', 'Opp_POSS', '2M', '2A', '3M', '3A', '1M', '1A',
+            'OR', 'DR', 'REB', 'AST', 'TOV', 'STL', 'BLK', 'PF', 'FD', 'PTS',
+            'PIP', 'SCP', 'FBP', 'POT', 'Opp_PTS', 'Opp_2M', 'Opp_2A', 'Opp_3M', 'Opp_3A',
+            'Opp_1M', 'Opp_1A', 'Opp_OR', 'Opp_DR', 'Opp_REB', 'Opp_AST', 'Opp_TOV',
+            'Opp_STL', 'Opp_BLK', 'Opp_PF', 'Opp_FD', 'Opp_PIP', 'Opp_SCP', 'Opp_FBP', 'Opp_POT',
+        ]
+        empty_raw = pd.DataFrame(columns=cols_44)
+        report = PostGameReport.__new__(PostGameReport)
+        report.roster = []
+        report.id_table = {'home': 'Braves'}
+        report.game_id = 'live-g1'
+        report.is_live = True
+        report._raw_lineup_df_dict = {'home': empty_raw}
+
+        with self.assertLogs('synergy.data', level='INFO') as cm:
+            out = report._get_lineup_stats_df_dict(lineup_size=5)
+        self.assertEqual(list(out['Braves'].columns), LINEUP_OUTPUT_COLS)
+        self.assertTrue(out['Braves'].empty)
+        self.assertIn('empty lineup stats', '\n'.join(cm.output))
+
+    def test_multirow_sub_5_expansion_does_not_leak_unexpanded_rows(self):
+        rows = [
+            _event(eventType='period', subType='start', clock='PT12M00S', sequence=1),
+            _event(clock='PT11M00S', sequence=2),
+            _event(eventType='substitution', subType='out', personId='p5', clock='PT10M00S', sequence=3),
+            _event(eventType='substitution', subType='in', personId='p6', clock='PT10M00S', sequence=4),
+            _event(clock='PT09M00S', sequence=5),
+            _event(eventType='period', subType='end', entityId=None, clock='PT08M00S', sequence=6),
+        ]
+        df = pd.DataFrame(rows)
+        process_lineup_pbp(df, {'home': ['p1', 'p2', 'p3', 'p4', 'p5']})
+        report = PostGameReport.__new__(PostGameReport)
+        report.playbyplay_df = df
+        report.starter_dict = {'home': ['p1', 'p2', 'p3', 'p4', 'p5']}
+        report.roster = [{'personId': f'p{i}', 'shirtNumber': str(i)} for i in range(1, 7)]
+        report.id_table = {'home': 'Braves', **{f'p{i}': f'Player{i}' for i in range(1, 7)}}
+        size4 = report._get_lineup_stats_df_dict(lineup_size=4)['Braves']
+        self.assertTrue(all(len(key.split('|')) == 4 for key in size4['_lineup_key']))
+        p1234 = size4[size4['_lineup_key'] == 'p1|p2|p3|p4'].iloc[0]
+        self.assertEqual(p1234['Min'], '4:00')
+
+        short = pd.DataFrame([
+            {'home': ['p1', 'p2'], 'duration': 60.0, 'POSS': 1, 'Opp_POSS': 0,
+             '2M': 0, '2A': 0, '3M': 0, '3A': 0, '1M': 0, '1A': 0,
+             'OR': 0, 'DR': 0, 'REB': 0, 'AST': 0, 'TOV': 0, 'STL': 0, 'BLK': 0,
+             'PF': 0, 'FD': 0, 'PTS': 0, 'PIP': 0, 'SCP': 0, 'FBP': 0, 'POT': 0,
+             'Opp_PTS': 0, 'Opp_2M': 0, 'Opp_2A': 0, 'Opp_3M': 0, 'Opp_3A': 0,
+             'Opp_1M': 0, 'Opp_1A': 0, 'Opp_OR': 0, 'Opp_DR': 0, 'Opp_REB': 0,
+             'Opp_AST': 0, 'Opp_TOV': 0, 'Opp_STL': 0, 'Opp_BLK': 0, 'Opp_PF': 0,
+             'Opp_FD': 0, 'Opp_PIP': 0, 'Opp_SCP': 0, 'Opp_FBP': 0, 'Opp_POT': 0},
+        ])
+        report2 = PostGameReport.__new__(PostGameReport)
+        report2.roster = []
+        report2.id_table = {'home': 'Braves', 'p1': 'A', 'p2': 'B'}
+        report2._raw_lineup_df_dict = {'home': short}
+        empty_expanded = report2._get_lineup_stats_df_dict(lineup_size=4)['Braves']
+        self.assertTrue(empty_expanded.empty)
+
+    def test_duration_rounding_nan_and_fractional_clocks(self):
+        raw_df = pd.DataFrame([
+            _event(eventType='period', subType='start', clock='PT01M05.4S', sequence=1),
+            _event(eventType='2pt', clock='PT00M05.8S', sequence=2),
+            _event(eventType='period', subType='end', entityId=None, clock='PT0S', sequence=3),
+        ])
+        raw_df['home'] = [['p1', 'p2', 'p3', 'p4', 'p5'], ['p1', 'p2', 'p3', 'p4', 'p5'], None]
+        raw_df.loc[2, 'entityId'] = 'away'
+        stats = process_lineup_stats(raw_df)
+        self.assertIn('home', stats)
+        self.assertAlmostEqual(float(stats['home']['duration'].iloc[0]), 65.4, places=1)
+        self.assertNotIn('away', stats)
+        self.assertEqual(process_lineup_stats(pd.DataFrame()), {})
+
+        report = PostGameReport.__new__(PostGameReport)
+        report.roster = []
+        report.id_table = {'home': 'Braves'}
+        row_dict = dict(stats['home'].iloc[0])
+        row_dict['duration'] = 59.6
+        row_nan = dict(row_dict)
+        row_nan['duration'] = float('nan')
+        report._raw_lineup_df_dict = {'home': pd.DataFrame([row_dict, row_nan])}
+        table = report._get_lineup_stats_df_dict(lineup_size=5)['Braves']
+        self.assertEqual(sorted(table['Min'].tolist()), ['', '1:00'])

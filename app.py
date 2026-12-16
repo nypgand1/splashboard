@@ -124,6 +124,7 @@ clientside_callback(
 # clears the global callback list tests read. Copy it back. The flag stays
 # set, so a later request does not register those callbacks twice.
 import dash._callback as _dash_callback
+from dash.fingerprint import check_fingerprint as _dash_check_fingerprint
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
@@ -135,11 +136,30 @@ from auth.policy import SESSION_MAX_AGE
 from auth.routes import mount as mount_auth
 
 
-class _SecurityAndAssetHeadersMiddleware:
-    """Attach baseline browser security headers and immutable caching for ?m= assets."""
+def _should_emit_hsts(cfg):
+    return bool(getattr(cfg, 'fly', False) and getattr(cfg, 'https_only', False))
 
-    def __init__(self, asgi_app):
+
+def _is_immutable_static(method, path, query):
+    if method not in ('GET', 'HEAD'):
+        return False
+    if path.startswith('/assets/'):
+        return any(part.startswith('m=') and len(part) > 2 for part in query.split('&'))
+    if path.startswith('/_dash-component-suites/'):
+        try:
+            _, has_fp = _dash_check_fingerprint(path)
+            return bool(has_fp)
+        except Exception:
+            return False
+    return False
+
+
+class _SecurityAndAssetHeadersMiddleware:
+    """Attach baseline browser security headers and immutable caching for fingerprinted static assets."""
+
+    def __init__(self, asgi_app, emit_hsts=False):
         self.app = asgi_app
+        self.emit_hsts = bool(emit_hsts)
 
     async def __call__(self, scope, receive, send):
         if scope.get('type') != 'http':
@@ -148,11 +168,7 @@ class _SecurityAndAssetHeadersMiddleware:
         method = str(scope.get('method') or '').upper()
         path = str(scope.get('path') or '')
         query = (scope.get('query_string') or b'').decode('latin-1')
-        is_hashed_asset = (
-            method in ('GET', 'HEAD')
-            and path.startswith('/assets/')
-            and ('m=' in query.split('&') or any(part.startswith('m=') and len(part) > 2 for part in query.split('&')))
-        )
+        is_immutable = _is_immutable_static(method, path, query)
 
         async def _send(message):
             if message.get('type') == 'http.response.start':
@@ -160,7 +176,9 @@ class _SecurityAndAssetHeadersMiddleware:
                 headers.setdefault('x-content-type-options', 'nosniff')
                 headers.setdefault('x-frame-options', 'DENY')
                 headers.setdefault('referrer-policy', 'same-origin')
-                if is_hashed_asset and int(message.get('status') or 0) == 200:
+                if self.emit_hsts:
+                    headers.setdefault('strict-transport-security', 'max-age=31536000')
+                if is_immutable and int(message.get('status') or 0) == 200:
                     headers['cache-control'] = 'public, max-age=31536000, immutable'
             await send(message)
 
@@ -182,8 +200,11 @@ server.add_middleware(
     https_only=_auth_config.https_only,
     path='/',
 )
-server.add_middleware(GZipMiddleware, minimum_size=1000)
-server.add_middleware(_SecurityAndAssetHeadersMiddleware)
+server.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
+server.add_middleware(
+    _SecurityAndAssetHeadersMiddleware,
+    emit_hsts=_should_emit_hsts(_auth_config),
+)
 
 app._setup_server()
 _dash_callback.GLOBAL_CALLBACK_LIST.extend(app._callback_list)

@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import json
+import time
 
 from dash import (
     Input,
@@ -18,9 +19,12 @@ from dash.development.base_component import Component
 import dash_mantine_components as dmc
 import pandas as pd
 
+from inbound.cache.catalog_cache import cached_id_table
 from synergy_inbounder.communicator import SynergyAuthError
+from synergy_inbounder.http_wave import run_wave
 from synergy_inbounder.logs import auth as log_auth
 from synergy_inbounder.logs import data as log_data
+from synergy_inbounder.logs import season as log_season
 from synergy_inbounder.logs import unexpected as log_unexpected
 from synergy_inbounder.live_clock import forget_finished, recall, refresh_summaries
 from synergy_inbounder.names import TEAM_TBD, display_name
@@ -279,6 +283,7 @@ def should_poll_home(records, now_utc=None):
 
 
 def load_home_game_list(n_intervals=0, scope=None, filters=None):
+    t_total = time.monotonic()
     first = _first_home_load(n_intervals)
     triggered = _triggered_id()
     scope_change = triggered == 'home-scope-store'
@@ -314,6 +319,11 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
                 failed=True,
             ), no_update, False
         return no_update, no_update, no_update
+    df_attrs = getattr(df, 'attrs', None) if df is not None else None
+    raw_timings = df_attrs.get('timings') if isinstance(df_attrs, dict) else None
+    timings = raw_timings if isinstance(raw_timings, dict) else {}
+    season_ms = float(timings.get('season_ms') or 0.0)
+    id_table_ms = float(timings.get('id_table_ms') or 0.0)
     records = [] if df is None or df.empty else schedule_records(df, league=league)
     poll_disabled = not should_poll_home(records)
     stamp = refresh.get('label')
@@ -323,7 +333,20 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
         team = TEAM_ALL
     else:
         team = coerce_team(records, team)
+    t_clocks = time.monotonic()
     records = _apply_live_clocks(records, show, game_type, league, team)
+    clocks_ms = (time.monotonic() - t_clocks) * 1000.0
+    total_ms = (time.monotonic() - t_total) * 1000.0
+    log_season.info(
+        'home load league=%s season=%s season_ms=%.0f id_table_ms=%.0f clocks_ms=%.0f total_ms=%.0f rows=%d',
+        league,
+        season_key,
+        season_ms,
+        id_table_ms,
+        clocks_ms,
+        total_ms,
+        len(records),
+    )
     if first or scope_change:
         page = render_home_page(
             records,
@@ -1097,10 +1120,12 @@ def _decorate_schedule(df):
     df['Status'] = df['status'].astype(str).str.strip()
     df['rawStatus'] = df['Status']
     df['Game Type'] = df['fixtureType']
-    df['Score'] = df.apply(
-        lambda x: format_score_display(x.get('status'), x.get('teamScoreHome'), x.get('teamScoreAway')),
-        axis=1,
-    )
+    df['Score'] = [
+        format_score_display(status, home_score, away_score)
+        for status, home_score, away_score in zip(
+            df['status'], df['teamScoreHome'], df['teamScoreAway'],
+        )
+    ]
     df['statusBucket'] = df['status'].apply(status_bucket)
     df['scoreClickable'] = df['status'].apply(score_is_clickable)
     for key in ('teamIdHome', 'teamIdAway', 'startTimeUTC'):
@@ -1126,8 +1151,25 @@ def df_data(prefetch=True, league=LEAGUE_PLG, season_id=None):
     org = _organization_for_home_league(league)
     default_season = EASL_SEASON_ID if league == LEAGUE_EASL else SYNERGY_SEASON_ID
     resolved_season = season_id or default_season
-    game_list_df = Parser.parse_season_game_list_df(org, resolved_season)
-    id_table = Parser.parse_id_tables(org)
+    timings = {'season_ms': 0.0, 'id_table_ms': 0.0}
+
+    def _fetch_season():
+        t0 = time.monotonic()
+        res = Parser.parse_season_game_list_df(org, resolved_season)
+        timings['season_ms'] = (time.monotonic() - t0) * 1000.0
+        return res
+
+    def _fetch_ids():
+        t0 = time.monotonic()
+        res = Parser.parse_id_tables(org)
+        timings['id_table_ms'] = (time.monotonic() - t0) * 1000.0
+        return res
+
+    if cached_id_table(org) is None:
+        game_list_df, id_table = run_wave([_fetch_season, _fetch_ids])
+    else:
+        game_list_df = _fetch_season()
+        id_table = _fetch_ids()
 
     if prefetch:
         try:
@@ -1138,12 +1180,21 @@ def df_data(prefetch=True, league=LEAGUE_PLG, season_id=None):
                 organization_id=org,
                 season_id=resolved_season,
                 league=league,
+                defer_seconds=2.0,
             )
         except Exception:
             log_unexpected.exception('home prefetch failed to start')
 
     df = game_list_df.copy()
-    df['Venue'] = df.apply(lambda x: display_name(id_table, x.get('venueId')), axis=1)
-    df['Home Team'] = df.apply(lambda x: display_name(id_table, x.get('teamIdHome')), axis=1)
-    df['Away Team'] = df.apply(lambda x: display_name(id_table, x.get('teamIdAway')), axis=1)
-    return _decorate_schedule(df)
+    if df.empty:
+        for col in ('Venue', 'Home Team', 'Away Team'):
+            df[col] = pd.Series(dtype=object)
+        out = _decorate_schedule(df)
+    else:
+        df['Venue'] = df['venueId'].map(lambda v: display_name(id_table, v))
+        df['Home Team'] = df['teamIdHome'].map(lambda v: display_name(id_table, v))
+        df['Away Team'] = df['teamIdAway'].map(lambda v: display_name(id_table, v))
+        out = _decorate_schedule(df)
+    if isinstance(out, pd.DataFrame):
+        out.attrs['timings'] = timings
+    return out

@@ -773,38 +773,148 @@ def test_on_off_auth_gate_member_denied_and_anonymous_redirect(context, page, e2
 def test_on_off_warm_tab_revisit_zero_requests_and_admin_refresh(page, e2e_server):
     page_errors = _attach_error_listeners(page)
     page.set_viewport_size({'width': 1280, 'height': 900})
-    page.goto(e2e_server + '/on-off', wait_until='domcontentloaded')
-    _wait_tab1_ready(page)
 
-    # Latest season (2026-27) shows admin Refresh button
-    assert page.locator('#oo-admin-refresh').is_visible() is True
+    pending_dash = {}
+    last_dash_activity = [time.monotonic()]
 
-    # Warm Tab 2 once
-    page.locator('#oo-tabs [role="tab"]').filter(has_text='WOWY').click()
-    page.locator('#oo-tab2-body').get_by_text('Select 2 to 4 players.').wait_for(state='visible', timeout=15000)
+    def _is_dash_cb(req):
+        return '/_dash-update-component' in req.url
 
-    # Warm revisits with unchanged filters fire zero /_dash-update-component requests
-    dash_requests = []
+    def _track_req(req):
+        if _is_dash_cb(req):
+            pending_dash[id(req)] = req.post_data or req.url
+            last_dash_activity[0] = time.monotonic()
 
-    def _on_request(req):
-        if '/_dash-update-component' in req.url:
-            dash_requests.append(req.post_data or '')
+    def _track_done(req):
+        if _is_dash_cb(req):
+            pending_dash.pop(id(req), None)
+            last_dash_activity[0] = time.monotonic()
 
-    page.on('request', _on_request)
+    def _wait_dash_settled(quiet_ms=500, timeout_s=15.0):
+        deadline = time.monotonic() + timeout_s
+        quiet_s = quiet_ms / 1000.0
+        while time.monotonic() < deadline:
+            if not pending_dash and (time.monotonic() - last_dash_activity[0]) >= quiet_s:
+                return
+            page.wait_for_timeout(50)
+        raise AssertionError(
+            f'Timed out waiting for Dash callbacks to settle: pending={list(pending_dash.values())}'
+        )
+
+    page.on('request', _track_req)
+    page.on('requestfinished', _track_done)
+    page.on('requestfailed', _track_done)
     try:
-        page.locator('#oo-tabs [role="tab"]').filter(has_text='Roster On/Off').click()
-        page.wait_for_timeout(400)
-        page.locator('#oo-tabs [role="tab"]').filter(has_text='WOWY').click()
-        page.wait_for_timeout(400)
-        page.locator('#oo-tabs [role="tab"]').filter(has_text='Roster On/Off').click()
-        page.wait_for_timeout(400)
+        page.goto(e2e_server + '/on-off', wait_until='domcontentloaded')
+        _wait_tab1_ready(page)
+        page.wait_for_function(
+            """() => {
+                const t = (document.getElementById('oo-stamp')?.innerText || '').trim();
+                return t.startsWith('Last Update:') && t !== 'Last Update: —';
+            }""",
+            timeout=15000,
+        )
+        page.wait_for_load_state('load')
+        _wait_dash_settled()
+
+        # Latest season (2026-27) shows admin Refresh button
+        assert page.locator('#oo-admin-refresh').is_visible() is True
+
+        # Warm Tab 2 once with explicit response + settlement synchronization
+        with page.expect_response(
+            lambda r: (
+                '/_dash-update-component' in r.url
+                and r.request.method == 'POST'
+                and 'oo-tab2-version' in (r.request.post_data or '')
+                and r.status == 200
+            ),
+            timeout=15000,
+        ):
+            page.locator('#oo-tabs [role="tab"]').filter(has_text='WOWY').click()
+        page.locator('#oo-tab2-body').get_by_text('Select 2 to 4 players.').wait_for(state='visible', timeout=15000)
+        _wait_dash_settled()
+
+        # Warm revisits with unchanged filters fire zero /_dash-update-component requests
+        dash_requests = []
+
+        def _on_request(req):
+            if '/_dash-update-component' in req.url:
+                dash_requests.append(req.post_data or '')
+
+        page.on('request', _on_request)
+        try:
+            page.locator('#oo-tabs [role="tab"]').filter(has_text='Roster On/Off').click()
+            page.wait_for_function(
+                """() => {
+                    const tab = document.querySelector('#oo-tabs [role="tab"][aria-selected="true"]');
+                    return (
+                        Boolean(tab)
+                        && (tab.innerText || '').includes('Roster On/Off')
+                        && document.querySelectorAll('#oo-tab1-body .braves-clean-table').length === 9
+                    );
+                }""",
+                timeout=10000,
+            )
+            page.wait_for_timeout(200)
+
+            page.locator('#oo-tabs [role="tab"]').filter(has_text='WOWY').click()
+            page.wait_for_function(
+                """() => {
+                    const tab = document.querySelector('#oo-tabs [role="tab"][aria-selected="true"]');
+                    const body = document.getElementById('oo-tab2-body');
+                    return (
+                        Boolean(tab)
+                        && (tab.innerText || '').includes('WOWY')
+                        && Boolean(body)
+                        && (body.innerText || '').includes('Select 2 to 4 players.')
+                    );
+                }""",
+                timeout=10000,
+            )
+            page.wait_for_timeout(200)
+
+            page.locator('#oo-tabs [role="tab"]').filter(has_text='Roster On/Off').click()
+            page.wait_for_function(
+                """() => {
+                    const tab = document.querySelector('#oo-tabs [role="tab"][aria-selected="true"]');
+                    return (
+                        Boolean(tab)
+                        && (tab.innerText || '').includes('Roster On/Off')
+                        && document.querySelectorAll('#oo-tab1-body .braves-clean-table').length === 9
+                    );
+                }""",
+                timeout=10000,
+            )
+            page.wait_for_timeout(200)
+        finally:
+            page.remove_listener('request', _on_request)
+
+        assert dash_requests == []
+
+        # Clicking admin Refresh triggers skeleton repaint + reload and settles cleanly
+        _arm_skeleton_observer(page)
+        with page.expect_response(
+            lambda r: (
+                '/_dash-update-component' in r.url
+                and r.request.method == 'POST'
+                and 'oo-refresh-seq' in (r.request.post_data or '')
+                and r.status == 200
+            ),
+            timeout=20000,
+        ):
+            page.locator('#oo-admin-refresh').click()
+        page.wait_for_function(
+            '''() => Boolean(window.__ooSkelState && window.__ooSkelState.tab1)
+                && document.querySelectorAll('#oo-tab1-body .mantine-Skeleton-root').length === 0
+                && document.querySelectorAll('#oo-tab1-body .braves-clean-table').length === 9''',
+            timeout=20000,
+        )
+        skel_refresh = _read_skeleton_observer(page)
+        assert skel_refresh['tab1'] is True and skel_refresh['tab2'] is True
+        _wait_dash_settled()
+        assert page.locator('#oo-tab1-body .braves-card-wrapper').count() == 9
+        assert page_errors == []
     finally:
-        page.remove_listener('request', _on_request)
-
-    assert dash_requests == []
-
-    # Clicking admin Refresh triggers a reload and settles cleanly
-    page.locator('#oo-admin-refresh').click()
-    _wait_tab1_ready(page)
-    assert page.locator('#oo-tab1-body .braves-card-wrapper').count() == 9
-    assert page_errors == []
+        page.remove_listener('request', _track_req)
+        page.remove_listener('requestfinished', _track_done)
+        page.remove_listener('requestfailed', _track_done)

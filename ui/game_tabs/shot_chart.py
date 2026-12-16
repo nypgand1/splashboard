@@ -21,6 +21,7 @@ from ui.game_tabs.common import (
     _empty_view,
     _error_view,
     _game_module,
+    _is_live_info,
     _last_update_span,
     _pbp_frame,
     safe_loads,
@@ -118,7 +119,7 @@ def shot_chart_panel(pbp_store, match_info, period, away_player, home_player, fi
     if status == 'error':
         return {'status': 'error', 'message': ERROR_GAME}
     if status != 'ready':
-        return {'status': 'empty'}
+        return {'status': 'empty', 'live': _is_live_info(match_info)}
     mod = _game_module()
     zones_fn = getattr(mod, 'court_zones', court_zones)
     uri_fn = getattr(mod, 'court_data_uri', court_data_uri)
@@ -153,7 +154,7 @@ def shot_chart_outputs(panel):
         view = [_error_view({'message': panel.get('message') or ERROR_GAME})]
         return view, {}, hide, '', '', None, None
     if panel.get('status') != 'ready':
-        return [_empty_view()], {}, hide, '', '', None, None
+        return [_empty_view(live=bool(panel.get('live')))], {}, hide, '', '', None, None
     return (
         [],
         hide,

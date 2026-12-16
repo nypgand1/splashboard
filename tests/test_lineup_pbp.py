@@ -37,3 +37,12 @@ class LineupOnCourtTests(unittest.TestCase):
         df = pd.DataFrame()
         self.assertIsNone(process_lineup_pbp(df, {'home': ['p1']}))
         self.assertTrue(df.empty)
+
+    def test_resets_filtered_index_in_place(self):
+        df = pd.DataFrame([
+            {'eventType': 'period', 'subType': 'start', 'entityId': 'home', 'personId': None},
+            {'eventType': 'substitution', 'subType': 'out', 'entityId': 'home', 'personId': 'p1'},
+        ], index=[5, 9])
+        self.assertIsNone(process_lineup_pbp(df, {'home': ['p1', 'p2']}))
+        self.assertEqual(df.index.tolist(), [0, 1])
+        self.assertEqual(df.at[1, 'home'], ['p2'])

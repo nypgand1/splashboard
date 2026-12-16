@@ -21,6 +21,17 @@ class AssetTokenTests(unittest.TestCase):
             path.write_bytes(b'body{color:red}')
             self.assertNotEqual(asset_token(path), first)
 
+    def test_unchanged_stat_hits_memo_without_reopening_file(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'sample.css'
+            path.write_bytes(b'body{margin:0}')
+            first = asset_token(path)
+            with patch('builtins.open', side_effect=AssertionError('must hit stat memo')):
+                second = asset_token(path)
+            self.assertEqual(second, first)
+
     def test_font_fetch_url_uses_the_content_hash(self):
         root = Path(__file__).resolve().parents[1]
         token = asset_token(root / 'assets' / 'NotoSansTC-Regular.ttf')

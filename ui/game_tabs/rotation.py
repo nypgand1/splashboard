@@ -15,6 +15,7 @@ from ui.game_tabs.common import (
     _empty_view,
     _error_view,
     _game_module,
+    _is_live_info,
     _last_update_span,
     safe_loads,
 )
@@ -186,7 +187,7 @@ def render_rotation_children(rotation_store, view_store=None, match_info_store=N
     if payload.get('_ui') == 'error':
         return [_error_view(payload)]
     if not payload or not payload.get('teams'):
-        return [_empty_view()]
+        return [_empty_view(live=_is_live_info(match_info_store))]
     runs = payload.get('runs') or []
     periods = payload.get('periods') or []
     runs_row = _render_run_buttons(runs, periods)
@@ -256,7 +257,7 @@ def apply_rotation_view_event(
         view.pop('reattached', None)
         return view
 
-    if triggered_id in ('rotation_store', 'match_info_store'):
+    if triggered_id in ('rotation_store', 'match_info_store', 'tabs'):
         info = match_info_store if isinstance(match_info_store, dict) else safe_loads(match_info_store)
         status = info.get('status')
         if is_live_play_status(status):

@@ -18,6 +18,7 @@ from ui.game_tabs.common import (
     _empty_view,
     _error_view,
     _game_module,
+    _is_live_info,
     _last_update_span,
     _pbp_split_text,
     safe_loads,
@@ -33,7 +34,7 @@ def _open_report_proxy(*args, **kwargs):
     return get_cached_report(*args, **kwargs)
 
 
-def render_pbp_children(pbp_store, game_id=None, organization_id=None):
+def render_pbp_children(pbp_store, game_id=None, organization_id=None, match_info=None):
     if pbp_store is None:
         return [loading_skeleton('table')]
     payload = safe_loads(pbp_store)
@@ -43,11 +44,12 @@ def render_pbp_children(pbp_store, game_id=None, organization_id=None):
         return [_error_view(payload)]
     raw = _pbp_split_text(pbp_store)
     parsed = safe_loads(raw)
+    live = _is_live_info(match_info)
     if not parsed or 'columns' not in parsed:
-        return [_empty_view()]
+        return [_empty_view(live=live)]
     pbp_df = pd.read_json(io.StringIO(raw), orient='split')
     if pbp_df.empty:
-        return [_empty_view()]
+        return [_empty_view(live=live)]
     team_name_list = pbp_df['Team'].dropna().unique() if 'Team' in pbp_df.columns else []
     col_list = ['timestamp', 'sequence', 'periodId', 'clock', 'Team', 'Player', 'eventType', 'subType', 'success', 'scores']
     col_list.extend(team_name_list)

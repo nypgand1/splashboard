@@ -789,3 +789,40 @@ class BoxScoreMinutesTests(unittest.TestCase):
         self.assertEqual(total['PTS'], 0)
         self.assertEqual(total['FD'], 0)
         self.assertEqual(total['+/-'], -10)
+
+
+class EmptySourceAndSplitRowTests(unittest.TestCase):
+    def test_empty_sources_return_canonical_key_stats_and_summary(self):
+        from synergy_reporter.post_game_report import KEY_STATS_OUTPUT_COLS
+
+        report = _report()
+        empty_k = report.get_team_key_stats_df(source=pd.DataFrame())
+        self.assertEqual(list(empty_k.columns), KEY_STATS_OUTPUT_COLS)
+        self.assertTrue(empty_k.empty)
+        self.assertEqual(report.get_player_box_score_summary_json_dict(source=pd.DataFrame()), {})
+
+    def test_zero_row_split_json_and_live_box_score_empty_copy(self):
+        from pages import game as game_page
+        from ui.game_tabs.box_score import _has_rows
+        from ui_kit import EMPTY_GAME_LIVE, EMPTY_GAME_LIVE_NEXT, EMPTY_GAME_NEXT
+
+        zero_split = pd.DataFrame(columns=['Team', 'Total']).to_json(orient='split')
+        self.assertFalse(_has_rows(zero_split))
+        self.assertFalse(_has_rows('{bad-json'))
+        self.assertFalse(_has_rows(None))
+
+        empty_payload = {'game_id': 'g1', 'qt_pts_df': zero_split}
+        self.assertEqual(game_page.box_score_screen(empty_payload, 'all', 'g1')['mode'], 'empty')
+
+        live_info = json.dumps({'status': 'IN_PROGRESS'})
+        live_sections, _ = game_page.render_bs_sections(empty_payload, 'all', live_info)
+        self.assertIn(EMPTY_GAME_LIVE, str(live_sections))
+        self.assertIn(EMPTY_GAME_LIVE_NEXT, str(live_sections))
+
+        live_sync = game_page.box_score_sync_values(
+            empty_payload, 'all', 'g1', 'tab-bs', {}, 'tabs', match_info=live_info,
+        )
+        self.assertIn(EMPTY_GAME_LIVE, str(live_sync))
+
+        done_sections, _ = game_page.render_bs_sections(empty_payload, 'all', {'status': 'FINISHED'})
+        self.assertIn(EMPTY_GAME_NEXT, str(done_sections))

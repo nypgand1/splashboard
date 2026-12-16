@@ -2,6 +2,7 @@
 """5v5 matchup pairs from play-by-play on-court lists."""
 import pandas as pd
 
+from domain.clocks import clock_to_seconds, minutes_to_mmss
 from synergy_inbounder.names import lineup_token, person_name, shared_short_labels
 from synergy_inbounder.possessions import annotate_possessions, lineup_credit_moves
 from synergy_inbounder.pre_processing_func import _option_on
@@ -162,10 +163,10 @@ def _add_event(side, row):
 
 
 def _durations(work):
-    clocks = pd.to_datetime(work['clock'], format='PT%MM%SS')
+    clocks = pd.to_numeric(work['clock'].map(clock_to_seconds), errors='coerce')
     periods = work['periodId']
     same = (periods == periods.shift(-1)).fillna(False)
-    delta = (clocks - clocks.shift(-1)).dt.total_seconds()
+    delta = (clocks - clocks.shift(-1)).fillna(0.0)
     seconds = [0.0] * len(work)
     for index, keep in enumerate(same.tolist()):
         if not keep:
@@ -276,8 +277,7 @@ def _blank_count(value):
 
 
 def _minutes(seconds):
-    seconds = float(seconds or 0)
-    return f"{int(seconds // 60)}:{seconds % 60:02.0f}"
+    return minutes_to_mmss(0 if seconds is None else seconds)
 
 
 def _side_visible(stats):

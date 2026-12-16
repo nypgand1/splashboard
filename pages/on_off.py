@@ -335,7 +335,8 @@ def layout():
             dcc.Store(id='oo-applied', data=initial_applied, storage_type='memory'),
             dcc.Store(id='oo-opponent-width', data=[OPPONENT_ALL_LABEL]),
             dcc.Store(id='oo-refresh-seq', data=0, storage_type='memory'),
-            dcc.Store(id='oo-tab-versions', data={}, storage_type='memory'),
+            dcc.Store(id='oo-tab1-version', data='', storage_type='memory'),
+            dcc.Store(id='oo-tab2-version', data='', storage_type='memory'),
             dcc.Store(id='oo-tab1-fetch', data=None, storage_type='memory'),
             dcc.Store(id='oo-tab2-fetch', data=None, storage_type='memory'),
             dmc.Tabs(
@@ -1181,7 +1182,7 @@ clientside_callback(
 # 8b. Clientside dirty-tab router: revisit an unchanged tab in <50ms with 0 HTTP calls
 clientside_callback(
     """
-    function(activeTab, scopeStore, playedIn, selectedValues, tabVersions) {
+    function(activeTab, scopeStore, playedIn, selectedValues, tab1Ver, tab2Ver) {
         var skip = window.dash_clientside.no_update;
         if (!scopeStore || !scopeStore.meta) {
             return [skip, skip];
@@ -1189,10 +1190,9 @@ clientside_callback(
         var meta = scopeStore.meta || {};
         var keyStr = Array.isArray(scopeStore.scope_key) ? scopeStore.scope_key.join('|') : '';
         var base = keyStr + '|' + String(meta.data_version || 0) + '|' + String(scopeStore.nonce || 0) + '|' + String(meta.status || '');
-        var versions = (tabVersions && typeof tabVersions === 'object') ? tabVersions : {};
         if (activeTab === 'tab-roster') {
             var fp1 = base + '|' + (playedIn ? '1' : '0');
-            if (versions['tab-roster'] === fp1) {
+            if (tab1Ver === fp1) {
                 return [skip, skip];
             }
             return [{fp: fp1, nonce: Date.now()}, skip];
@@ -1200,7 +1200,7 @@ clientside_callback(
         if (activeTab === 'tab-wowy') {
             var sel = Array.isArray(selectedValues) ? selectedValues.join(',') : '';
             var fp2 = base + '|' + sel;
-            if (versions['tab-wowy'] === fp2) {
+            if (tab2Ver === fp2) {
                 return [skip, skip];
             }
             return [skip, {fp: fp2, nonce: Date.now()}];
@@ -1214,16 +1214,17 @@ clientside_callback(
     State('oo-scope-store', 'data'),
     State('oo-played-in', 'checked'),
     State('oo-wowy-players', 'value'),
-    State('oo-tab-versions', 'data'),
+    State('oo-tab1-version', 'data'),
+    State('oo-tab2-version', 'data'),
     prevent_initial_call=True,
 )
 
 
-# 9. Tab 1 Roster On/Off render & synced sort callback (sole owner of oo-sort)
+# 9. Tab 1 Roster On/Off render & synced sort callback (sole owner of oo-sort and oo-tab1-version)
 @callback(
     Output('oo-sort', 'data'),
     Output('oo-tab1-body', 'children', allow_duplicate=True),
-    Output('oo-tab-versions', 'data', allow_duplicate=True),
+    Output('oo-tab1-version', 'data'),
     Input('oo-scope-store', 'data'),
     Input('oo-played-in', 'checked'),
     Input('oo-tab1-fetch', 'data'),
@@ -1232,13 +1233,12 @@ clientside_callback(
     State('oo-tabs', 'value'),
     State('oo-sort', 'data'),
     State('oo-intent', 'data'),
-    State('oo-tab-versions', 'data'),
     prevent_initial_call=True,
 )
 @require_admin(on_denied=_denied_tab_output)
 def render_tab1_roster(
     scope_store, played_in, _tab_fetch, _sort_clicks, _reset_clicks,
-    active_tab='tab-roster', current_sort=None, intent=None, tab_versions=None,
+    active_tab='tab-roster', current_sort=None, intent=None,
 ):
     is_active, sort_out, active_sort = _resolve_tab_sort(
         scope_store, active_tab, 'tab-roster', ('oo-scope-store',),
@@ -1251,15 +1251,12 @@ def render_tab1_roster(
     status = meta.get('status')
     if status == 'error':
         return sort_out, error_alert(meta.get('message') or ERROR_GAME), no_update
-    next_versions = dict(tab_versions or {})
-    next_versions['tab-roster'] = _oo_tab_fingerprint(
-        scope_store, 'tab-roster', played_in=played_in,
-    )
+    tab_ver = _oo_tab_fingerprint(scope_store, 'tab-roster', played_in=played_in)
     if status == 'empty':
         return (
             sort_out,
             empty_state(meta.get('message') or EMPTY_TEAM_STATS, meta.get('next_step') or ''),
-            next_versions,
+            tab_ver,
         )
 
     data = get_scope_data(scope_store)
@@ -1268,17 +1265,17 @@ def render_tab1_roster(
 
     rows = data.get('roster_played_in') if played_in else data.get('roster_all')
     if not rows:
-        return sort_out, empty_state(EMPTY_LINEUPS, ''), next_versions
+        return sort_out, empty_state(EMPTY_LINEUPS, ''), tab_ver
 
     ordered = sort_roster_rows(rows, active_sort)
-    return sort_out, render_roster_on_off_view(meta, ordered, active_sort), next_versions
+    return sort_out, render_roster_on_off_view(meta, ordered, active_sort), tab_ver
 
 
-# 10. Tab 2 WOWY render & synced sort callback (sole owner of oo-wowy-sort)
+# 10. Tab 2 WOWY render & synced sort callback (sole owner of oo-wowy-sort and oo-tab2-version)
 @callback(
     Output('oo-wowy-sort', 'data'),
     Output('oo-tab2-body', 'children', allow_duplicate=True),
-    Output('oo-tab-versions', 'data', allow_duplicate=True),
+    Output('oo-tab2-version', 'data'),
     Input('oo-scope-store', 'data'),
     Input('oo-wowy-players', 'value'),
     Input('oo-tab2-fetch', 'data'),
@@ -1287,14 +1284,13 @@ def render_tab1_roster(
     State('oo-tabs', 'value'),
     State('oo-wowy-sort', 'data'),
     State('oo-intent', 'data'),
-    State('oo-tab-versions', 'data'),
     prevent_initial_call=True,
 )
 @require_admin(on_denied=_denied_tab_output)
 def render_tab2_wowy(
     scope_store, selected_values, _tab_fetch=None,
     _sort_clicks=None, _reset_clicks=None,
-    active_tab='tab-wowy', current_sort=None, intent=None, tab_versions=None,
+    active_tab='tab-wowy', current_sort=None, intent=None,
 ):
     is_active, sort_out, active_sort = _resolve_tab_sort(
         scope_store, active_tab, 'tab-wowy', ('oo-scope-store', 'oo-wowy-players'),
@@ -1307,20 +1303,17 @@ def render_tab2_wowy(
     status = meta.get('status')
     if status == 'error':
         return sort_out, error_alert(meta.get('message') or ERROR_GAME), no_update
-    next_versions = dict(tab_versions or {})
-    next_versions['tab-wowy'] = _oo_tab_fingerprint(
-        scope_store, 'tab-wowy', selected_values=selected_values,
-    )
+    tab_ver = _oo_tab_fingerprint(scope_store, 'tab-wowy', selected_values=selected_values)
     if status == 'empty':
         return (
             sort_out,
             empty_state(meta.get('message') or EMPTY_TEAM_STATS, meta.get('next_step') or ''),
-            next_versions,
+            tab_ver,
         )
 
     selected = list(selected_values or [])
     if len(selected) < 2 or len(selected) > 4:
-        return sort_out, empty_state(EMPTY_WOWY_SELECT, ''), next_versions
+        return sort_out, empty_state(EMPTY_WOWY_SELECT, ''), tab_ver
 
     players_own = scope_store.get('players_own') or []
     players_opp = scope_store.get('players_opp') or []
@@ -1355,13 +1348,13 @@ def render_tab2_wowy(
         label_map=label_map,
     )
     if not wowy_rows:
-        return sort_out, empty_state(EMPTY_WOWY_SELECT, ''), next_versions
+        return sort_out, empty_state(EMPTY_WOWY_SELECT, ''), tab_ver
 
     ordered = sort_wowy_rows(wowy_rows, active_sort)
     return (
         sort_out,
         render_wowy_view(meta, selected, ordered, source_kind=source_kind, sort_state=active_sort),
-        next_versions,
+        tab_ver,
     )
 
 

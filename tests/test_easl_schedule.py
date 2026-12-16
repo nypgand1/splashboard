@@ -301,9 +301,11 @@ class UnknownLeagueTests(unittest.TestCase):
 
         with patch.object(game_page, 'note_game') as note_mock:
             out = game_page.read_game_drawer(
-                0, 'gid-bad', 'unknown-league', None, None, None, None, None, None, 2000,
+                0, 'gid-bad', 'unknown-league', 'tab-bs', {}, 400,
             )
         note_mock.assert_not_called()
+        self.assertEqual(out[6], 35000)
+        self.assertIsInstance(out[7], dict)
         for store_raw in out[:6]:
             payload = json.loads(store_raw)
             self.assertEqual(payload['_ui'], 'error')

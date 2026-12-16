@@ -23,7 +23,7 @@ Open `http://localhost:8050` (not `127.0.0.1`; browsers do not share the OAuth s
 
 ## Tests
 
-Tests do not call live Synergy. Running tests on a clean clone requires only installing `requirements.txt`; `.env` is optional.
+Tests do not call live Synergy. Running the unit suite requires only installing `requirements.txt`; browser smoke, PDF checks, and audit/lint tools require `requirements-dev.txt` (`python3 -m pip install -r requirements-dev.txt`). `.env` is optional.
 
 Unit suite (every change):
 
@@ -31,14 +31,21 @@ Unit suite (every change):
 python3 -m unittest discover -s tests -v
 ```
 
+You can also run the unit suite via pytest (using `pythonpath = .` from `pytest.ini`):
+
+```bash
+python3 -m pytest tests --ignore=tests/e2e -q
+```
+
 Browser smoke (before commit, or when UI work is done). First-time setup requires installing Chromium once:
 
 ```bash
+python3 -m pip install -r requirements-dev.txt
 python3 -m playwright install chromium
 python3 -m pytest tests/e2e -q
 ```
 
-Smoke drives a local app with fixtures. It does not call live Synergy. `tests/e2e` covers Home, Team Stats, On/Off & WOWY, Game, Auth, and Report (first-paint, delete page, reorder, notes, PDF, sticky). When Report PDF or font code changes, also run the PDF text-extraction check: `python3 -m pytest tests/e2e -q -m pdf_text -o addopts='-q --tb=short'`.
+Smoke drives a local app with fixtures and runs completely offline (`tests/e2e/conftest.py` stubs Iconify CDN hosts and blocks unexpected external origins). `tests/e2e` covers Home, Team Stats, On/Off & WOWY, Game, Auth, and Report (first-paint, delete page, reorder, notes, PDF, sticky). When Report PDF or font code changes, also run the PDF text-extraction check: `python3 -m pytest tests/e2e -q -m pdf_text -o addopts='-q --tb=short'`.
 
 ## Environment variables
 
@@ -72,7 +79,7 @@ fly secrets set \
 fly deploy
 ```
 
-Set secrets before the first deploy. Subsequent `fly deploy` runs preserve existing secrets. On Fly, the `splashboard_auth` 1 GB volume must be mounted at `/data` (storing both `/data/auth.db` and `/data/season_cache.db`), `fly.toml` uses `strategy = "immediate"` (single machine) with `min_machines_running = 0`, `auto_stop_machines = "suspend"`, and `--workers 1`, and FastAPI compresses responses (`GZipMiddleware`, `minimum_size=1000`). See [Authentication](docs/spec.md#authentication).
+Set secrets before the first deploy. Subsequent `fly deploy` runs preserve existing secrets. On Fly, the `splashboard_auth` 1 GB volume must be mounted at `/data` (storing both `/data/auth.db` and `/data/season_cache.db`), `fly.toml` uses `strategy = "immediate"` (single machine) with `min_machines_running = 0`, `auto_stop_machines = "suspend"`, and `--workers 1`, and FastAPI compresses responses (`GZipMiddleware`, `minimum_size=1000`, `compresslevel=5`). See [Authentication](docs/spec.md#authentication).
 
 Dash links each file in `assets/` with `?m=` set to a content hash (`asset_url.py`), not the file mtime. The Paketo buildpack freezes mtimes at 1980-01-01, so an mtime query never changes and a mobile browser would keep previous CSS and JS.
 

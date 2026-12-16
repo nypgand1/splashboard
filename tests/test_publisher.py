@@ -136,9 +136,10 @@ class GameDrawerTests(unittest.TestCase):
     def test_reader_does_not_open_the_report(self):
         with patch.object(game_page, 'get_cached_report') as cached:
             outputs = game_page.read_game_drawer(
-                0, 'g1', 'plg', None, None, None, None, None, None, 2000,
+                0, 'g1', 'plg', 'tab-bs', {}, 400,
             )
         cached.assert_not_called()
+        self.assertEqual(len(outputs), 8)
         self.assertTrue(all(item is no_update for item in outputs))
 
     def test_reader_copies_a_ready_drawer_and_settles_the_interval(self):
@@ -158,13 +159,78 @@ class GameDrawerTests(unittest.TestCase):
             publisher._games[('b1vqz', 'g1')]['last_run'] = 0
         with patch.object(game_page, 'get_cached_report') as cached:
             outputs = game_page.read_game_drawer(
-                1, 'g1', 'plg', None, '{}', '{}', '{}', '{}', None, 2000,
+                1, 'g1', 'plg', 'tab-bs', {}, 400,
             )
         cached.assert_not_called()
         self.assertEqual(outputs[0], '{"ok": 1}')
-        self.assertIs(outputs[1], no_update)
+        self.assertTrue(all(item is no_update for item in outputs[1:5]))
         self.assertEqual(outputs[5], '{"status": "FINISHED"}')
         self.assertEqual(outputs[6], 35000)
+        self.assertIn('_game', outputs[7])
+        self.assertIn('bs', outputs[7])
+        self.assertIn('info', outputs[7])
+        self.assertEqual(outputs[7].get('_status'), 'FINISHED')
+        for hidden_key in ('pbp', 'lineup', 'matchup', 'rotation'):
+            self.assertNotIn(hidden_key, outputs[7])
+
+    def test_progressive_reader_interval_and_active_tab_emission(self):
+        self.assertIs(game_page._reader_interval(400, True, n_intervals=0), no_update)
+        self.assertEqual(game_page._reader_interval(400, True, n_intervals=1), 600)
+        self.assertEqual(game_page._reader_interval(600, True, n_intervals=2), 800)
+        self.assertEqual(game_page._reader_interval(800, True, n_intervals=3), 1200)
+        self.assertEqual(game_page._reader_interval(1200, True, n_intervals=4), 2000)
+        self.assertIs(game_page._reader_interval(2000, True, n_intervals=5), no_update)
+        self.assertEqual(game_page._reader_interval(35000, True, n_intervals=5, reset=True), 400)
+        self.assertEqual(game_page._reader_interval(2000, True, n_intervals=5, reset=True), 400)
+
+        publisher.note_game('b1vqz', 'g1', 'plg', now=0)
+        with publisher._LOCK:
+            publisher._game_snaps[('b1vqz', 'g1')] = {
+                'stores': {
+                    'bs': '{"ok": 1}',
+                    'pbp': '{"pbp": 1}',
+                    'lineup': '{"lineup": 1}',
+                    'matchup': '{"matchup": 1}',
+                    'rotation': '{"rot": 1}',
+                    'info': '{"status": "IN_PROGRESS"}',
+                },
+            }
+            publisher._games[('b1vqz', 'g1')]['kind'] = 'live'
+            publisher._games[('b1vqz', 'g1')]['last_run'] = 0
+
+        first = game_page.read_game_drawer(1, 'g1', 'plg', 'tab-bs', {}, 400)
+        hashes = first[7]
+        self.assertEqual(first[0], '{"ok": 1}')
+        self.assertTrue(all(x is no_update for x in first[1:5]))
+        self.assertEqual(first[6], 35000)
+
+        # Tab switch emits only rotation, does not alter interval
+        with patch.object(game_page, '_triggered_id', return_value='tabs'):
+            rot_out = game_page.read_game_drawer(1, 'g1', 'plg', 'tab-rotation', hashes, 35000)
+        self.assertTrue(all(rot_out[i] is no_update for i in (0, 1, 2, 3, 5, 6)))
+        self.assertEqual(rot_out[4], '{"rot": 1}')
+        hashes = rot_out[7]
+        self.assertIn('rotation', hashes)
+
+        # Switching back to already-synced Box Score emits nothing
+        with patch.object(game_page, '_triggered_id', return_value='tabs'):
+            back_out = game_page.read_game_drawer(1, 'g1', 'plg', 'tab-bs', hashes, 35000)
+        self.assertTrue(all(x is no_update for x in back_out))
+
+        # Status flip IN_PROGRESS -> FINISHED on tab-rotation forces rotation re-emit even if payload identical
+        with publisher._LOCK:
+            publisher._game_snaps[('b1vqz', 'g1')]['stores']['info'] = '{"status": "FINISHED"}'
+        settled_out = game_page.read_game_drawer(2, 'g1', 'plg', 'tab-rotation', hashes, 35000)
+        self.assertEqual(settled_out[4], '{"rot": 1}')
+        self.assertEqual(settled_out[5], '{"status": "FINISHED"}')
+        hashes = settled_out[7]
+
+        # Switching game clears prior hashes and resets interval to 400 when pending
+        publisher.note_game('b1vqz', 'g2', 'plg', now=10)
+        with patch.object(game_page, '_triggered_id', return_value='game_id'):
+            reset_out = game_page.read_game_drawer(5, 'g2', 'plg', 'tab-bs', hashes, 35000)
+        self.assertEqual(reset_out[6], 400)
+        self.assertEqual(reset_out[7], {'_game': 'plg:g2'})
 
     def test_same_fingerprint_fetches_and_skips_the_rebuild(self):
         calls = {'fetch': 0, 'publish': 0}
@@ -191,12 +257,20 @@ class GameDrawerTests(unittest.TestCase):
         self.addCleanup(lambda: [item.stop() for item in patches])
         with patch.object(game_page, 'lookup_game_status', return_value='FINISHED'), \
                 patch.object(game_page, 'publish_finished_snapshot', side_effect=published):
-            first = game_page.background_game_snapshot('org', 'g1', 'plg', None, None)
+            cold = game_page.background_game_snapshot('org', 'g1', 'plg', None, None)
+            self.assertEqual(calls['publish'], 1)
+            self.assertEqual(calls['fetch'], 0)
+            self.assertIsNone(cold['fingerprint'])
+
+            first = game_page.background_game_snapshot(
+                'org', 'g1', 'plg', cold['stores'], cold['fingerprint'],
+            )
             second = game_page.background_game_snapshot(
                 'org', 'g1', 'plg', first['stores'], first['fingerprint'],
             )
-        self.assertEqual(calls['publish'], 1)
-        self.assertGreater(calls['fetch'], 6)
+        self.assertEqual(calls['publish'], 2)
+        self.assertEqual(calls['fetch'], 12)
+        self.assertTrue(first['fingerprint'])
         self.assertTrue(second.get('unchanged'))
         self.assertEqual(second['fingerprint'], first['fingerprint'])
 
@@ -474,3 +548,73 @@ class UnifiedPrefetchAndEvictionTests(unittest.TestCase):
             frame_g5 = peek('org', 'g5')
             self.assertIsNotNone(get_rotation_summary('org', 'g5', id(frame_g5.playbyplay_df)))
             self.assertIsNotNone(get_lineup_summary('org', 'g5', id(frame_g5.playbyplay_df)))
+
+    def test_publisher_logs_queue_wait_slow_warning_and_failure_key(self):
+        def _live_builder(org, gid, league, prev, fp, prefetch=False):
+            return {
+                'stores': {'bs': '{"ok": 1}', 'info': '{"status": "IN_PROGRESS"}'},
+                'fingerprint': None,
+                'kind': 'live',
+            }
+
+        publisher.register_game_builder(_live_builder)
+        publisher.note_game('org', 'g-wait', 'plg', now=100.0)
+        publisher.note_game('org', 'g-wait', 'plg', now=101.0)
+        self.assertEqual(publisher._games[('org', 'g-wait')]['noted_at'], 100.0)
+
+        with self.assertLogs('synergy.live.build', level='INFO') as cm:
+            self.assertEqual(publisher.run_once(now=102.5), 'game')
+        self.assertTrue(any(
+            "publisher job kind=game key=('org', 'g-wait') queue_wait_ms=2500" in line
+            and 'ok=True' in line
+            for line in cm.output
+        ))
+        self.assertIsNone(publisher._games[('org', 'g-wait')]['noted_at'])
+
+        # Repeat tick (unchanged live game) runs with queue_wait_ms=0; >15s run logs WARNING
+        with patch.object(publisher.time, 'monotonic', side_effect=[10.0, 26.0]), \
+                self.assertLogs('synergy.live.build', level='INFO') as slow_cm:
+            self.assertEqual(publisher.run_once(now=140.0), 'game')
+        self.assertTrue(any('INFO:synergy.live.build:publisher job' in line and 'queue_wait_ms=0' in line for line in slow_cm.output))
+        self.assertTrue(any('WARNING:synergy.live.build:publisher slow job' in line and 'job_ms=16000' in line for line in slow_cm.output))
+
+        publisher.register_game_builder(lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('boom')))
+        publisher.note_game('org', 'g-fail', 'plg', now=200.0)
+        with self.assertLogs('synergy.unexpected', level='ERROR') as err_cm, \
+                self.assertLogs('synergy.live.build', level='INFO') as fail_build_cm:
+            self.assertEqual(publisher.run_once(now=200.0), 'game')
+        self.assertTrue(any("publisher job failed kind=game key=('org', 'g-fail')" in line for line in err_cm.output))
+        self.assertTrue(any("key=('org', 'g-fail')" in line and 'ok=False' in line for line in fail_build_cm.output))
+
+    def test_wake_event_and_deferred_prefetch_not_before(self):
+        with patch.object(publisher._WAKE, 'set') as quiet_spy:
+            publisher.note_game('org', 'g-quiet', 'plg', now=100.0)
+            self.assertEqual(quiet_spy.call_count, 0)
+
+        with patch.object(publisher, '_autostart', True), \
+                patch.object(publisher, 'start'), \
+                patch.object(publisher._WAKE, 'set') as set_spy:
+            publisher.note_game('org', 'g-wake', 'plg', now=100.0)
+            self.assertEqual(set_spy.call_count, 1)
+            publisher.note_prefetch_games('org', ['g-pf'], league='plg', defer_seconds=2.0, now=100.0)
+            self.assertEqual(set_spy.call_count, 2)
+            publisher.note_warmup_game('org', 'g-warm', league='plg')
+            self.assertEqual(set_spy.call_count, 3)
+
+        publisher.reset()
+        publisher._WAKE.clear()
+        publisher.register_game_builder(lambda *_a, **_k: {
+            'stores': {'bs': '{"ok": 1}', 'info': '{"status": "CONFIRMED"}'},
+            'fingerprint': None,
+            'kind': 'official',
+        })
+        seen_pf = []
+        publisher.register_prefetch_season_step(lambda org, sid, state: seen_pf.append((org, sid)) or {'phase': 'done'})
+        publisher.note_prefetch_games('org', ['g-def'], league='plg', defer_seconds=2.0, now=100.0)
+        publisher.note_prefetch_season('org', 'hist-s1', league='plg', defer_seconds=2.0, now=100.0)
+
+        self.assertIsNone(publisher.run_once(now=101.0))
+        self.assertEqual(publisher.run_once(now=102.0), 'prefetch_game')
+        self.assertEqual(publisher.run_once(now=102.0), 'prefetch_game')
+        self.assertEqual(publisher.run_once(now=102.0), 'prefetch_season')
+        self.assertEqual(seen_pf, [('org', 'hist-s1')])

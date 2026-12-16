@@ -1160,7 +1160,9 @@ class OnOffPageAndAuthTests(unittest.TestCase):
 
             sort_out, body1, ver1 = on_off_page.render_tab1_roster(scope_store, False, None, [], [], 'tab-roster', None)
             self.assertIs(sort_out, no_update)
-            self.assertIn('tab-roster', ver1)
+            self.assertIsInstance(ver1, str)
+            self.assertTrue(ver1)
+            self.assertEqual(ver1, on_off_page._oo_tab_fingerprint(scope_store, 'tab-roster', played_in=False))
 
             spec1 = to_jsonable(body1)
             nodes1 = list(_walk_nodes(spec1))
@@ -1202,7 +1204,9 @@ class OnOffPageAndAuthTests(unittest.TestCase):
             # Tab 2 WOWY (<2 players -> prompt; 2 own -> fives; 1 own + 1 opp -> pairs; sort + reset)
             w_sort_prompt, prompt_view, ver_w = on_off_page.render_tab2_wowy(scope_store, ['own:p1'], None, active_tab='tab-wowy')
             self.assertIs(w_sort_prompt, no_update)
-            self.assertIn('tab-wowy', ver_w)
+            self.assertIsInstance(ver_w, str)
+            self.assertTrue(ver_w)
+            self.assertEqual(ver_w, on_off_page._oo_tab_fingerprint(scope_store, 'tab-wowy', selected_values=['own:p1']))
             self.assertIn(reporter_on_off.EMPTY_WOWY_SELECT, str(to_jsonable(prompt_view)))
 
             w_sort_own, wowy_own, _ = on_off_page.render_tab2_wowy(scope_store, ['own:p1', 'own:p2'], None, active_tab='tab-wowy')
@@ -1367,6 +1371,54 @@ class OnOffPageAndAuthTests(unittest.TestCase):
                     self.assertIn('app-section-on-off', admin_layout.text)
                     admin_page = client.get('/on-off', cookies={COOKIE_NAME: admin_cookie})
                     self.assertEqual(admin_page.status_code, 200)
+
+    def test_tab_version_stores_are_split_and_single_owner(self):
+        import app
+        from pages import on_off as on_off_page
+        from ui.components import to_jsonable
+
+        with patch.object(on_off_page, 'is_admin', return_value=True):
+            nodes = list(_walk_nodes(to_jsonable(on_off_page.layout())))
+        stores_by_id = {
+            n.get('props', {}).get('id'): n.get('props', {})
+            for n in nodes
+            if isinstance(n, dict) and n.get('type') == 'Store' and n.get('props', {}).get('id')
+        }
+        all_ids = {
+            n.get('props', {}).get('id')
+            for n in nodes
+            if isinstance(n, dict) and n.get('props', {}).get('id')
+        }
+        self.assertNotIn('oo-tab-versions', all_ids)
+        for store_id in ('oo-tab1-version', 'oo-tab2-version'):
+            self.assertIn(store_id, stores_by_id)
+            self.assertEqual(stores_by_id[store_id].get('data'), '')
+            self.assertEqual(stores_by_id[store_id].get('storage_type'), 'memory')
+
+        tab1_owner_keys = [
+            key for key in app.app.callback_map
+            if 'oo-tab1-version.data' in key
+        ]
+        tab2_owner_keys = [
+            key for key in app.app.callback_map
+            if 'oo-tab2-version.data' in key
+        ]
+        self.assertEqual(len(tab1_owner_keys), 1)
+        self.assertEqual(len(tab2_owner_keys), 1)
+        self.assertNotIn('oo-tab1-version.data@', tab1_owner_keys[0])
+        self.assertNotIn('oo-tab2-version.data@', tab2_owner_keys[0])
+        self.assertFalse(any('oo-tab-versions' in key for key in app.app.callback_map))
+
+        router_key = '..oo-tab1-fetch.data...oo-tab2-fetch.data..'
+        self.assertIn(router_key, app.app.callback_map)
+        router_state = {
+            (item.get('id'), item.get('property'))
+            for item in app.app.callback_map[router_key].get('state', [])
+            if isinstance(item, dict)
+        }
+        self.assertIn(('oo-tab1-version', 'data'), router_state)
+        self.assertIn(('oo-tab2-version', 'data'), router_state)
+        self.assertNotIn(('oo-tab-versions', 'data'), router_state)
 
 
 if __name__ == '__main__':

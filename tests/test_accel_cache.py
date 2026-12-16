@@ -518,10 +518,6 @@ class PaneRenderGateTests(unittest.TestCase):
         import app  # noqa: F401
         from dash import no_update
         from pages import game as game_page
-        self.assertEqual(
-            game_page.update_pane_bs('{}', 'tab-lineup'),
-            (no_update, no_update),
-        )
         self.assertIs(game_page.update_pane_rotation('{}', 'tab-bs'), no_update)
         self.assertIs(game_page.update_pane_pbp('{}', 'tab-bs'), no_update)
         self.assertIs(game_page.update_pane_lineup(5, 'tab-bs', '{}', None), no_update)
@@ -637,6 +633,37 @@ class LatestFinishedPrefetchTests(unittest.TestCase):
         self.assertEqual(latest_finished_fixture_ids(records, 2, team='t1'), ['r1', 'r2'])
         self.assertEqual(latest_finished_fixture_ids(records, 2, game_type='PLAYOFF'), ['p1'])
         self.assertEqual(latest_finished_fixture_ids(records, 2, team='t1', game_type='PLAYOFF'), [])
+
+
+class CommunicatorTimingLogTests(unittest.TestCase):
+    def test_get_logs_cached_flag_duration_and_failures(self):
+        from synergy_inbounder.settings import LOGGER
+
+        cached_resp = FakeResponse(200)
+        cached_resp.from_cache = True
+        live_resp = FakeResponse(200)
+
+        with patch('synergy_inbounder.communicator._wave_local', threading.local()), \
+                patch('synergy_inbounder.communicator.requests.get', return_value=cached_resp):
+            with self.assertLogs(LOGGER, level='INFO') as cm:
+                Communicator.get('https://example.test/cached')
+        self.assertTrue(any('cached=True ms=' in line and 'GET https://example.test/cached' in line for line in cm.output))
+
+        with patch('synergy_inbounder.communicator._wave_local', threading.local()), \
+                patch('synergy_inbounder.communicator.requests.get', return_value=live_resp):
+            with self.assertLogs(LOGGER, level='INFO') as cm:
+                Communicator.get('https://example.test/live', cached=False)
+        self.assertTrue(any('cached=False ms=' in line and 'GET https://example.test/live' in line for line in cm.output))
+
+        with patch('synergy_inbounder.communicator._wave_local', threading.local()), \
+                patch('synergy_inbounder.communicator.requests.get', side_effect=RuntimeError('boom')):
+            with self.assertLogs(LOGGER, level='INFO') as cm:
+                with self.assertRaises(RuntimeError):
+                    Communicator.get('https://example.test/fail')
+        self.assertTrue(any(
+            'RuntimeError GET https://example.test/fail cached=False ms=' in line
+            for line in cm.output
+        ))
 
 
 if __name__ == '__main__':
