@@ -11,6 +11,7 @@ Read the matching spec before changing behavior or fixing a bug.
 
 ### Commands & Security
 
+- Dev/test dependencies: `python3 -m pip install -r requirements-dev.txt` (production deploys consume `requirements.txt` only).
 - Unit command: `python3 -m unittest discover -s tests -v`
 - Browser smoke: `python3 -m pytest tests/e2e -q` (needs Chromium once: `python3 -m playwright install chromium`). In a no-network sandbox, `tests/e2e/test_auth.py::test_authenticated_home_and_account_menu` fetches the `DashIconify` account SVG from Iconify CDN; run the offline suite with `-k "not test_authenticated_home_and_account_menu"` and run that single test with network access.
 - Report PDF text extract (when `assets/report_pdf.js`, `assets/report_blocks.js` PDF/font draw, or `NotoSansTC-Regular.ttf` change): `python3 -m pytest tests/e2e -q -m pdf_text -o addopts='-q --tb=short'`. Assert table-cell tokens (`PT` or `Min`, plus `20:00` or `Lin`). Score titles, page-header names, and notes do not count.

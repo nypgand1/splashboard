@@ -23,7 +23,7 @@ Open `http://localhost:8050` (not `127.0.0.1`; browsers do not share the OAuth s
 
 ## Tests
 
-Tests do not call live Synergy. Running tests on a clean clone requires only installing `requirements.txt`; `.env` is optional.
+Tests do not call live Synergy. Running the unit suite requires only installing `requirements.txt`; browser smoke, PDF checks, and audit/lint tools require `requirements-dev.txt` (`python3 -m pip install -r requirements-dev.txt`). `.env` is optional.
 
 Unit suite (every change):
 
@@ -34,6 +34,7 @@ python3 -m unittest discover -s tests -v
 Browser smoke (before commit, or when UI work is done). First-time setup requires installing Chromium once:
 
 ```bash
+python3 -m pip install -r requirements-dev.txt
 python3 -m playwright install chromium
 python3 -m pytest tests/e2e -q
 ```
