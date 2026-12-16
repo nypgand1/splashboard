@@ -11,6 +11,7 @@ from tests.e2e.fixtures import (
     LIVE_ID,
     PENDING_ID,
     PENDING_LIVE_ID,
+    PENDING_UNMOVED_ID,
     UPCOMING_ID,
 )
 
@@ -2080,7 +2081,15 @@ def test_pregame_pending_roster_view_transition_and_confirmed_poll_stop(page, e2
     assert '#None' not in pregame_text
     assert page.evaluate("() => document.body.getAttribute('data-game-poll-active')") == '1'
 
-    # 2. PENDING fixture whose summary/live reports periodId >= 1 transitions to 6-tab live view
+    # 1b. PENDING fixture whose summary/live reports periodId=1 with unmoved PT12M00S stays pregame
+    page.goto(e2e_server + f'/game/plg/{PENDING_UNMOVED_ID}', wait_until='domcontentloaded')
+    page.locator('#wrap-pregame .pregame-roster-card').first.wait_for(state='visible', timeout=20000)
+    assert page.locator('#wrap-pregame .pregame-roster-card').count() == 2
+    assert page.locator('#game-tabs-shell').is_visible() is False
+    assert 'Tip-off pending' in page.locator('#wrap-pregame').inner_text()
+    assert page.evaluate("() => document.body.getAttribute('data-game-poll-active')") == '1'
+
+    # 2. PENDING fixture whose summary/live reports moved Q1 clock (PT11M50S) transitions to 6-tab live view
     page.goto(e2e_server + f'/game/plg/{PENDING_LIVE_ID}', wait_until='domcontentloaded')
     page.locator('#pane-bs table').first.wait_for(state='visible', timeout=20000)
     assert page.locator('#game-tabs-shell').is_visible() is True

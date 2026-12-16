@@ -120,12 +120,58 @@ class PregameRosterViewTests(unittest.TestCase):
 
     def test_pregame_snapshot_skips_live_routes_and_transitions_on_summary_period(self):
         from synergy_inbounder.communicator import Communicator, SynergyAuthError
-        from synergy_inbounder.live_clock import clear_live_clocks, summary_period_id
+        from synergy_inbounder.live_clock import (
+            clear_live_clocks,
+            probe_pregame_period_id,
+            probe_pregame_started,
+            remember,
+            summary_period_id,
+            summary_play_started,
+        )
         from synergy_inbounder.publisher import PREGAME_CADENCE_SECONDS
 
         clear_live_clocks()
         self.assertEqual(summary_period_id({'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT11M'}}]}), 1)
         self.assertIsNone(summary_period_id({'data': []}))
+
+        # summary_play_started bounds across PLG (720s) & EASL (600s)
+        self.assertFalse(summary_play_started({'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT12M00S', 'running': True}}]}, 720))
+        self.assertFalse(summary_play_started({'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT10M00S', 'running': True}}]}, 600))
+        self.assertFalse(summary_play_started({'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT0S'}}]}, 720))
+        self.assertFalse(summary_play_started({'data': [{'status': {'periodId': 1}, 'clock': {}}]}, 720))
+        self.assertFalse(summary_play_started({'data': [{'status': {'periodId': 0}, 'clock': {'main': 'PT05M00S'}}]}, 720))
+        self.assertTrue(summary_play_started({'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT11M59S'}}]}, 720))
+        self.assertTrue(summary_play_started({'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT09M59.5S'}}]}, 600))
+        self.assertTrue(summary_play_started({'data': [{'status': {'periodId': 2}, 'clock': {'main': 'PT12M00S'}}]}, 720))
+        self.assertTrue(summary_play_started({'data': [{'status': {'periodId': 2}, 'clock': {}}]}, 720))
+
+        # probe_pregame_started respects throttle, same-org _CLOCKS, non-auth vs auth errors, and wrapper
+        clock_val = [100.0]
+        with patch.object(Communicator, 'get_fixture_live_summary', return_value={'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT12M00S'}}]}) as summary_mock:
+            self.assertFalse(probe_pregame_started('b1vqz', 'g-probe', 720, min_interval_seconds=60.0, now_fn=lambda: clock_val[0]))
+            self.assertEqual(summary_mock.call_count, 1)
+            clock_val[0] = 120.0
+            self.assertFalse(probe_pregame_started('b1vqz', 'g-probe', 720, min_interval_seconds=60.0, now_fn=lambda: clock_val[0]))
+            self.assertEqual(summary_mock.call_count, 1)
+        clock_val[0] = 200.0
+        with patch.object(Communicator, 'get_fixture_live_summary', return_value={'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT11M30S'}}]}):
+            self.assertTrue(probe_pregame_started('b1vqz', 'g-probe', 720, min_interval_seconds=60.0, now_fn=lambda: clock_val[0]))
+        clock_val[0] = 280.0
+        with patch.object(Communicator, 'get_fixture_live_summary', return_value={'data': [{'status': {'periodId': 2}, 'clock': {}}]}):
+            self.assertEqual(probe_pregame_period_id('b1vqz', 'g-probe', min_interval_seconds=60.0, now_fn=lambda: clock_val[0]), 2)
+        clock_val[0] = 360.0
+        with patch.object(Communicator, 'get_fixture_live_summary', side_effect=RuntimeError('net')):
+            self.assertFalse(probe_pregame_started('b1vqz', 'g-probe', 720, min_interval_seconds=60.0, now_fn=lambda: clock_val[0]))
+        clock_val[0] = 440.0
+        with patch.object(Communicator, 'get_fixture_live_summary', side_effect=SynergyAuthError('401')):
+            with self.assertRaises(SynergyAuthError):
+                probe_pregame_started('b1vqz', 'g-probe', 720, min_interval_seconds=60.0, now_fn=lambda: clock_val[0])
+        remember('b1vqz', 'other-live', '1Q 05:00')
+        clock_val[0] = 520.0
+        with patch.object(Communicator, 'get_fixture_live_summary') as skipped:
+            self.assertFalse(probe_pregame_started('b1vqz', 'g-probe', 720, min_interval_seconds=60.0, now_fn=lambda: clock_val[0]))
+            skipped.assert_not_called()
+        clear_live_clocks()
 
         info = {
             'date': '2026-03-01',
@@ -157,14 +203,21 @@ class PregameRosterViewTests(unittest.TestCase):
             self.assertEqual(pf['kind'], 'pregame')
             self.assertTrue(pf['unchanged'])
 
-        # Normal pregame builds Minimal Roster snapshot with zero LIVE_ROUTES calls
+        # Normal pregame holds Minimal Roster with quarter_seconds passed from cached_regulation_minutes
+        seen_qsec = []
+        def _fake_probe(_org, _fid, quarter_seconds=720.0, **_kwargs):
+            seen_qsec.append(quarter_seconds)
+            return False
+
         with patch.object(game_page, 'lookup_game_status', return_value='PENDING'), \
                 patch.object(game_page, '_info_dict', return_value=dict(info)), \
-                patch.object(game_page, 'probe_pregame_period_id', return_value=None), \
+                patch.object(game_page, 'cached_regulation_minutes', return_value=40), \
+                patch.object(game_page, 'probe_pregame_started', side_effect=_fake_probe), \
                 patch.object(Communicator, 'get_fixture_roster_synergy', return_value=roster_resp), \
                 patch.object(game_page.Parser, 'parse_id_tables', return_value={'pa': 'Away One', 'ph': 'Home One'}), \
                 patch.object(game_page, '_open_report', side_effect=AssertionError('must not call live routes')):
             snap = game_page.background_game_snapshot('b1vqz', 'g-pre', 'plg', None, None)
+            self.assertEqual(seen_qsec, [600.0])
             self.assertEqual(snap['kind'], 'pregame')
             parsed = json.loads(snap['stores']['info'])
             self.assertTrue(parsed['pregame'])
@@ -175,14 +228,41 @@ class PregameRosterViewTests(unittest.TestCase):
                 PREGAME_CADENCE_SECONDS * 1000,
             )
 
-        # Auth error fails closed to error store
+        # Auth error in pregame probe or live _info_dict fails closed to error store
         with patch.object(game_page, 'lookup_game_status', return_value='PENDING'), \
                 patch.object(game_page, '_info_dict', return_value=dict(info)), \
-                patch.object(game_page, 'probe_pregame_period_id', side_effect=SynergyAuthError('401')):
+                patch.object(game_page, 'probe_pregame_started', side_effect=SynergyAuthError('401')):
             err_snap = game_page.background_game_snapshot('b1vqz', 'g-pre', 'plg', None, None)
             self.assertEqual(json.loads(err_snap['stores']['info']).get('_ui'), 'error')
+        with patch.object(game_page, 'lookup_game_status', return_value='IN_PROGRESS'), \
+                patch.object(game_page, '_info_dict', side_effect=SynergyAuthError('401')):
+            live_err_snap = game_page.background_game_snapshot('b1vqz', 'g-live', 'plg', None, None)
+            self.assertEqual(json.loads(live_err_snap['stores']['info']).get('_ui'), 'error')
+            self.assertEqual(json.loads(live_err_snap['stores']['bs']).get('_ui'), 'error')
 
-        # When summary/live reports periodId >= 1, promotes to IN_PROGRESS live builder
+        # Empty-bundle safety latch: promoted PENDING with empty PBP & BS reverts to _build_pregame_snapshot
+        zero_split = pd.DataFrame().to_json(orient='split')
+        with patch.object(game_page, 'lookup_game_status', return_value='PENDING'), \
+                patch.object(game_page, '_info_dict', return_value=dict(info)), \
+                patch.object(game_page, 'cached_regulation_minutes', return_value=48), \
+                patch.object(game_page, 'probe_pregame_started', return_value=True), \
+                patch.object(game_page, 'update_bs_store', return_value=json.dumps({'qt_pts_df': zero_split})), \
+                patch.object(game_page, 'update_pbp_store', return_value=zero_split), \
+                patch.object(game_page, 'update_lineup_store', return_value='{}'), \
+                patch.object(game_page, 'update_matchup_store', return_value='{}'), \
+                patch.object(game_page, 'update_rotation_store', return_value='{}'), \
+                patch.object(game_page, 'update_match_info_store', return_value=json.dumps({'status': 'IN_PROGRESS'})), \
+                patch.object(Communicator, 'get_fixture_roster_synergy', return_value=roster_resp), \
+                patch.object(game_page.Parser, 'parse_id_tables', return_value={'pa': 'Away One', 'ph': 'Home One'}):
+            latched = game_page.background_game_snapshot('b1vqz', 'g-pre', 'plg', snap['stores'], None)
+            self.assertEqual(latched['kind'], 'pregame')
+            latched_info = json.loads(latched['stores']['info'])
+            self.assertTrue(latched_info['pregame'])
+            self.assertEqual(latched_info['status'], 'PENDING')
+            self.assertEqual(len(latched_info['roster']['away']['starters']), 1)
+
+        # Promoted PENDING with PBP or BS rows stays live IN_PROGRESS
+        non_empty_pbp = pd.DataFrame([{'periodId': 1, 'clock': 'PT11M30S'}]).to_json(orient='split')
         seen_statuses = []
         def _fake_info_store(_n, _gid, _lg, _prev, _info=None):
             seen_statuses.append((_info or {}).get('status'))
@@ -190,9 +270,10 @@ class PregameRosterViewTests(unittest.TestCase):
 
         with patch.object(game_page, 'lookup_game_status', return_value='PENDING'), \
                 patch.object(game_page, '_info_dict', return_value=dict(info)), \
-                patch.object(game_page, 'probe_pregame_period_id', return_value=1), \
+                patch.object(game_page, 'cached_regulation_minutes', return_value=48), \
+                patch.object(game_page, 'probe_pregame_started', return_value=True), \
                 patch.object(game_page, 'update_bs_store', return_value='{}'), \
-                patch.object(game_page, 'update_pbp_store', return_value='{}'), \
+                patch.object(game_page, 'update_pbp_store', return_value=non_empty_pbp), \
                 patch.object(game_page, 'update_lineup_store', return_value='{}'), \
                 patch.object(game_page, 'update_matchup_store', return_value='{}'), \
                 patch.object(game_page, 'update_rotation_store', return_value='{}'), \

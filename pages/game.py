@@ -15,7 +15,7 @@ from synergy_inbounder.logs import auth as log_auth
 from synergy_inbounder.logs import data as log_data
 from synergy_inbounder.logs import payload as log_payload
 from synergy_inbounder.logs import unexpected as log_unexpected
-from synergy_inbounder.live_clock import probe_pregame_period_id, scoreboard_from_pbp_frame
+from synergy_inbounder.live_clock import probe_pregame_started, scoreboard_from_pbp_frame
 from synergy_inbounder.names import display_name
 from synergy_inbounder.settings import (
     SYNERGY_EASL_ORGANIZATION_ID,
@@ -34,6 +34,7 @@ from synergy_inbounder.publisher import (
 )
 from synergy_inbounder.runtime_cache import (
     LIVE_CADENCE_SECONDS,
+    cached_regulation_minutes,
     forget_finished_report,
     get_cached_report,
     lookup_game_status,
@@ -1245,34 +1246,47 @@ def _build_pregame_snapshot(org, game_id, status, shared_info):
     return {'stores': {'info': serialized}, 'kind': 'pregame', 'fingerprint': digest}
 
 
+def _auth_error_snapshot(game_id, fingerprint):
+    err = _error_store(game_id=game_id)
+    return {
+        'stores': {key: err for key in _GAME_STORE_KEYS},
+        'kind': 'official',
+        'fingerprint': fingerprint,
+    }
+
+
 def background_game_snapshot(org, game_id, league, previous, fingerprint, prefetch=False):
     """Build one game off the request. A matching fingerprint skips the payload."""
     try:
         status = lookup_game_status(game_id, org)
     except SynergyAuthError:
         log_auth.exception('publisher status auth failed game=%s', game_id)
-        err = _error_store(game_id=game_id)
-        return {
-            'stores': {key: err for key in _GAME_STORE_KEYS},
-            'kind': 'official',
-            'fingerprint': fingerprint,
-        }
+        return _auth_error_snapshot(game_id, fingerprint)
     except Exception:
         log_unexpected.exception('publisher status failed game=%s', game_id)
         return {'unchanged': True, 'kind': 'live', 'fingerprint': fingerprint}
+    orig_status = status
+    orig_info = None
     shared_info = None
+    promoted_from_pregame = False
     if is_pre_tipoff_status(status):
         if prefetch:
             return {'unchanged': True, 'kind': 'pregame', 'fingerprint': fingerprint}
         try:
             shared_info = _info_dict(org, game_id)
+            orig_info = dict(shared_info) if isinstance(shared_info, dict) else shared_info
+            quarter_seconds = (cached_regulation_minutes(org, game_id) / 4.0) * 60.0
             if _pregame_summary_probe_allowed(status, shared_info, org):
-                probed_period = probe_pregame_period_id(
-                    org, game_id, min_interval_seconds=PREGAME_CADENCE_SECONDS,
+                started = probe_pregame_started(
+                    org,
+                    game_id,
+                    quarter_seconds=quarter_seconds,
+                    min_interval_seconds=PREGAME_CADENCE_SECONDS,
                 )
             else:
-                probed_period = None
-            if probed_period is not None and probed_period >= 1:
+                started = False
+            if started:
+                promoted_from_pregame = True
                 status = 'IN_PROGRESS'
                 if isinstance(shared_info, dict):
                     shared_info = dict(shared_info)
@@ -1281,12 +1295,7 @@ def background_game_snapshot(org, game_id, league, previous, fingerprint, prefet
                 return _build_pregame_snapshot(org, game_id, status, shared_info)
         except SynergyAuthError:
             log_auth.exception('pregame auth failed game=%s', game_id)
-            err = _error_store(game_id=game_id)
-            return {
-                'stores': {key: err for key in _GAME_STORE_KEYS},
-                'kind': 'official',
-                'fingerprint': fingerprint,
-            }
+            return _auth_error_snapshot(game_id, fingerprint)
         except Exception:
             log_unexpected.exception('pregame snapshot failed game=%s', game_id)
             return {'unchanged': True, 'kind': 'pregame', 'fingerprint': fingerprint}
@@ -1297,6 +1306,9 @@ def background_game_snapshot(org, game_id, league, previous, fingerprint, prefet
         if shared_info is None:
             try:
                 shared_info = _info_dict(org, game_id)
+            except SynergyAuthError:
+                log_auth.exception('live info auth failed game=%s', game_id)
+                return _auth_error_snapshot(game_id, fingerprint)
             except Exception:
                 shared_info = None
         prev_info = None if safe_loads(prev.get('info')).get('pregame') else prev.get('info')
@@ -1309,6 +1321,15 @@ def background_game_snapshot(org, game_id, league, previous, fingerprint, prefet
             update_match_info_store(1, game_id, league, prev_info, _info=shared_info),
         )
         stores = _merge_game_stores(previous, values)
+        if promoted_from_pregame:
+            pbp_status, _ = _pbp_frame(stores.get('pbp'))
+            bs_mode = box_score_screen(stores.get('bs'))['mode']
+            if pbp_status == 'empty' and bs_mode == 'empty':
+                try:
+                    return _build_pregame_snapshot(org, game_id, orig_status, orig_info)
+                except SynergyAuthError:
+                    log_auth.exception('pregame auth failed game=%s', game_id)
+                    return _auth_error_snapshot(game_id, fingerprint)
         return {'stores': stores, 'fingerprint': fingerprint, 'kind': 'live'}
     digest = None
     if is_finished_status(status) and not prefetch:

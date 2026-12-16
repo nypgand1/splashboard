@@ -73,7 +73,22 @@ def apply_patches():
 
     parser.Parser.parse_season_game_list_df = staticmethod(_season)
     parser.Parser.parse_id_tables = staticmethod(lambda *_a, **_k: dict(names))
-    runtime_cache.get_cached_report.factory = lambda _game_id: FakeReport()
+    from tests.e2e.fixtures import (
+        AWAY_ID,
+        FINISHED_2_ID,
+        FINISHED_ID,
+        FINISHED_PLAYOFF_ID,
+        HOME_ID,
+        PENDING_LIVE_ID,
+        PENDING_UNMOVED_ID,
+    )
+
+    def _report_factory(game_id):
+        if str(game_id) == PENDING_UNMOVED_ID:
+            raise AssertionError(f'must not call live routes for {game_id}')
+        return FakeReport()
+
+    runtime_cache.get_cached_report.factory = _report_factory
     runtime_cache.prefetch_latest_games = lambda *_a, **_k: None
     runtime_cache.warmup_game_report = lambda *_a, **_k: None
     runtime_cache.lookup_game_status = lambda game_id, organization_id=None: status_for(game_id)
@@ -83,15 +98,6 @@ def apply_patches():
             attr = getattr(communicator.Communicator, name)
             if callable(attr):
                 setattr(communicator.Communicator, name, staticmethod(_blocked))
-
-    from tests.e2e.fixtures import (
-        AWAY_ID,
-        FINISHED_2_ID,
-        FINISHED_ID,
-        FINISHED_PLAYOFF_ID,
-        HOME_ID,
-        PENDING_LIVE_ID,
-    )
 
     def _stats_dict(pts, two_m, two_a, three_m, three_a, ftm, fta, ast, tov, mins='PT200M'):
         return {
@@ -260,7 +266,11 @@ def apply_patches():
         lambda _org_id, fixture_id, *_a, **_k: (
             {'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT11M50S'}}]}
             if str(fixture_id) == PENDING_LIVE_ID
-            else {'data': []}
+            else (
+                {'data': [{'status': {'periodId': 1}, 'clock': {'main': 'PT12M00S'}}]}
+                if str(fixture_id) == PENDING_UNMOVED_ID
+                else {'data': []}
+            )
         )
     )
 
