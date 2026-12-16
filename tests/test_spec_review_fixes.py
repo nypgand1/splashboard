@@ -229,6 +229,7 @@ class SecurityAndAssetHeadersTests(unittest.TestCase):
         self.assertEqual(res.headers.get('x-content-type-options'), 'nosniff')
         self.assertEqual(res.headers.get('x-frame-options'), 'DENY')
         self.assertEqual(res.headers.get('referrer-policy'), 'same-origin')
+        self.assertIsNone(res.headers.get('strict-transport-security'))
 
         hashed = client.get('/assets/app.css?m=123456', follow_redirects=False)
         self.assertEqual(hashed.status_code, 200)
@@ -238,3 +239,27 @@ class SecurityAndAssetHeadersTests(unittest.TestCase):
         unhashed = client.get('/assets/app.css', follow_redirects=False)
         self.assertEqual(unhashed.status_code, 200)
         self.assertNotIn('immutable', unhashed.headers.get('cache-control', ''))
+
+    def test_hsts_is_gated_on_fly_and_https_only(self):
+        from types import SimpleNamespace
+        from starlette.responses import PlainTextResponse
+        from starlette.testclient import TestClient
+        import app as main_app
+
+        self.assertTrue(main_app._should_emit_hsts(SimpleNamespace(fly=True, https_only=True)))
+        self.assertFalse(main_app._should_emit_hsts(SimpleNamespace(fly=False, https_only=True)))
+        self.assertFalse(main_app._should_emit_hsts(SimpleNamespace(fly=True, https_only=False)))
+        self.assertFalse(main_app._should_emit_hsts(SimpleNamespace(fly=False, https_only=False)))
+
+        async def _ok_app(scope, receive, send):
+            await PlainTextResponse('ok')(scope, receive, send)
+
+        with_hsts = TestClient(main_app._SecurityAndAssetHeadersMiddleware(_ok_app, emit_hsts=True))
+        res_on = with_hsts.get('/login')
+        self.assertEqual(res_on.headers.get('strict-transport-security'), 'max-age=31536000')
+        self.assertNotIn('includesubdomains', res_on.headers.get('strict-transport-security', '').lower())
+        self.assertNotIn('preload', res_on.headers.get('strict-transport-security', '').lower())
+
+        without_hsts = TestClient(main_app._SecurityAndAssetHeadersMiddleware(_ok_app, emit_hsts=False))
+        res_off = without_hsts.get('/login')
+        self.assertIsNone(res_off.headers.get('strict-transport-security'))

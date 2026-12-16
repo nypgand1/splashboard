@@ -1818,3 +1818,74 @@ class Stage12EmptyLiveCopyAndSentinelTests(unittest.TestCase):
             open_mock.assert_called_once_with('g1', 'b1vqz')
 
 
+class Stage23ObservabilityTests(unittest.TestCase):
+    def test_background_game_snapshot_logs_timings_transitions_and_suppressed_errors(self):
+        with patch.object(game_page, 'lookup_game_status', return_value='FINISHED'), \
+                patch.object(game_page, '_official_digest', return_value='dig-1'), \
+                patch.object(game_page, 'mark_stale'), \
+                patch.object(game_page, 'forget_finished_report'), \
+                patch('synergy_inbounder.publisher.note_warmup_game'), \
+                patch.object(
+                    game_page,
+                    'publish_finished_snapshot',
+                    return_value=('{"qt_pts_df": "ok"}', '{}', '{}', '{}', '{}', json.dumps({'status': 'FINISHED'})),
+                ):
+            with self.assertLogs('synergy.live.build', level='INFO') as cm_fin:
+                snap = game_page.background_game_snapshot('b1vqz', 'g-obs-fin', 'plg', None, None)
+        self.assertEqual(snap['kind'], 'official')
+        self.assertTrue(any(
+            'game snapshot game=g-obs-fin org=b1vqz kind=official status=FINISHED digest_ms=' in line
+            and 'bundle_ms=' in line and 'build_ms=' in line
+            for line in cm_fin.output
+        ))
+
+        fake_pbp = json.dumps({
+            'data': [{'periodId': 1, 'clock': 'PT11M00S', 'eventType': '2pt', 'subType': 'jump', 'entityId': 'h1', 'personId': 'p1', 'success': 1}],
+            'columns': ['periodId', 'clock', 'eventType', 'subType', 'entityId', 'personId', 'success'],
+            'index': [0],
+        })
+        pregame_info = {
+            'status': 'PENDING',
+            'start_time_utc': '',
+            'start_time_local': '',
+            'organization_id': 'b1vqz',
+            'home_team_id': 'h1',
+            'away_team_id': 'a1',
+        }
+        with patch.object(game_page, 'lookup_game_status', return_value='PENDING'), \
+                patch.object(game_page, '_info_dict', return_value=pregame_info), \
+                patch.object(game_page, 'cached_regulation_minutes', return_value=48.0), \
+                patch.object(game_page, 'probe_pregame_started', return_value=True), \
+                patch.object(game_page, 'update_bs_store', return_value='{}'), \
+                patch.object(game_page, 'update_pbp_store', return_value=fake_pbp), \
+                patch.object(game_page, 'update_lineup_store', return_value='{}'), \
+                patch.object(game_page, 'update_matchup_store', return_value='{}'), \
+                patch.object(game_page, 'update_rotation_store', return_value='{}'), \
+                patch.object(game_page, 'update_match_info_store', return_value=json.dumps({'status': 'IN_PROGRESS'})):
+            with self.assertLogs('synergy.live.build', level='INFO') as cm_promo:
+                game_page.background_game_snapshot('b1vqz', 'g-obs-live', 'plg', None, None)
+        self.assertTrue(any('pregame transition game=g-obs-live' in line and 'trigger=summary_live' in line for line in cm_promo.output))
+        self.assertTrue(any('game snapshot game=g-obs-live' in line and 'kind=live status=IN_PROGRESS' in line for line in cm_promo.output))
+
+        # Non-auth exception from _info_dict in live path logs WARNING; prev pregame logs trigger=schedule_status
+        prev_pre = {'info': json.dumps({'pregame': True, 'status': 'PENDING'})}
+        with patch.object(game_page, 'lookup_game_status', return_value='IN_PROGRESS'), \
+                patch.object(game_page, '_info_dict', side_effect=RuntimeError('info down')), \
+                patch.object(game_page, 'update_bs_store', return_value='{}'), \
+                patch.object(game_page, 'update_pbp_store', return_value=fake_pbp), \
+                patch.object(game_page, 'update_lineup_store', return_value='{}'), \
+                patch.object(game_page, 'update_matchup_store', return_value='{}'), \
+                patch.object(game_page, 'update_rotation_store', return_value='{}'), \
+                patch.object(game_page, 'update_match_info_store', return_value=json.dumps({'status': 'IN_PROGRESS'})):
+            with self.assertLogs('synergy.data', level='WARNING') as cm_warn, \
+                    self.assertLogs('synergy.live.build', level='INFO') as cm_sched:
+                game_page.background_game_snapshot('b1vqz', 'g-obs-sched', 'plg', prev_pre, None)
+        self.assertTrue(any('live info lookup failed game=g-obs-sched' in line for line in cm_warn.output))
+        self.assertTrue(any('trigger=schedule_status' in line for line in cm_sched.output))
+
+        with self.assertLogs('synergy.data', level='DEBUG') as cm_tip:
+            self.assertIsNone(game_page._parse_tipoff_utc({'start_time_utc': 'not-a-utc', 'start_time_local': 'not-a-local'}, 'b1vqz'))
+        self.assertTrue(any('tipoff utc parse failed' in line for line in cm_tip.output))
+        self.assertTrue(any('tipoff local parse failed' in line for line in cm_tip.output))
+
+

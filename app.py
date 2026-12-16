@@ -135,11 +135,16 @@ from auth.policy import SESSION_MAX_AGE
 from auth.routes import mount as mount_auth
 
 
+def _should_emit_hsts(cfg):
+    return bool(getattr(cfg, 'fly', False) and getattr(cfg, 'https_only', False))
+
+
 class _SecurityAndAssetHeadersMiddleware:
     """Attach baseline browser security headers and immutable caching for ?m= assets."""
 
-    def __init__(self, asgi_app):
+    def __init__(self, asgi_app, emit_hsts=False):
         self.app = asgi_app
+        self.emit_hsts = bool(emit_hsts)
 
     async def __call__(self, scope, receive, send):
         if scope.get('type') != 'http':
@@ -160,6 +165,8 @@ class _SecurityAndAssetHeadersMiddleware:
                 headers.setdefault('x-content-type-options', 'nosniff')
                 headers.setdefault('x-frame-options', 'DENY')
                 headers.setdefault('referrer-policy', 'same-origin')
+                if self.emit_hsts:
+                    headers.setdefault('strict-transport-security', 'max-age=31536000')
                 if is_hashed_asset and int(message.get('status') or 0) == 200:
                     headers['cache-control'] = 'public, max-age=31536000, immutable'
             await send(message)
@@ -183,7 +190,10 @@ server.add_middleware(
     path='/',
 )
 server.add_middleware(GZipMiddleware, minimum_size=1000)
-server.add_middleware(_SecurityAndAssetHeadersMiddleware)
+server.add_middleware(
+    _SecurityAndAssetHeadersMiddleware,
+    emit_hsts=_should_emit_hsts(_auth_config),
+)
 
 app._setup_server()
 _dash_callback.GLOBAL_CALLBACK_LIST.extend(app._callback_list)

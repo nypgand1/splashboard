@@ -474,3 +474,40 @@ class UnifiedPrefetchAndEvictionTests(unittest.TestCase):
             frame_g5 = peek('org', 'g5')
             self.assertIsNotNone(get_rotation_summary('org', 'g5', id(frame_g5.playbyplay_df)))
             self.assertIsNotNone(get_lineup_summary('org', 'g5', id(frame_g5.playbyplay_df)))
+
+    def test_publisher_logs_queue_wait_slow_warning_and_failure_key(self):
+        def _live_builder(org, gid, league, prev, fp, prefetch=False):
+            return {
+                'stores': {'bs': '{"ok": 1}', 'info': '{"status": "IN_PROGRESS"}'},
+                'fingerprint': None,
+                'kind': 'live',
+            }
+
+        publisher.register_game_builder(_live_builder)
+        publisher.note_game('org', 'g-wait', 'plg', now=100.0)
+        publisher.note_game('org', 'g-wait', 'plg', now=101.0)
+        self.assertEqual(publisher._games[('org', 'g-wait')]['noted_at'], 100.0)
+
+        with self.assertLogs('synergy.live.build', level='INFO') as cm:
+            self.assertEqual(publisher.run_once(now=102.5), 'game')
+        self.assertTrue(any(
+            "publisher job kind=game key=('org', 'g-wait') queue_wait_ms=2500" in line
+            and 'ok=True' in line
+            for line in cm.output
+        ))
+        self.assertIsNone(publisher._games[('org', 'g-wait')]['noted_at'])
+
+        # Repeat tick (unchanged live game) runs with queue_wait_ms=0; >15s run logs WARNING
+        with patch.object(publisher.time, 'monotonic', side_effect=[10.0, 26.0]), \
+                self.assertLogs('synergy.live.build', level='INFO') as slow_cm:
+            self.assertEqual(publisher.run_once(now=140.0), 'game')
+        self.assertTrue(any('INFO:synergy.live.build:publisher job' in line and 'queue_wait_ms=0' in line for line in slow_cm.output))
+        self.assertTrue(any('WARNING:synergy.live.build:publisher slow job' in line and 'job_ms=16000' in line for line in slow_cm.output))
+
+        publisher.register_game_builder(lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('boom')))
+        publisher.note_game('org', 'g-fail', 'plg', now=200.0)
+        with self.assertLogs('synergy.unexpected', level='ERROR') as err_cm, \
+                self.assertLogs('synergy.live.build', level='INFO') as fail_build_cm:
+            self.assertEqual(publisher.run_once(now=200.0), 'game')
+        self.assertTrue(any("publisher job failed kind=game key=('org', 'g-fail')" in line for line in err_cm.output))
+        self.assertTrue(any("key=('org', 'g-fail')" in line and 'ok=False' in line for line in fail_build_cm.output))

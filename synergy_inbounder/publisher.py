@@ -25,6 +25,7 @@ READER_WAIT_MS = 2000
 CONFIRMED_BATCH = 4
 PREFETCH_PBP_BATCH = 4
 PREFETCH_FACTS_BATCH = 4
+SLOW_JOB_WARNING_MS = 15000.0
 
 _LOCK = threading.Lock()
 _epoch = 0
@@ -85,7 +86,7 @@ def _touch_game(org, game_id, league, now):
     key = (org, str(game_id))
     slot = _games.get(key)
     if slot is None:
-        slot = {'seen': now, 'league': league, 'pending': False}
+        slot = {'seen': now, 'league': league, 'pending': False, 'noted_at': now}
         _games[key] = slot
     else:
         slot['seen'] = now
@@ -120,6 +121,7 @@ def note_season(org, season_id, view, now=None):
                 'seen': moment,
                 'view': dict(view or {}),
                 'pending': False,
+                'noted_at': moment,
                 'cycle': {
                     'phase': 'idle',
                     'next_due': moment + OFFICIAL_REFRESH_SECONDS,
@@ -147,6 +149,7 @@ def note_prefetch_games(org, game_ids, league=None):
     if not org or not game_ids:
         return
     slug = _league_slug(org, league)
+    moment = wall_now()
     added = False
     with _LOCK:
         for gid in game_ids:
@@ -161,6 +164,7 @@ def note_prefetch_games(org, game_ids, league=None):
                     'league': slug,
                     'phase': 'warmup' if has_snap else 'drawer',
                     'pending': False,
+                    'noted_at': moment,
                 }
                 added = True
             else:
@@ -168,6 +172,7 @@ def note_prefetch_games(org, game_ids, league=None):
                 _prefetch_games.move_to_end(key)
                 if slot.get('phase') == 'done' and key not in _game_snaps:
                     slot['phase'] = 'drawer'
+                    slot['noted_at'] = moment
                     added = True
     if added and _autostart:
         start()
@@ -181,6 +186,7 @@ def note_prefetch_season(org, season_id, league=None, game_type=None):
     if is_latest_season(org, season_id):
         return
     slug = _league_slug(org, league)
+    moment = wall_now()
     key = (org, str(season_id))
     with _LOCK:
         slot = _prefetch_seasons.get(key)
@@ -190,6 +196,7 @@ def note_prefetch_season(org, season_id, league=None, game_type=None):
                 'game_type': game_type,
                 'phase': 'bundle',
                 'pending': False,
+                'noted_at': moment,
                 'state': {
                     'league': slug,
                     'game_type': game_type,
@@ -204,6 +211,7 @@ def note_prefetch_season(org, season_id, league=None, game_type=None):
                 state['game_type'] = game_type
                 if slot.get('phase') == 'done':
                     slot['phase'] = 'pbp'
+                    slot['noted_at'] = moment
                     state['phase'] = 'pbp'
                 slot['state'] = state
             _prefetch_seasons.move_to_end(key)
@@ -216,6 +224,7 @@ def note_warmup_game(org, game_id, league=None):
     if not org or not game_id:
         return
     slug = _league_slug(org, league)
+    moment = wall_now()
     key = (org, str(game_id))
     with _LOCK:
         slot = _prefetch_games.get(key)
@@ -224,9 +233,11 @@ def note_warmup_game(org, game_id, league=None):
                 'league': slug,
                 'phase': 'warmup',
                 'pending': False,
+                'noted_at': moment,
             }
         elif slot.get('phase') == 'done':
             slot['phase'] = 'warmup'
+            slot['noted_at'] = moment
     if _autostart:
         start()
 
@@ -624,16 +635,35 @@ def run_once(now=None):
             return None
         kind, key = picked
         _mark_pending(kind, key, True)
+        slot = _table_for(kind).get(key)
+        noted_at = slot.get('noted_at') if slot is not None else None
+        if slot is not None:
+            slot['noted_at'] = None
+    queue_wait_ms = elapsed_since(noted_at, now=moment) * 1000.0 if noted_at is not None else 0.0
+    t0 = time.monotonic()
+    ok = True
     try:
         _execute(kind, key, moment, epoch)
     except Exception:
+        ok = False
         from synergy_inbounder.logs import unexpected
-        unexpected.exception('publisher job failed kind=%s', kind)
+        unexpected.exception('publisher job failed kind=%s key=%s', kind, key)
         _backoff(kind, key, moment, epoch)
     finally:
         with _LOCK:
             if epoch == _epoch:
                 _mark_pending(kind, key, False)
+        job_ms = (time.monotonic() - t0) * 1000.0
+        from synergy_inbounder.logs import build as log_build
+        log_build.info(
+            'publisher job kind=%s key=%s queue_wait_ms=%.0f job_ms=%.0f ok=%s',
+            kind, key, queue_wait_ms, job_ms, ok,
+        )
+        if job_ms > SLOW_JOB_WARNING_MS:
+            log_build.warning(
+                'publisher slow job kind=%s key=%s queue_wait_ms=%.0f job_ms=%.0f ok=%s',
+                kind, key, queue_wait_ms, job_ms, ok,
+            )
     return kind
 
 

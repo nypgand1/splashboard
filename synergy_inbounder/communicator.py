@@ -225,19 +225,37 @@ class Communicator:
             request_kwargs['expire_after'] = expire_after
         if cached and force_refresh:
             request_kwargs['force_refresh'] = True
-        if cached:
-            r = getter(url, params, **request_kwargs)
-        else:
-            uncached_kwargs = dict(kwargs)
-            if headers:
-                uncached_kwargs['headers'] = headers
-            if 'timeout' not in uncached_kwargs:
-                uncached_kwargs['timeout'] = LIVE_HTTP_TIMEOUT if live_route(url) else OFFICIAL_HTTP_TIMEOUT
-            with requests_cache.disabled():
-                r = getter(url, params, **uncached_kwargs)
-        _note_cache_hit(r)
-        LOGGER.info('{r} GET {url}'.format(r=r, url=url))
-        return r
+        t0 = time.monotonic()
+        r = None
+        err_name = None
+        try:
+            if cached:
+                r = getter(url, params, **request_kwargs)
+            else:
+                uncached_kwargs = dict(kwargs)
+                if headers:
+                    uncached_kwargs['headers'] = headers
+                if 'timeout' not in uncached_kwargs:
+                    uncached_kwargs['timeout'] = LIVE_HTTP_TIMEOUT if live_route(url) else OFFICIAL_HTTP_TIMEOUT
+                with requests_cache.disabled():
+                    r = getter(url, params, **uncached_kwargs)
+            _note_cache_hit(r)
+            return r
+        except Exception as exc:
+            err_name = type(exc).__name__
+            raise
+        finally:
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            status_or_err = r if r is not None else (err_name or 'ERR')
+            from_cache = bool(getattr(r, 'from_cache', False)) if r is not None else False
+            LOGGER.info(
+                '{status} GET {url} cached={cached} ms={ms:.0f}'.format(
+                    status=status_or_err,
+                    url=url,
+                    cached=from_cache,
+                    ms=elapsed_ms,
+                )
+            )
 
     @staticmethod
     def post_synergy_for_token(org_id=None):

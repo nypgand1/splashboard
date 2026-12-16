@@ -327,6 +327,53 @@ class HomeTeamFilterTests(unittest.TestCase):
         records = home_page.schedule_records(decorated)
         self.assertTrue(home_page.should_poll_home(records, now_utc=now_utc))
 
+    def test_df_data_sets_timings_and_load_home_game_list_logs_season_metrics(self):
+        empty_cols = [
+            'startTimeLocal', 'startTimeUTC', 'fixtureId', 'fixtureType',
+            'venueId', 'status', 'teamIdHome', 'teamScoreHome',
+            'teamIdAway', 'teamScoreAway',
+        ]
+        with patch.object(home_page.Parser, 'parse_season_game_list_df', return_value=pd.DataFrame(columns=empty_cols)), \
+                patch.object(home_page.Parser, 'parse_id_tables', return_value={}):
+            empty_out = home_page.df_data(prefetch=False)
+        self.assertIn('timings', empty_out.attrs)
+        self.assertEqual(set(empty_out.attrs['timings'].keys()), {'season_ms', 'id_table_ms'})
+
+        row_df = pd.DataFrame([{
+            'startTimeLocal': '2026-05-01T18:45:00',
+            'startTimeUTC': '2026-05-01T10:45:00Z',
+            'fixtureId': 'g-1',
+            'fixtureType': 'REGULAR',
+            'venueId': 'v1',
+            'status': 'CONFIRMED',
+            'teamIdHome': 'h1',
+            'teamScoreHome': 90,
+            'teamIdAway': 'a1',
+            'teamScoreAway': 80,
+        }])
+        with patch.object(home_page.Parser, 'parse_season_game_list_df', return_value=row_df), \
+                patch.object(home_page.Parser, 'parse_id_tables', return_value={'h1': 'Braves', 'a1': 'Kings'}), \
+                patch.object(home_page, 'season_refresh_state', return_value={'label': 'Last Update: 12:00', 'delayed': False}), \
+                patch.object(home_page, 'id_refresh_state', return_value={'delayed': False}), \
+                patch.object(home_page, '_apply_live_clocks', side_effect=lambda recs, *_args: recs):
+            with self.assertLogs('synergy.season', level='INFO') as cm:
+                home_page.load_home_game_list(0, None, None)
+        self.assertTrue(any(
+            'season_ms=' in msg and 'id_table_ms=' in msg and 'clocks_ms=' in msg
+            and 'total_ms=' in msg and 'rows=1' in msg
+            for msg in cm.output
+        ))
+
+        plain_decorated = home_page._decorate_schedule(row_df.assign(Venue='Arena', **{'Home Team': 'Braves', 'Away Team': 'Kings'}))
+        self.assertNotIn('timings', plain_decorated.attrs)
+        with patch.object(home_page, 'df_data', return_value=plain_decorated), \
+                patch.object(home_page, 'season_refresh_state', return_value={'label': 'Last Update: 12:00', 'delayed': False}), \
+                patch.object(home_page, 'id_refresh_state', return_value={'delayed': False}), \
+                patch.object(home_page, '_apply_live_clocks', side_effect=lambda recs, *_args: recs):
+            with self.assertLogs('synergy.season', level='INFO') as cm2:
+                home_page.load_home_game_list(0, None, None)
+        self.assertTrue(any('season_ms=0 id_table_ms=0' in msg and 'rows=1' in msg for msg in cm2.output))
+
 
 def _by_class(node, class_name):
     found = []

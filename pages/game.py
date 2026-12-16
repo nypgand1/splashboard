@@ -2,6 +2,8 @@ import datetime
 import io
 import json
 import os
+import threading
+import time
 
 from dash import ALL, ctx, dcc, html, Input, Output, State, callback, register_page, clientside_callback, no_update
 import dash_mantine_components as dmc
@@ -12,9 +14,12 @@ from auth.config import load_config
 from auth.current import get as current_principal
 from synergy_inbounder.communicator import LiveBudgetWait, SynergyAuthError, is_valid_fixture_id
 from synergy_inbounder.logs import auth as log_auth
+from synergy_inbounder.logs import build as log_build
 from synergy_inbounder.logs import data as log_data
 from synergy_inbounder.logs import payload as log_payload
 from synergy_inbounder.logs import unexpected as log_unexpected
+
+_BUILD_TIMINGS = threading.local()
 from synergy_inbounder.live_clock import probe_pregame_started, scoreboard_from_pbp_frame
 from synergy_inbounder.names import display_name
 from synergy_inbounder.settings import (
@@ -915,7 +920,11 @@ def _live_report(game_id, org, status=None):
         status = _fixture_status(game_id, org)
     if not is_live_play_status(status):
         return None, None
+    t_bundle = time.monotonic()
     report = _open_report(game_id, org)
+    if getattr(_BUILD_TIMINGS, 'active', False) and not getattr(_BUILD_TIMINGS, 'bundle_recorded', False):
+        _BUILD_TIMINGS.bundle_ms = (time.monotonic() - t_bundle) * 1000.0
+        _BUILD_TIMINGS.bundle_recorded = True
     generation = report_generation(game_id, org)
     if _stale(game_id, org, generation):
         return None, generation
@@ -957,7 +966,11 @@ def publish_finished_snapshot(n, game_id, league='plg', _sentinel='finished', *,
     try:
         if _is_game_load(n, _triggered_id()) and is_finished_status(status):
             warmup_game_report(game_id, organization_id=org)
+        t_bundle = time.monotonic()
         report = _open_report(game_id, org)
+        if getattr(_BUILD_TIMINGS, 'active', False):
+            _BUILD_TIMINGS.bundle_ms = (time.monotonic() - t_bundle) * 1000.0
+            _BUILD_TIMINGS.bundle_recorded = True
         info = _info_dict(org, game_id)
     except SynergyAuthError:
         err = _error_store(game_id=game_id)
@@ -971,7 +984,12 @@ def publish_finished_snapshot(n, game_id, league='plg', _sentinel='finished', *,
     if not info or is_live_play_status(info.get('status')):
         return hold
     try:
-        return _finish_outputs(game_id, org, report, info)
+        t_ser = time.monotonic()
+        outputs = _finish_outputs(game_id, org, report, info)
+        if getattr(_BUILD_TIMINGS, 'active', False):
+            _BUILD_TIMINGS.build_ms = (time.monotonic() - t_ser) * 1000.0
+            _BUILD_TIMINGS.build_recorded = True
+        return outputs
     except Exception:
         log_payload.exception('finished game payload failed game=%s', game_id)
         return hold
@@ -1175,8 +1193,8 @@ def _parse_tipoff_utc(info, org):
             dt = pd.to_datetime(raw_utc, utc=True)
             if not pd.isna(dt):
                 return dt.to_pydatetime()
-        except Exception:
-            pass
+        except Exception as exc:
+            log_data.debug('tipoff utc parse failed value=%r: %s', raw_utc, exc)
     raw_local = str((info or {}).get('start_time_local') or '').strip()
     if raw_local:
         try:
@@ -1187,8 +1205,8 @@ def _parse_tipoff_utc(info, org):
                     offset_hours = 9 if str(org) == SYNERGY_EASL_ORGANIZATION_ID else 8
                     py_dt = py_dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=offset_hours)))
                 return py_dt.astimezone(datetime.timezone.utc)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_data.debug('tipoff local parse failed value=%r org=%s: %s', raw_local, org, exc)
     return None
 
 
@@ -1229,7 +1247,8 @@ def _build_pregame_snapshot(org, game_id, status, shared_info):
         id_table = Parser.parse_id_tables(org)
     except SynergyAuthError:
         raise
-    except Exception:
+    except Exception as exc:
+        log_data.warning('pregame id table lookup failed game=%s org=%s: %s', game_id, org, exc)
         id_table = {}
     info['pregame'] = True
     info['roster'] = build_pregame_roster_payload(
@@ -1257,102 +1276,163 @@ def _auth_error_snapshot(game_id, fingerprint):
 
 def background_game_snapshot(org, game_id, league, previous, fingerprint, prefetch=False):
     """Build one game off the request. A matching fingerprint skips the payload."""
+    _BUILD_TIMINGS.active = True
+    _BUILD_TIMINGS.bundle_ms = 0.0
+    _BUILD_TIMINGS.bundle_recorded = False
+    _BUILD_TIMINGS.build_ms = 0.0
+    _BUILD_TIMINGS.build_recorded = False
     try:
-        status = lookup_game_status(game_id, org)
-    except SynergyAuthError:
-        log_auth.exception('publisher status auth failed game=%s', game_id)
-        return _auth_error_snapshot(game_id, fingerprint)
-    except Exception:
-        log_unexpected.exception('publisher status failed game=%s', game_id)
-        return {'unchanged': True, 'kind': 'live', 'fingerprint': fingerprint}
-    orig_status = status
-    orig_info = None
-    shared_info = None
-    promoted_from_pregame = False
-    if is_pre_tipoff_status(status):
-        if prefetch:
-            return {'unchanged': True, 'kind': 'pregame', 'fingerprint': fingerprint}
         try:
-            shared_info = _info_dict(org, game_id)
-            orig_info = dict(shared_info) if isinstance(shared_info, dict) else shared_info
-            quarter_seconds = (cached_regulation_minutes(org, game_id) / 4.0) * 60.0
-            if _pregame_summary_probe_allowed(status, shared_info, org):
-                started = probe_pregame_started(
-                    org,
-                    game_id,
-                    quarter_seconds=quarter_seconds,
-                    min_interval_seconds=PREGAME_CADENCE_SECONDS,
-                )
-            else:
-                started = False
-            if started:
-                promoted_from_pregame = True
-                status = 'IN_PROGRESS'
-                if isinstance(shared_info, dict):
-                    shared_info = dict(shared_info)
-                    shared_info['status'] = 'IN_PROGRESS'
-            else:
-                return _build_pregame_snapshot(org, game_id, status, shared_info)
+            status = lookup_game_status(game_id, org)
         except SynergyAuthError:
-            log_auth.exception('pregame auth failed game=%s', game_id)
+            log_auth.exception('publisher status auth failed game=%s', game_id)
             return _auth_error_snapshot(game_id, fingerprint)
         except Exception:
-            log_unexpected.exception('pregame snapshot failed game=%s', game_id)
-            return {'unchanged': True, 'kind': 'pregame', 'fingerprint': fingerprint}
-    if is_live_play_status(status):
-        if prefetch:
+            log_unexpected.exception('publisher status failed game=%s', game_id)
             return {'unchanged': True, 'kind': 'live', 'fingerprint': fingerprint}
-        prev = previous or {}
-        if shared_info is None:
+        orig_status = status
+        orig_info = None
+        shared_info = None
+        promoted_from_pregame = False
+        if is_pre_tipoff_status(status):
+            if prefetch:
+                return {'unchanged': True, 'kind': 'pregame', 'fingerprint': fingerprint}
             try:
                 shared_info = _info_dict(org, game_id)
+                orig_info = dict(shared_info) if isinstance(shared_info, dict) else shared_info
+                quarter_seconds = (cached_regulation_minutes(org, game_id) / 4.0) * 60.0
+                if _pregame_summary_probe_allowed(status, shared_info, org):
+                    started = probe_pregame_started(
+                        org,
+                        game_id,
+                        quarter_seconds=quarter_seconds,
+                        min_interval_seconds=PREGAME_CADENCE_SECONDS,
+                    )
+                else:
+                    started = False
+                if started:
+                    promoted_from_pregame = True
+                    status = 'IN_PROGRESS'
+                    if isinstance(shared_info, dict):
+                        shared_info = dict(shared_info)
+                        shared_info['status'] = 'IN_PROGRESS'
+                else:
+                    t_pre = time.monotonic()
+                    snap = _build_pregame_snapshot(org, game_id, status, shared_info)
+                    build_ms = (time.monotonic() - t_pre) * 1000.0
+                    log_build.info(
+                        'game snapshot game=%s org=%s kind=%s status=%s digest_ms=0 bundle_ms=0 build_ms=%.0f',
+                        game_id, org, 'pregame', status, build_ms,
+                    )
+                    return snap
             except SynergyAuthError:
-                log_auth.exception('live info auth failed game=%s', game_id)
+                log_auth.exception('pregame auth failed game=%s', game_id)
                 return _auth_error_snapshot(game_id, fingerprint)
             except Exception:
-                shared_info = None
-        prev_info = None if safe_loads(prev.get('info')).get('pregame') else prev.get('info')
-        values = (
-            update_bs_store(1, game_id, league, prev.get('bs'), _status=status),
-            update_pbp_store(1, game_id, league, prev.get('pbp'), _status=status),
-            update_lineup_store(1, game_id, league, prev.get('lineup'), _status=status),
-            update_matchup_store(1, game_id, league, prev.get('matchup'), _status=status, _info=shared_info),
-            update_rotation_store(1, game_id, league, prev.get('rotation'), _status=status, _info=shared_info),
-            update_match_info_store(1, game_id, league, prev_info, _info=shared_info),
-        )
-        stores = _merge_game_stores(previous, values)
-        if promoted_from_pregame:
-            pbp_status, _ = _pbp_frame(stores.get('pbp'))
-            bs_mode = box_score_screen(stores.get('bs'))['mode']
-            if pbp_status == 'empty' and bs_mode == 'empty':
+                log_unexpected.exception('pregame snapshot failed game=%s', game_id)
+                return {'unchanged': True, 'kind': 'pregame', 'fingerprint': fingerprint}
+        if is_live_play_status(status):
+            if prefetch:
+                return {'unchanged': True, 'kind': 'live', 'fingerprint': fingerprint}
+            prev = previous or {}
+            if shared_info is None:
                 try:
-                    return _build_pregame_snapshot(org, game_id, orig_status, orig_info)
+                    shared_info = _info_dict(org, game_id)
                 except SynergyAuthError:
-                    log_auth.exception('pregame auth failed game=%s', game_id)
+                    log_auth.exception('live info auth failed game=%s', game_id)
                     return _auth_error_snapshot(game_id, fingerprint)
-        return {'stores': stores, 'fingerprint': fingerprint, 'kind': 'live'}
-    digest = None
-    if is_finished_status(status) and not prefetch:
-        from synergy_inbounder.publisher import note_warmup_game
-        note_warmup_game(org, game_id, league)
-        try:
-            digest = _official_digest(org, game_id, status)
-        except Exception:
-            log_unexpected.exception('official fingerprint failed game=%s', game_id)
-            digest = None
-        if digest is not None and fingerprint is not None and digest == fingerprint:
-            return {'unchanged': True, 'fingerprint': digest, 'kind': 'official'}
-        if digest is not None:
-            mark_stale(org, game_id)
-            forget_finished_report(game_id, org)
-    # n=1 is not a page load, so this does not start the lineup warmup thread.
-    values = publish_finished_snapshot(1, game_id, league, _status=status)
-    stores = _merge_game_stores(previous, values)
-    return {
-        'stores': stores,
-        'fingerprint': digest if digest is not None else fingerprint,
-        'kind': _snapshot_kind(status, stores),
-    }
+                except Exception as exc:
+                    log_data.warning('live info lookup failed game=%s org=%s: %s', game_id, org, exc)
+                    shared_info = None
+            prev_info_parsed = safe_loads(prev.get('info'))
+            prev_was_pregame = bool(prev_info_parsed.get('pregame'))
+            prev_info = None if prev_was_pregame else prev.get('info')
+            t_live = time.monotonic()
+            values = (
+                update_bs_store(1, game_id, league, prev.get('bs'), _status=status),
+                update_pbp_store(1, game_id, league, prev.get('pbp'), _status=status),
+                update_lineup_store(1, game_id, league, prev.get('lineup'), _status=status),
+                update_matchup_store(1, game_id, league, prev.get('matchup'), _status=status, _info=shared_info),
+                update_rotation_store(1, game_id, league, prev.get('rotation'), _status=status, _info=shared_info),
+                update_match_info_store(1, game_id, league, prev_info, _info=shared_info),
+            )
+            stores = _merge_game_stores(previous, values)
+            bundle_ms = float(getattr(_BUILD_TIMINGS, 'bundle_ms', 0.0) or 0.0)
+            if promoted_from_pregame:
+                pbp_status, _ = _pbp_frame(stores.get('pbp'))
+                bs_mode = box_score_screen(stores.get('bs'))['mode']
+                if pbp_status == 'empty' and bs_mode == 'empty':
+                    try:
+                        t_latch = time.monotonic()
+                        latched = _build_pregame_snapshot(org, game_id, orig_status, orig_info)
+                        latch_build_ms = (time.monotonic() - t_latch) * 1000.0
+                        log_build.info(
+                            'game snapshot game=%s org=%s kind=%s status=%s digest_ms=0 bundle_ms=%.0f build_ms=%.0f latched=1',
+                            game_id, org, 'pregame', orig_status, bundle_ms, latch_build_ms,
+                        )
+                        return latched
+                    except SynergyAuthError:
+                        log_auth.exception('pregame auth failed game=%s', game_id)
+                        return _auth_error_snapshot(game_id, fingerprint)
+            build_ms = max(0.0, (time.monotonic() - t_live) * 1000.0 - bundle_ms)
+            if promoted_from_pregame:
+                log_build.info(
+                    'pregame transition game=%s org=%s orig_status=%s status=%s trigger=summary_live',
+                    game_id, org, orig_status, status,
+                )
+            elif prev_was_pregame:
+                log_build.info(
+                    'pregame transition game=%s org=%s orig_status=%s status=%s trigger=schedule_status',
+                    game_id, org, prev_info_parsed.get('status') or '', status,
+                )
+            log_build.info(
+                'game snapshot game=%s org=%s kind=%s status=%s digest_ms=0 bundle_ms=%.0f build_ms=%.0f',
+                game_id, org, 'live', status, bundle_ms, build_ms,
+            )
+            return {'stores': stores, 'fingerprint': fingerprint, 'kind': 'live'}
+        digest = None
+        digest_ms = 0.0
+        if is_finished_status(status) and not prefetch:
+            from synergy_inbounder.publisher import note_warmup_game
+            note_warmup_game(org, game_id, league)
+            t_digest = time.monotonic()
+            try:
+                digest = _official_digest(org, game_id, status)
+            except Exception:
+                log_unexpected.exception('official fingerprint failed game=%s', game_id)
+                digest = None
+            finally:
+                digest_ms = (time.monotonic() - t_digest) * 1000.0
+            if digest is not None and fingerprint is not None and digest == fingerprint:
+                log_build.info(
+                    'game snapshot game=%s org=%s kind=%s status=%s digest_ms=%.0f bundle_ms=0 build_ms=0 unchanged=1',
+                    game_id, org, 'official', status, digest_ms,
+                )
+                return {'unchanged': True, 'fingerprint': digest, 'kind': 'official'}
+            if digest is not None:
+                mark_stale(org, game_id)
+                forget_finished_report(game_id, org)
+        # n=1 is not a page load, so this does not start the lineup warmup thread.
+        t_fin = time.monotonic()
+        values = publish_finished_snapshot(1, game_id, league, _status=status)
+        stores = _merge_game_stores(previous, values)
+        bundle_ms = float(getattr(_BUILD_TIMINGS, 'bundle_ms', 0.0) or 0.0)
+        if getattr(_BUILD_TIMINGS, 'build_recorded', False):
+            build_ms = float(getattr(_BUILD_TIMINGS, 'build_ms', 0.0) or 0.0)
+        else:
+            build_ms = max(0.0, (time.monotonic() - t_fin) * 1000.0 - bundle_ms)
+        kind = _snapshot_kind(status, stores)
+        log_build.info(
+            'game snapshot game=%s org=%s kind=%s status=%s digest_ms=%.0f bundle_ms=%.0f build_ms=%.0f',
+            game_id, org, kind, status, digest_ms, bundle_ms, build_ms,
+        )
+        return {
+            'stores': stores,
+            'fingerprint': digest if digest is not None else fingerprint,
+            'kind': kind,
+        }
+    finally:
+        _BUILD_TIMINGS.active = False
 
 
 def _reader_interval(current, pending, pregame=False):
