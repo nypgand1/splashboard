@@ -23,18 +23,35 @@ class Parser:
 
     @staticmethod
     def _load_season_game_list_df(org_id, season_id):
-        season_game_list = Communicator.get_season_game_list(org_id, season_id)['data']
-        df = pd.DataFrame(season_game_list)
-
-        df[['teamAId', 'teamAIsHome', 'teamAScore']] = df['competitors'].apply(pd.Series)[0].apply(pd.Series)[['entityId', 'isHome', 'score']]
-        df[['teamBId', 'teamBIsHome', 'teamBScore']] = df['competitors'].apply(pd.Series)[1].apply(pd.Series)[['entityId', 'isHome', 'score']]
-
-        df['teamIdHome'] = df.apply(lambda x: x['teamAId'] if x['teamAIsHome'] else x['teamBId'], axis=1)
-        df['teamScoreHome'] = df.apply(lambda x: x['teamAScore'] if x['teamAIsHome'] else x['teamBScore'], axis=1)
-        df['teamIdAway'] = df.apply(lambda x: x['teamAId'] if not x['teamAIsHome'] else x['teamBId'], axis=1)
-        df['teamScoreAway'] = df.apply(lambda x: x['teamAScore'] if not x['teamAIsHome'] else x['teamBScore'], axis=1)
-
-        return df[['startTimeLocal', 'fixtureId', 'fixtureType', 'venueId', 'status', 'teamIdHome', 'teamScoreHome', 'teamIdAway', 'teamScoreAway']]
+        cols = [
+            'startTimeLocal', 'startTimeUTC', 'fixtureId', 'fixtureType',
+            'venueId', 'status', 'teamIdHome', 'teamScoreHome',
+            'teamIdAway', 'teamScoreAway',
+        ]
+        season_game_list = Communicator.get_season_game_list(org_id, season_id).get('data') or []
+        records = []
+        for item in season_game_list:
+            if not isinstance(item, dict):
+                continue
+            comps = item.get('competitors') or []
+            home = next((c for c in comps if isinstance(c, dict) and c.get('isHome')), None)
+            away = next((c for c in comps if isinstance(c, dict) and c is not home), None)
+            if home is None and len(comps) >= 2:
+                home = comps[1] if isinstance(comps[1], dict) else None
+                away = comps[0] if isinstance(comps[0], dict) else None
+            records.append({
+                'startTimeLocal': item.get('startTimeLocal'),
+                'startTimeUTC': item.get('startTimeUTC'),
+                'fixtureId': item.get('fixtureId'),
+                'fixtureType': item.get('fixtureType'),
+                'venueId': item.get('venueId'),
+                'status': item.get('status'),
+                'teamIdHome': home.get('entityId') if isinstance(home, dict) else None,
+                'teamScoreHome': home.get('score') if isinstance(home, dict) else None,
+                'teamIdAway': away.get('entityId') if isinstance(away, dict) else None,
+                'teamScoreAway': away.get('score') if isinstance(away, dict) else None,
+            })
+        return pd.DataFrame(records, columns=cols)
 
     @staticmethod
     def find_game_row(org_id, game_id, season_ids):
@@ -87,14 +104,16 @@ class Parser:
     @staticmethod
     def _stats_from_json(team_json, periods_json, player_json):
         def team_stats_row(t):
-            t['statistics']['entityId'] = t['entityId']
-            return t['statistics']
+            stats = dict(t.get('statistics') or {})
+            stats['entityId'] = t.get('entityId')
+            return stats
         team_stats_df = pd.DataFrame([team_stats_row(t) for t in team_json.get('data') or []])
 
         def team_stats_periods_row(t):
-            t['statistics']['entityId'] = t['entityId']
-            t['statistics']['periodId'] = t['periodId']
-            return t['statistics']
+            stats = dict(t.get('statistics') or {})
+            stats['entityId'] = t.get('entityId')
+            stats['periodId'] = t.get('periodId')
+            return stats
         team_stats_periods_df = pd.DataFrame([team_stats_periods_row(t) for t in periods_json.get('data') or []])
 
         def player_stats_row(p):
@@ -290,6 +309,7 @@ class Parser:
             for payload in (team_json, periods_json, player_json)
         )
         playbyplay_df.attrs['stats_failed'] = stats_failed
+        playbyplay_df.attrs['is_live'] = live
         roster_rows = Parser._roster_from_fixture_json(roster_json)
         stats_rows = Parser._roster_from_json(player_json)
         roster = Parser._merge_roster(roster_rows, stats_rows)

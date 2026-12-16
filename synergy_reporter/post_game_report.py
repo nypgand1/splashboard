@@ -44,6 +44,7 @@ from synergy_inbounder.names import (
     shared_short_labels,
     team_person_ids,
 )
+from synergy_inbounder.logs import data as log_data
 from synergy_inbounder.settings import SYNERGY_ORGANIZATION_ID
 from synergy_inbounder.parser import Parser
 from synergy_inbounder.possessions import annotate_possessions, possession_counts
@@ -184,6 +185,32 @@ def _regulation_base(minutes):
     return base
 
 
+KEY_STATS_OUTPUT_COLS = [
+    'Team', 'PIPM', 'PIPA', 'PIP',
+    'SCP2M', 'SCP2A', 'SCP3M', 'SCP3A', 'SCP',
+    'FBP2M', 'FBP2A', 'FBP3M', 'FBP3A', 'FBP',
+    'POT2M', 'POT2A', 'POT3M', 'POT3A', 'POT',
+    'BP',
+]
+
+LINEUP_OUTPUT_COLS = [
+    'Lineup', 'Min', '+/-', '2M', '2A', '2FG%', '3M', '3A', '3FG%',
+    'FTM', 'FTA', 'FT%', 'OR', 'DR', 'REB', 'AST', 'TO', 'ST', 'BS',
+    'PF', 'FD', 'PTS', 'PIP', 'SCP', 'FBP', 'POT', 'PPP',
+    'Opp_2M', 'Opp_2A', 'Opp_2FG%', 'Opp_3M', 'Opp_3A', 'Opp_3FG%',
+    'Opp_FTM', 'Opp_FTA', 'Opp_FT%', 'Opp_OR', 'Opp_DR', 'Opp_REB',
+    'Opp_AST', 'Opp_TO', 'Opp_ST', 'Opp_BS', 'Opp_PF', 'Opp_FD',
+    'Opp_PTS', 'Opp_PIP', 'Opp_SCP', 'Opp_FBP', 'Opp_POT', 'Opp_PPP',
+    '_lineup_key',
+]
+
+PBP_VIEW_OUTPUT_COLS = [
+    'timestamp', 'sequence', 'periodId', 'clock', 'entityId', 'Team',
+    'personId', 'Player', 'eventType', 'subType', 'success', 'scores',
+    'options', 'x', 'y', 'shirtNumber',
+]
+
+
 class PostGameReport():
     def __init__(self, game_id, organization_id=None):
         org = organization_id or SYNERGY_ORGANIZATION_ID
@@ -197,7 +224,17 @@ class PostGameReport():
             self.roster,
             self.player_stats_periods_df,
         ) = Parser.parse_game_bundle(org, game_id)
-        from synergy_inbounder.runtime_cache import cached_regulation_minutes
+        from synergy_inbounder.game_status import is_live_play_status
+        from synergy_inbounder.runtime_cache import (
+            cached_fixture_status,
+            cached_regulation_minutes,
+        )
+        self.game_id = game_id
+        attr_live = getattr(self.playbyplay_df, 'attrs', {}).get('is_live')
+        if attr_live is not None:
+            self.is_live = bool(attr_live)
+        else:
+            self.is_live = is_live_play_status(cached_fixture_status(org, game_id))
         self.regulation_minutes = cached_regulation_minutes(org, game_id)
         self.stats_failed = bool(getattr(self.playbyplay_df, 'attrs', {}).get('stats_failed'))
         self._derive_lock = threading.RLock()
@@ -209,6 +246,8 @@ class PostGameReport():
         self._matchup_payload = None
 
     def get_period_team_pts_df(self):
+        if self.team_stats_periods_df is None or self.team_stats_periods_df.empty:
+            return pd.DataFrame(columns=['Team'])
         qt_pts_df = pd.DataFrame()
         qt_pts_df['Team'] = self.team_stats_periods_df.apply(lambda x: display_name(self.id_table, x.get('entityId')), axis=1)
         qt_pts_df['Period'] = self.team_stats_periods_df['periodId'].apply(period_label)
@@ -223,6 +262,8 @@ class PostGameReport():
         return qt_pts_df
     
     def _period_team_metric_df(self, column_name, label):
+        if self.team_stats_periods_df is None or self.team_stats_periods_df.empty:
+            return pd.DataFrame(columns=['Team'])
         df = pd.DataFrame()
         df['Team'] = self.team_stats_periods_df.apply(
             lambda x: display_name(self.id_table, x.get('entityId')), axis=1,
@@ -327,14 +368,22 @@ class PostGameReport():
             return self._lineup_frame_df
 
     def _possession_totals(self, stats, period_ids):
+        if stats is None or stats.empty:
+            return pd.Series(dtype=float)
         pbp = getattr(self, 'playbyplay_df', None)
         if pbp is None or len(pbp) == 0:
+            def _col(name):
+                if name not in stats.columns:
+                    return pd.Series(0.0, index=stats.index, dtype=float)
+                return pd.to_numeric(stats[name], errors='coerce').fillna(0.0)
             return (
-                stats['fieldGoalsAttempted'].fillna(0)
-                + 0.4 * stats['freeThrowsAttempted'].fillna(0)
-                + stats['turnovers'].fillna(0)
-                - stats['reboundsOffensive'].fillna(0)
+                _col('fieldGoalsAttempted')
+                + 0.4 * _col('freeThrowsAttempted')
+                + _col('turnovers')
+                - _col('reboundsOffensive')
             )
+        if 'entityId' not in stats.columns:
+            return pd.Series(0.0, index=stats.index, dtype=float)
         counts = possession_counts(self._lineup_frame(), period_ids)
         return stats['entityId'].map(lambda entity_id: float(counts.get(entity_id, 0)))
 
@@ -503,8 +552,10 @@ class PostGameReport():
             
     def get_team_key_stats_df(self, source=None, period_ids=None):
         stats = self.team_stats_df if source is None else source
+        if stats is None or stats.empty or 'entityId' not in stats.columns:
+            return pd.DataFrame(columns=KEY_STATS_OUTPUT_COLS)
         k_df = pd.DataFrame()
-        k_df['Team'] = stats.apply(lambda x: display_name(self.id_table, x.get('entityId')), axis=1)
+        k_df['Team'] = stats['entityId'].map(lambda eid: display_name(self.id_table, eid))
         entity_ids = list(stats['entityId'])
         splits = _flag_split_counts(getattr(self, 'playbyplay_df', None), entity_ids, period_ids)
 
@@ -542,6 +593,9 @@ class PostGameReport():
     
     def _get_player_stats_df_dict(self, source=None, blank_usage=False):
         from synergy_reporter.report_components import sort_player_rows_for_report
+
+        if self.team_stats_df is None or self.team_stats_df.empty or 'entityId' not in self.team_stats_df.columns:
+            return {}
 
         roster_shirt_dict = {r['personId']: r['shirtNumber'] for r in (self.roster or []) if r.get('shirtNumber') is not None}
         roster_starter_dict = {r['personId']: bool(r.get('starter')) for r in (self.roster or [])}
@@ -664,7 +718,6 @@ class PostGameReport():
                 try:
                     return (0, int(bib_str))
                 except Exception as exc:
-                    from synergy_inbounder.logs import data as log_data
                     log_data.debug('lineup bib parse failed: %s', exc)
             return (1, person_name(self.id_table, pid))
 
@@ -700,19 +753,34 @@ class PostGameReport():
                         new_row = row.copy()
                         new_row[t] = list(combo)
                         expanded_rows.append(new_row)
-                    if expanded_rows:
-                        team_lineup_df = pd.DataFrame(expanded_rows)
-                        team_lineup_df['_combo_key'] = team_lineup_df[t].apply(lambda x: tuple(sorted(x)))
-                        grouped = team_lineup_df.groupby('_combo_key', as_index=False).sum(numeric_only=True, min_count=1)
-                        grouped[t] = grouped['_combo_key'].apply(list)
-                        team_lineup_df = grouped.drop(columns=['_combo_key'])
+                if expanded_rows:
+                    team_lineup_df = pd.DataFrame(expanded_rows)
+                    team_lineup_df['_combo_key'] = team_lineup_df[t].apply(lambda x: tuple(sorted(x)))
+                    grouped = team_lineup_df.groupby('_combo_key', as_index=False).sum(numeric_only=True, min_count=1)
+                    grouped[t] = grouped['_combo_key'].apply(list)
+                    team_lineup_df = grouped.drop(columns=['_combo_key'])
+                else:
+                    team_lineup_df = team_lineup_df.iloc[0:0]
             elif lineup_size and lineup_size > 5:
-                team_lineup_df = team_lineup_df[team_lineup_df[t].apply(lambda x: len(x) == lineup_size)]
+                team_lineup_df = team_lineup_df[
+                    team_lineup_df[t].apply(lambda x: isinstance(x, (list, tuple)) and len(x) == lineup_size)
+                ]
+
+            if team_lineup_df.empty:
+                if getattr(self, 'is_live', False):
+                    log_data.info(
+                        'empty lineup stats game=%s team=%s size=%s',
+                        getattr(self, 'game_id', None),
+                        team_name,
+                        lineup_size,
+                    )
+                u_df_dict[team_name] = pd.DataFrame(columns=LINEUP_OUTPUT_COLS)
+                continue
 
             team_lineup_df['Lineup'] = team_lineup_df[t].apply(lambda x: decode_lineup(x))
             team_lineup_df['_lineup_key'] = team_lineup_df[t].apply(_lineup_identity)
 
-            team_lineup_df['Min'] = team_lineup_df.apply(lambda x: f"{int(x['duration']//60)}:{x['duration']%60:02.0f}", axis=1)
+            team_lineup_df['Min'] = team_lineup_df['duration'].map(minutes_to_mmss)
             team_lineup_df['+/-'] = team_lineup_df['PTS']-team_lineup_df['Opp_PTS']
 
             # Zero values blanking. Compute % from raw M/A before blanking zeros.
@@ -797,22 +865,15 @@ class PostGameReport():
                 team_lineup_df[dest] = team_lineup_df[source].apply(_blank_count)
 
             team_lineup_df = sort_lineup_table(team_lineup_df)
-            u_df_dict[team_name] = team_lineup_df[[
-                'Lineup', 'Min', '+/-', '2M', '2A', '2FG%', '3M', '3A', '3FG%',
-                'FTM', 'FTA', 'FT%', 'OR', 'DR', 'REB', 'AST', 'TO', 'ST', 'BS',
-                'PF', 'FD', 'PTS', 'PIP', 'SCP', 'FBP', 'POT', 'PPP',
-                'Opp_2M', 'Opp_2A', 'Opp_2FG%', 'Opp_3M', 'Opp_3A', 'Opp_3FG%',
-                'Opp_FTM', 'Opp_FTA', 'Opp_FT%', 'Opp_OR', 'Opp_DR', 'Opp_REB',
-                'Opp_AST', 'Opp_TO', 'Opp_ST', 'Opp_BS', 'Opp_PF', 'Opp_FD',
-                'Opp_PTS', 'Opp_PIP', 'Opp_SCP', 'Opp_FBP', 'Opp_POT', 'Opp_PPP',
-                '_lineup_key',
-            ]].copy()
+            u_df_dict[team_name] = team_lineup_df[LINEUP_OUTPUT_COLS].copy()
 
         return u_df_dict
 
     def get_player_box_score_summary_json_dict(self, source=None):
         summary_dict = dict()
         team_df = self.team_stats_df if source is None else source
+        if team_df is None or team_df.empty or 'entityId' not in team_df.columns:
+            return summary_dict
         for t in team_df['entityId'].to_list():
             team_name = display_name(self.id_table, t)
             team_rows = team_df[team_df['entityId'] == t]
@@ -831,7 +892,6 @@ class PostGameReport():
                 try:
                     return int(v)
                 except Exception as exc:
-                    from synergy_inbounder.logs import data as log_data
                     log_data.debug('box score int parse failed: %s', exc)
                     return None
 
@@ -1023,9 +1083,12 @@ class PostGameReport():
 
     def _build_play_by_play_view(self):
         df = self._lineup_frame().copy()
+        if df.empty or 'entityId' not in df.columns:
+            self._play_by_play_view = pd.DataFrame(columns=PBP_VIEW_OUTPUT_COLS)
+            return self._play_by_play_view
         team_id_list = df['entityId'].dropna().unique()
-        
-        df['Team'] = df.apply(lambda x: self.id_table.get(x['entityId'], x['entityId']), axis=1)
+
+        df['Team'] = df['entityId'].map(lambda eid: self.id_table.get(eid, eid))
         df['Player'] = df['personId'].apply(lambda pid: person_name(self.id_table, pid))
         team_name_list = df['Team'].dropna().unique()
         
@@ -1059,11 +1122,15 @@ class PostGameReport():
             return str(sorted(names))[1:-1].replace('\'', '')
 
         for t in team_id_list:
-            lists = df[t].tolist() if t in df.columns else []
+            col_name = self.id_table.get(t, f"name_{t}")
+            if t not in df.columns:
+                df[col_name] = ''
+                continue
+            lists = df[t].tolist()
             shared = shared_short_labels(
                 self.id_table, team_person_ids(self.roster, t, lists),
             )
-            df[self.id_table.get(t, f"name_{t}")] = df[t].apply(
+            df[col_name] = df[t].apply(
                 lambda lineup, shared=shared: decode_lineup(lineup, shared)
             )
 

@@ -61,6 +61,7 @@ class SeasonListTests(unittest.TestCase):
     def test_flattens_home_and_away_competitors(self):
         payload = {'data': [{
             'startTimeLocal': '2026-01-01T19:00:00',
+            'startTimeUTC': '2026-01-01T11:00:00Z',
             'fixtureId': 'g1',
             'fixtureType': 'REGULAR',
             'venueId': 'v1',
@@ -76,13 +77,73 @@ class SeasonListTests(unittest.TestCase):
         ):
             df = Parser._load_season_game_list_df('org', 'season')
         self.assertEqual(list(df.columns), [
-            'startTimeLocal', 'fixtureId', 'fixtureType', 'venueId', 'status',
-            'teamIdHome', 'teamScoreHome', 'teamIdAway', 'teamScoreAway',
+            'startTimeLocal', 'startTimeUTC', 'fixtureId', 'fixtureType',
+            'venueId', 'status', 'teamIdHome', 'teamScoreHome',
+            'teamIdAway', 'teamScoreAway',
         ])
+        self.assertEqual(df.iloc[0]['startTimeUTC'], '2026-01-01T11:00:00Z')
         self.assertEqual(df.iloc[0]['teamIdHome'], 'home')
         self.assertEqual(df.iloc[0]['teamScoreHome'], 80)
         self.assertEqual(df.iloc[0]['teamIdAway'], 'away')
         self.assertEqual(df.iloc[0]['teamScoreAway'], 70)
+
+    def test_handles_empty_missing_score_and_ambiguous_competitors(self):
+        with patch(
+            'synergy_inbounder.parser.Communicator.get_season_game_list',
+            return_value={'data': []},
+        ):
+            empty_df = Parser._load_season_game_list_df('org', 'season')
+        self.assertTrue(empty_df.empty)
+        self.assertIn('startTimeUTC', empty_df.columns)
+        self.assertEqual(len(empty_df.columns), 10)
+
+        payload = {'data': [
+            {
+                'startTimeLocal': '2026-01-02T19:00:00',
+                'fixtureId': 'g-ambig-true',
+                'competitors': [
+                    {'entityId': 't1', 'isHome': True},
+                    {'entityId': 't2', 'isHome': True, 'score': 55},
+                ],
+            },
+            {
+                'startTimeLocal': '2026-01-03T19:00:00',
+                'fixtureId': 'g-ambig-false',
+                'competitors': [
+                    {'entityId': 'a0', 'isHome': False},
+                    {'entityId': 'h1', 'isHome': False},
+                ],
+            },
+            {
+                'startTimeLocal': '2026-01-04T19:00:00',
+                'fixtureId': 'g-one',
+                'competitors': [{'entityId': 'solo', 'isHome': False}],
+            },
+        ]}
+        with patch(
+            'synergy_inbounder.parser.Communicator.get_season_game_list',
+            return_value=payload,
+        ):
+            df = Parser._load_season_game_list_df('org', 'season')
+        self.assertEqual(df.iloc[0]['teamIdHome'], 't1')
+        self.assertEqual(df.iloc[0]['teamIdAway'], 't2')
+        self.assertTrue(pd.isna(df.iloc[0]['teamScoreHome']))
+        self.assertEqual(df.iloc[1]['teamIdHome'], 'h1')
+        self.assertEqual(df.iloc[1]['teamIdAway'], 'a0')
+        self.assertEqual(df.iloc[2]['teamIdAway'], 'solo')
+        self.assertIsNone(df.iloc[2]['teamIdHome'])
+
+    def test_stats_from_json_handles_none_statistics(self):
+        team_df, period_df, player_df, starters = Parser._stats_from_json(
+            {'data': [{'entityId': 'home', 'statistics': None}]},
+            {'data': [{'entityId': 'home', 'periodId': 1, 'statistics': None}]},
+            {'data': []},
+        )
+        self.assertEqual(team_df.iloc[0]['entityId'], 'home')
+        self.assertEqual(period_df.iloc[0]['entityId'], 'home')
+        self.assertEqual(int(period_df.iloc[0]['periodId']), 1)
+        self.assertTrue(player_df.empty)
+        self.assertEqual(starters['home'], [])
 
 
 class ParseGameBundleTests(unittest.TestCase):

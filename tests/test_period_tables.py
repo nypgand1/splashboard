@@ -250,3 +250,47 @@ class ShotPctDisplayTests(unittest.TestCase):
         self.assertEqual(row['3A'], 4)
         self.assertEqual(row['PTS'], '')
         self.assertEqual(row['PM'], '0-0')
+
+
+class EmptyReportFrameTests(unittest.TestCase):
+    def test_empty_periods_team_stats_and_pbp_views(self):
+        from synergy_reporter.post_game_report import (
+            KEY_STATS_OUTPUT_COLS,
+            PBP_VIEW_OUTPUT_COLS,
+        )
+
+        report = PostGameReport.__new__(PostGameReport)
+        report.team_stats_df = pd.DataFrame()
+        report.team_stats_periods_df = pd.DataFrame()
+        report.player_stats_df = pd.DataFrame()
+        report.player_stats_periods_df = pd.DataFrame()
+        report.playbyplay_df = pd.DataFrame()
+        report.starter_dict = {}
+        report.id_table = {'home': 'Braves'}
+        report.roster = []
+
+        self.assertEqual(list(report.get_period_team_pts_df().columns), ['Team'])
+        self.assertEqual(list(report.get_period_team_fouls_df().columns), ['Team'])
+        self.assertEqual(list(report.get_period_team_timeout_df().columns), ['Team'])
+        self.assertEqual(list(report.get_team_key_stats_df().columns), KEY_STATS_OUTPUT_COLS)
+        self.assertEqual(report._get_player_stats_df_dict(), {})
+        self.assertEqual(report.get_player_box_score_summary_json_dict(), {})
+        self.assertEqual(len(report._possession_totals(pd.DataFrame(), None)), 0)
+        missing_col = report._possession_totals(pd.DataFrame([{'foo': 1}]), None)
+        self.assertEqual(missing_col.tolist(), [0.0])
+
+        pbp = report._build_play_by_play_view()
+        self.assertEqual(list(pbp.columns), PBP_VIEW_OUTPUT_COLS)
+        self.assertTrue(pbp.empty)
+
+        report_missing_col = PostGameReport.__new__(PostGameReport)
+        report_missing_col.id_table = {'home': 'Braves', 'p1': 'Lin'}
+        report_missing_col.roster = []
+        report_missing_col.starter_dict = {}
+        report_missing_col.playbyplay_df = pd.DataFrame([
+            {'periodId': 1, 'clock': 'PT10M00S', 'sequence': 1, 'entityId': 'home',
+             'personId': 'p1', 'eventType': '2pt', 'subType': 'jump', 'success': 1,
+             'scores': {'home': 2}, 'timestamp': 't0', 'options': None},
+        ])
+        pbp_missing = report_missing_col._build_play_by_play_view()
+        self.assertIn('Braves', pbp_missing.columns)

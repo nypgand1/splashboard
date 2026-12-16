@@ -1097,10 +1097,12 @@ def _decorate_schedule(df):
     df['Status'] = df['status'].astype(str).str.strip()
     df['rawStatus'] = df['Status']
     df['Game Type'] = df['fixtureType']
-    df['Score'] = df.apply(
-        lambda x: format_score_display(x.get('status'), x.get('teamScoreHome'), x.get('teamScoreAway')),
-        axis=1,
-    )
+    df['Score'] = [
+        format_score_display(status, home_score, away_score)
+        for status, home_score, away_score in zip(
+            df['status'], df['teamScoreHome'], df['teamScoreAway'],
+        )
+    ]
     df['statusBucket'] = df['status'].apply(status_bucket)
     df['scoreClickable'] = df['status'].apply(score_is_clickable)
     for key in ('teamIdHome', 'teamIdAway', 'startTimeUTC'):
@@ -1143,7 +1145,11 @@ def df_data(prefetch=True, league=LEAGUE_PLG, season_id=None):
             log_unexpected.exception('home prefetch failed to start')
 
     df = game_list_df.copy()
-    df['Venue'] = df.apply(lambda x: display_name(id_table, x.get('venueId')), axis=1)
-    df['Home Team'] = df.apply(lambda x: display_name(id_table, x.get('teamIdHome')), axis=1)
-    df['Away Team'] = df.apply(lambda x: display_name(id_table, x.get('teamIdAway')), axis=1)
+    if df.empty:
+        for col in ('Venue', 'Home Team', 'Away Team'):
+            df[col] = pd.Series(dtype=object)
+        return _decorate_schedule(df)
+    df['Venue'] = df['venueId'].map(lambda v: display_name(id_table, v))
+    df['Home Team'] = df['teamIdHome'].map(lambda v: display_name(id_table, v))
+    df['Away Team'] = df['teamIdAway'].map(lambda v: display_name(id_table, v))
     return _decorate_schedule(df)

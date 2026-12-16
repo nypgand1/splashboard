@@ -1631,3 +1631,109 @@ class DuplicateOutputKeyTests(unittest.TestCase):
         self.assertEqual(matches, [])
 
 
+class Stage12EmptyLiveCopyAndSentinelTests(unittest.TestCase):
+    def test_six_tabs_show_live_empty_copy_for_json_string_match_info(self):
+        from ui_kit import EMPTY_GAME, EMPTY_GAME_LIVE, EMPTY_GAME_LIVE_NEXT, EMPTY_GAME_NEXT
+
+        live_info = json.dumps({'status': 'IN_PROGRESS'})
+        finished_info = json.dumps({'status': 'FINISHED'})
+        zero_split = pd.DataFrame(columns=['Team', 'Total']).to_json(orient='split')
+
+        # 1. Box Score (0-row split JSON)
+        bs_empty = {'game_id': 'g1', 'qt_pts_df': zero_split}
+        _chips, bar_style = game_page.period_bar_state(bs_empty)
+        self.assertEqual(bar_style, {'display': 'none'})
+        live_bs = game_page.box_score_sync_values(
+            bs_empty, 'all', 'g1', 'tab-bs', {}, 'tabs', match_info=live_info,
+        )
+        done_bs = game_page.box_score_sync_values(
+            bs_empty, 'all', 'g1', 'tab-bs', {}, 'tabs', match_info=finished_info,
+        )
+        bs_live_txt, bs_done_txt = [], []
+        _walk_text(live_bs, bs_live_txt)
+        _walk_text(done_bs, bs_done_txt)
+        self.assertIn(EMPTY_GAME_LIVE, bs_live_txt)
+        self.assertIn(EMPTY_GAME_LIVE_NEXT, bs_live_txt)
+        self.assertIn(EMPTY_GAME_NEXT, bs_done_txt)
+
+        # 2. Lineup (empty store & all-0-row team DataFrames)
+        all_zero_lineup = json.dumps({'5': {'Braves': pd.DataFrame().to_json(orient='split')}})
+        for store in ('{}', all_zero_lineup):
+            live_lineup = game_page.render_lineup_children(store, 5, match_info=live_info)
+            done_lineup = game_page.render_lineup_children(store, 5, match_info=finished_info)
+            lt, dt = [], []
+            _walk_text(live_lineup, lt)
+            _walk_text(done_lineup, dt)
+            self.assertIn(EMPTY_GAME_LIVE, lt)
+            self.assertIn(EMPTY_GAME_LIVE_NEXT, lt)
+            self.assertIn(EMPTY_GAME_NEXT, dt)
+
+        # 3. Matchups
+        _, live_m_status, _ = game_page.update_matchup_rows(
+            {'pairs': []}, 'away', 'tab-matchups', match_info_store=live_info,
+        )
+        _, done_m_status, _ = game_page.update_matchup_rows(
+            {'pairs': []}, 'away', 'tab-matchups', match_info_store=finished_info,
+        )
+        mt_live, mt_done = [], []
+        _walk_text(live_m_status, mt_live)
+        _walk_text(done_m_status, mt_done)
+        self.assertIn(EMPTY_GAME_LIVE, mt_live)
+        self.assertIn(EMPTY_GAME_LIVE_NEXT, mt_live)
+        self.assertIn(EMPTY_GAME_NEXT, mt_done)
+
+        # 4. Play-By-Play (missing columns & 0-row split JSON)
+        for store in ('{}', zero_split):
+            live_pbp = game_page.update_pane_pbp(store, 'tab-pbp', 'g1', 'plg', match_info_store=live_info)
+            done_pbp = game_page.update_pane_pbp(store, 'tab-pbp', 'g1', 'plg', match_info_store=finished_info)
+            pt_live, pt_done = [], []
+            _walk_text(live_pbp, pt_live)
+            _walk_text(done_pbp, pt_done)
+            self.assertIn(EMPTY_GAME_LIVE, pt_live)
+            self.assertIn(EMPTY_GAME_NEXT, pt_done)
+
+        # 5. Rotation
+        live_rot = game_page.update_pane_rotation('{}', 'tab-rotation', match_info_store=live_info)
+        done_rot = game_page.update_pane_rotation('{}', 'tab-rotation', match_info_store=finished_info)
+        rt_live, rt_done = [], []
+        _walk_text(live_rot, rt_live)
+        _walk_text(done_rot, rt_done)
+        self.assertIn(EMPTY_GAME_LIVE, rt_live)
+        self.assertIn(EMPTY_GAME_LIVE_NEXT, rt_live)
+        self.assertIn(EMPTY_GAME, rt_done)
+        self.assertIn(EMPTY_GAME_NEXT, rt_done)
+
+        # 6. Shot Chart
+        live_sc, *_ = game_page.shot_chart_outputs(game_page.shot_chart_panel('{}', live_info, 'all', 'all', 'all'))
+        done_sc, *_ = game_page.shot_chart_outputs(game_page.shot_chart_panel('{}', finished_info, 'all', 'all', 'all'))
+        st_live, st_done = [], []
+        _walk_text(live_sc, st_live)
+        _walk_text(done_sc, st_done)
+        self.assertIn(EMPTY_GAME_LIVE, st_live)
+        self.assertIn(EMPTY_GAME_LIVE_NEXT, st_live)
+        self.assertIn(EMPTY_GAME_NEXT, st_done)
+
+    def test_early_q1_empty_size5_skips_open_report_while_size4_builds(self):
+        from ui_kit import EMPTY_GAME_LIVE
+
+        live_info = json.dumps({'status': 'IN_PROGRESS'})
+        empty_five_store = json.dumps({'5': {}})
+        report = Mock()
+        report.get_all_lineup_stats_json_dict.return_value = {'4': {}}
+
+        with patch.object(game_page, '_open_report', return_value=report) as open_mock, \
+                patch.object(game_page, '_paint_info', return_value={'status': 'IN_PROGRESS'}):
+            out5 = game_page.update_pane_lineup(
+                '5', 'tab-lineup', empty_five_store, 'g1', False, 'plg', live_info,
+            )
+            open_mock.assert_not_called()
+            t5 = []
+            _walk_text(out5, t5)
+            self.assertIn(EMPTY_GAME_LIVE, t5)
+
+            game_page.update_pane_lineup(
+                '4', 'tab-lineup', empty_five_store, 'g1', False, 'plg', live_info,
+            )
+            open_mock.assert_called_once_with('g1', 'b1vqz')
+
+

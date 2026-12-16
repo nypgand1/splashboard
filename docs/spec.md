@@ -300,7 +300,7 @@ Standalone player On/Off and With-or-Without-You (WOWY) analysis for authenticat
   5. [Matchups](#matchups) (`tab-matchups`)
   6. [Play-By-Play](#play-by-play) (`tab-pbp`)
   7. [Report](#report) (`tab-report`) — **gated** to `FINISHED`/`CONFIRMED` (preventing exports of live mid-game stats that change on the next tick), `admin` role, and desktop (`>= 1280px`); hidden otherwise (switches to `tab-bs` if active when hidden).
-- Hidden tab callbacks return `no_update` without rebuilding. All two-team sections place **away above home** by fixture team labels (falling back to team-name order with home colors first only when labels are missing or equal). Invalid/null store JSON is treated as `{}` without raising.
+- Hidden tab callbacks return `no_update` without rebuilding. All two-team sections place **away above home** by fixture team labels (falling back to team-name order with home colors first only when labels are missing or equal). Invalid/null store JSON is treated as `{}` without raising. When a tab has no recorded data while `status` is live play (`is_live_play_status`), empty placeholders display `Waiting for game stats.` / `Live stats will appear automatically once plays are recorded.` instead of `Open another game from Home.`.
 
 #### Box Score period slices
 
@@ -348,7 +348,7 @@ Standalone player On/Off and With-or-Without-You (WOWY) analysis for authenticat
 #### Matchups
 
 - **Chrome**: `Last Update`, `matchup-team` segmented control (away then home, default away, session-only), then one mounted `dag.AgGrid` (`#matchup-grid`, unpaginated, same 27 columns and `1022px` designed width / responsive rules as Lineup Stats). Updates `rowData` in place so sort and Lineup filter survive viewpoint switches and live ticks.
-- **Rows & sort**: 5-on-5 overlaps with duration `> 0` only (full game). Top row is selected team five (`#ffffff`, left-aligned fw 700, `Min` and `+/-`); bottom row is opponent five (`#f1f5f9`, right-aligned fw 400 `#0f172a`, blank `Min`/`+/-`). Opening order: viewpoint `+/-` desc, `PPP` desc, duration desc, name asc. Empty copy: `No 5-player matchups for this game.` / `Open another game from Home.`
+- **Rows & sort**: 5-on-5 overlaps with duration `> 0` only (full game). Top row is selected team five (`#ffffff`, left-aligned fw 700, `Min` and `+/-`); bottom row is opponent five (`#f1f5f9`, right-aligned fw 400 `#0f172a`, blank `Min`/`+/-`). Opening order: viewpoint `+/-` desc, `PPP` desc, duration desc, name asc. Empty copy: `No 5-player matchups for this game.` / `Open another game from Home.` (or `Waiting for game stats.` / `Live stats will appear automatically once plays are recorded.` while live play is active).
 
 #### Play-By-Play
 

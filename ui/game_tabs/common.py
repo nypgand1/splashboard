@@ -7,10 +7,13 @@ import sys
 from dash import dcc, html
 import pandas as pd
 
+from synergy_inbounder.game_status import is_live_play_status
 from synergy_inbounder.logs import data as log_data
 from synergy_inbounder.runtime_cache import report_refresh_state
 from ui.components import (
     EMPTY_GAME,
+    EMPTY_GAME_LIVE,
+    EMPTY_GAME_LIVE_NEXT,
     EMPTY_GAME_NEXT,
     ERROR_GAME,
     empty_state,
@@ -69,7 +72,16 @@ def _last_update_span(game_id=None, organization_id=None, box=False):
     return last_update_line(label, delayed=delayed)
 
 
-def _empty_view():
+def _is_live_info(match_info):
+    info = match_info if isinstance(match_info, dict) else safe_loads(match_info)
+    if not isinstance(info, dict):
+        return False
+    return is_live_play_status(info.get('status'))
+
+
+def _empty_view(live=False):
+    if live:
+        return empty_state(EMPTY_GAME_LIVE, EMPTY_GAME_LIVE_NEXT)
     return empty_state(EMPTY_GAME, EMPTY_GAME_NEXT)
 
 

@@ -15,6 +15,7 @@ from ui.game_tabs.common import (
     _empty_view,
     _error_view,
     _game_module,
+    _is_live_info,
     _last_update_span,
     safe_loads,
 )
@@ -186,7 +187,7 @@ def render_rotation_children(rotation_store, view_store=None, match_info_store=N
     if payload.get('_ui') == 'error':
         return [_error_view(payload)]
     if not payload or not payload.get('teams'):
-        return [_empty_view()]
+        return [_empty_view(live=_is_live_info(match_info_store))]
     runs = payload.get('runs') or []
     periods = payload.get('periods') or []
     runs_row = _render_run_buttons(runs, periods)

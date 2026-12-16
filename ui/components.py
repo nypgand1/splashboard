@@ -34,6 +34,8 @@ EMPTY_HOME_FILTER_NEXT = 'Switch Game Type or Show.'
 EMPTY_HOME_FILTER_TEAM_NEXT = 'Switch Game Type, Show, or Team.'
 EMPTY_GAME = 'No data available.'
 EMPTY_GAME_NEXT = 'Open another game from Home.'
+EMPTY_GAME_LIVE = 'Waiting for game stats.'
+EMPTY_GAME_LIVE_NEXT = 'Live stats will appear automatically once plays are recorded.'
 EMPTY_MATCHUPS = 'No 5-player matchups for this game.'
 
 

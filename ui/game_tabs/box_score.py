@@ -18,6 +18,7 @@ from ui.components import loading_skeleton
 from ui.game_tabs.common import (
     _empty_view,
     _error_view,
+    _is_live_info,
     _last_update_span,
     safe_loads,
 )
@@ -172,9 +173,21 @@ def _format_metric(value, digits):
         return ''
 
 
+def _has_rows(raw_split):
+    if isinstance(raw_split, pd.DataFrame):
+        return not raw_split.empty
+    if not isinstance(raw_split, str) or not raw_split.strip():
+        return False
+    try:
+        frame = read_split_frame(raw_split)
+    except (ValueError, TypeError):
+        return False
+    return not frame.empty
+
+
 def period_bar_state(bs_store):
     payload = bs_store if isinstance(bs_store, dict) else safe_loads(bs_store)
-    ready = isinstance(payload, dict) and payload.get('_ui') != 'error' and bool(payload.get('qt_pts_df'))
+    ready = isinstance(payload, dict) and payload.get('_ui') != 'error' and _has_rows(payload.get('qt_pts_df'))
     chips = payload.get('period_chips') if isinstance(payload, dict) else None
     data = chips or [{'label': 'All', 'value': 'all'}]
     style = {'display': 'flex'} if ready else {'display': 'none'}
@@ -297,8 +310,8 @@ def render_bs_sections(bs_store, period='all', match_info=None):
     bs_dict = safe_loads(bs_store)
     if bs_dict.get('_ui') == 'error':
         return [_error_view(bs_dict)], []
-    if not bs_dict or not bs_dict.get('qt_pts_df'):
-        return [_empty_view()], []
+    if not bs_dict or not _has_rows(bs_dict.get('qt_pts_df')):
+        return [_empty_view(live=_is_live_info(match_info))], []
 
     frames = _bs_frames(bs_dict, period, match_info)
     away_name = frames.get('away_name')
@@ -417,7 +430,7 @@ def box_score_screen(bs_store, period='all', game_id=None, match_info=None):
         return {'mode': 'skeleton'}
     if payload.get('_ui') == 'error':
         return {'mode': 'error', 'payload': payload}
-    if not payload or not payload.get('qt_pts_df'):
+    if not payload or not _has_rows(payload.get('qt_pts_df')):
         return {'mode': 'empty'}
     return {'mode': 'ready', 'frames': _bs_frames(payload, period, match_info)}
 
@@ -488,7 +501,7 @@ def box_score_sync_values(bs_store, period, game_id, active_tab, column_state, t
         patch = _bs_shell('error', _error_view(screen.get('payload')))
         return tuple(patch[key] for key in BS_SYNC_KEYS)
     if screen['mode'] == 'empty':
-        patch = _bs_shell('empty', _empty_view())
+        patch = _bs_shell('empty', _empty_view(live=_is_live_info(match_info)))
         return tuple(patch[key] for key in BS_SYNC_KEYS)
 
     frames = screen['frames']

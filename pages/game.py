@@ -89,6 +89,8 @@ from synergy_reporter.shot_chart import (
 )
 from ui_kit import (
     EMPTY_GAME,
+    EMPTY_GAME_LIVE,
+    EMPTY_GAME_LIVE_NEXT,
     EMPTY_GAME_NEXT,
     EMPTY_MATCHUPS,
     ERROR_GAME,
@@ -128,6 +130,7 @@ from ui.game_tabs.common import (
     _empty_view,
     _error_store,
     _error_view,
+    _is_live_info,
     _last_update_span,
     _pane,
     _pbp_frame,
@@ -1493,11 +1496,12 @@ def update_bs_period(control_value, game_id):
     Output('pane-rotation', 'children'),
     Input('rotation_store', 'data'),
     Input('tabs', 'value'),
+    State('match_info_store', 'data'),
 )
-def update_pane_rotation(rotation_store, active_tab, view_store=None, match_info_store=None):
+def update_pane_rotation(rotation_store, active_tab, match_info_store=None):
     if active_tab != 'tab-rotation':
         return no_update
-    return render_rotation_children(rotation_store, view_store, match_info_store)
+    return render_rotation_children(rotation_store, match_info_store=match_info_store)
 
 
 @callback(
@@ -1753,8 +1757,9 @@ def update_matchup_last_update(matchup_store, active_tab, game_id=None, league='
     Input('matchup_store', 'data'),
     Input('matchup-team', 'value'),
     Input('tabs', 'value'),
+    State('match_info_store', 'data'),
 )
-def update_matchup_rows(matchup_store, viewpoint, active_tab):
+def update_matchup_rows(matchup_store, viewpoint, active_tab, match_info_store=None):
     if active_tab != 'tab-matchups':
         return no_update, no_update, no_update
     payload = safe_loads(matchup_store)
@@ -1767,6 +1772,8 @@ def update_matchup_rows(matchup_store, viewpoint, active_tab):
     if not isinstance(pairs, list):
         return [], loading_skeleton('table'), hidden
     if not pairs:
+        if _is_live_info(match_info_store):
+            return [], empty_state(EMPTY_GAME_LIVE, EMPTY_GAME_LIVE_NEXT), hidden
         return [], empty_state(EMPTY_MATCHUPS, EMPTY_GAME_NEXT), hidden
     return matchup_grid_records(payload, viewpoint), [], {'display': 'block'}
 
@@ -1790,11 +1797,12 @@ def update_shot_chart_last_update(pbp_store, active_tab, game_id=None, league='p
     Input('tabs', 'value'),
     State('game_id', 'children'),
     State('game_league', 'children'),
+    State('match_info_store', 'data'),
 )
-def update_pane_pbp(pbp_store, active_tab, game_id=None, league='plg'):
+def update_pane_pbp(pbp_store, active_tab, game_id=None, league='plg', match_info_store=None):
     if active_tab != 'tab-pbp':
         return no_update
-    return render_pbp_children(pbp_store, game_id, _organization(league))
+    return render_pbp_children(pbp_store, game_id, _organization(league), match_info=match_info_store)
 
 
 @callback(
@@ -1818,10 +1826,10 @@ def update_pane_lineup(lineup_size='5', active_tab='tab-lineup', lineup_store=No
     show_opp = bool(show_opp)
     info = _paint_info(match_info, game_id, league)
     meta = safe_loads(lineup_store)
-    if meta.get('_ui') in ('waiting', 'error'):
+    if isinstance(meta, dict) and meta.get('_ui') in ('waiting', 'error'):
         return render_lineup_children(lineup_store, size_int, show_opp=show_opp, match_info=info)
     lineup_dict = lineup_tables_for_size(lineup_store, size_int)
-    if not lineup_dict and game_id:
+    if not lineup_dict and (not isinstance(meta, dict) or str(size_int) not in meta) and game_id:
         org = _organization(league)
         if org is None or not is_valid_fixture_id(game_id):
             return [_error_view({'_ui': 'error', 'message': ERROR_GAME})]

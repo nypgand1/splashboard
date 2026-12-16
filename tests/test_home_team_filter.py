@@ -290,6 +290,43 @@ class HomeTeamFilterTests(unittest.TestCase):
         pending = dict(easl_far, status='PENDING')
         self.assertTrue(home_page.should_poll_home([pending], now_utc=now_utc))
 
+    def test_empty_df_data_unmapped_ids_and_parsed_utc_schedule_polling(self):
+        import datetime
+
+        empty_cols = [
+            'startTimeLocal', 'startTimeUTC', 'fixtureId', 'fixtureType',
+            'venueId', 'status', 'teamIdHome', 'teamScoreHome',
+            'teamIdAway', 'teamScoreAway',
+        ]
+        with patch.object(home_page.Parser, 'parse_season_game_list_df', return_value=pd.DataFrame(columns=empty_cols)), \
+                patch.object(home_page.Parser, 'parse_id_tables', return_value={}):
+            empty_out = home_page.df_data(prefetch=False)
+        self.assertTrue(empty_out.empty)
+        self.assertIn('startTimeUTC', empty_out.columns)
+
+        now_utc = datetime.datetime(2026, 5, 1, 10, 0, tzinfo=datetime.timezone.utc)
+        parsed = pd.DataFrame([{
+            'startTimeLocal': '2026-05-01T18:45:00',
+            'startTimeUTC': '2026-05-01T10:45:00Z',
+            'fixtureId': 'g-utc',
+            'fixtureType': 'REGULAR',
+            'venueId': 'v-unmapped',
+            'status': 'SCHEDULED',
+            'teamIdHome': 'h-unmapped',
+            'teamScoreHome': None,
+            'teamIdAway': 'a-unmapped',
+            'teamScoreAway': None,
+        }])
+        with patch.object(home_page.Parser, 'parse_season_game_list_df', return_value=parsed), \
+                patch.object(home_page.Parser, 'parse_id_tables', return_value={'h-unmapped': 'Braves'}):
+            decorated = home_page.df_data(prefetch=False)
+        self.assertEqual(decorated.iloc[0]['Venue'], 'TBD')
+        self.assertEqual(decorated.iloc[0]['Home Team'], 'Braves')
+        self.assertEqual(decorated.iloc[0]['Away Team'], 'TBD')
+        self.assertEqual(decorated.iloc[0]['teamIdAway'], 'a-unmapped')
+        records = home_page.schedule_records(decorated)
+        self.assertTrue(home_page.should_poll_home(records, now_utc=now_utc))
+
 
 def _by_class(node, class_name):
     found = []

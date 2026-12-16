@@ -90,7 +90,7 @@ Process-local caches live in RAM and all TTL/cooldown checks use unified wall-cl
 |---|---|---|---|
 | Five `/live` routes (`*/playbyplay/live`, etc.) & `summary/live` | HTTP (`requests_cache`) | 30s | Partial hits on the 5 bundle routes dropped on bundle failure (`summary/live` left intact) so rebuilds never mix generations |
 | Live `PostGameReport` memo | Process RAM | 30s | Five routes written and expire together; failed round keeps prior memo |
-| Season fixture list | HTTP (`requests_cache`) + Process RAM | 30s (both) | Process cache uses singleflight; failures not stored; stale served as delayed except 401/403 |
+| Season fixture list | HTTP (`requests_cache`) + Process RAM | 30s (both) | Process cache uses singleflight (parsed schedule preserves `startTimeUTC` alongside `startTimeLocal` for Home's UTC tip-off window); failures not stored; stale served as delayed except 401/403 |
 | Season team totals & team periods | HTTP (`requests_cache`) + Process RAM (`frame_store._bundles`, 12-season LRU) | 30s | Refetched by an on-demand Team Stats or On/Off load, by `P3` historical warmup, and by the latest-season delta sync. No season watch polls them |
 | Org persons / entities / venues & id table | HTTP (`requests_cache`) + Process RAM | 2h | Singleflight on id table; failures not stored |
 | Official per-fixture bodies (`FINISHED`) | HTTP (`requests_cache`) | 30s | Refetched ~2 min under `force_body_refresh` while watched (catches `FINISHED -> CONFIRMED` corrections) |

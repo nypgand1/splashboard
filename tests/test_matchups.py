@@ -12,7 +12,7 @@ from pages import game as game_page
 from synergy_reporter.matchups import build_matchup_payload, matchup_grid_records
 from synergy_reporter.post_game_report import PostGameReport
 from tests.test_dmc_ui import find_type, walk
-from ui_kit import EMPTY_GAME_NEXT, EMPTY_MATCHUPS, ERROR_GAME
+from ui_kit import EMPTY_GAME_LIVE, EMPTY_GAME_LIVE_NEXT, EMPTY_GAME_NEXT, EMPTY_MATCHUPS, ERROR_GAME
 
 HOME = 'home'
 AWAY = 'away'
@@ -489,6 +489,33 @@ class MatchupTabTests(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertTrue(find_type(status, dmc.Alert))
         self.assertIn(ERROR_GAME, _plain(status))
+
+        rows, live_status, style = game_page.update_matchup_rows(
+            {'home_id': HOME, 'away_id': AWAY, 'pairs': []},
+            AWAY,
+            'tab-matchups',
+            json.dumps({'status': 'IN_PROGRESS'}),
+        )
+        self.assertEqual(rows, [])
+        self.assertEqual(style, {'display': 'none'})
+        self.assertIn(EMPTY_GAME_LIVE, _plain(live_status))
+        self.assertIn(EMPTY_GAME_LIVE_NEXT, _plain(live_status))
+
+    def test_fractional_clocks_and_minutes_formatting(self):
+        from synergy_reporter.matchups import _durations, _minutes
+
+        work = pd.DataFrame([
+            {'periodId': 1, 'clock': 'PT01M05.4S'},
+            {'periodId': 1, 'clock': 'PT00M05.8S'},
+            {'periodId': 1, 'clock': 'PT0S'},
+        ])
+        secs = _durations(work)
+        self.assertAlmostEqual(secs[0], 59.6, places=1)
+        self.assertAlmostEqual(secs[1], 5.8, places=1)
+        self.assertEqual(secs[2], 0.0)
+        self.assertEqual(_minutes(None), '0:00')
+        self.assertEqual(_minutes(59.6), '1:00')
+        self.assertEqual(_minutes(float('nan')), '')
 
     def test_open_tab_paints_viewpoint_rows_without_touching_column_state(self):
         payload = build_matchup_payload(_shared_frame(), HOME, AWAY, _names(), _shirts())
