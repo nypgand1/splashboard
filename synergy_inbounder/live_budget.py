@@ -44,12 +44,14 @@ def live_route(url):
 
 
 def parse_retry_after(value):
+    if isinstance(value, bool):
+        return float(RETRY_AFTER_DEFAULT_SECONDS)
     try:
         seconds = float(value)
     except (TypeError, ValueError):
-        return RETRY_AFTER_DEFAULT_SECONDS
-    if not math.isfinite(seconds) or seconds < 0:
-        return RETRY_AFTER_DEFAULT_SECONDS
+        return float(RETRY_AFTER_DEFAULT_SECONDS)
+    if not math.isfinite(seconds) or seconds <= 0:
+        return float(RETRY_AFTER_DEFAULT_SECONDS)
     return min(seconds, RETRY_AFTER_MAX_SECONDS)
 
 
@@ -63,6 +65,7 @@ class LiveBudget:
         self._cooldown_until = {}
         self._summary_cooldown_until = {}
         self._holds = {}
+        self._expected_pbp_pages = {}
 
     def clear(self):
         with self._lock:
@@ -73,6 +76,7 @@ class LiveBudget:
             self._cooldown_until.clear()
             self._summary_cooldown_until.clear()
             self._holds.clear()
+            self._expected_pbp_pages.clear()
 
     def forget(self, org, game_id):
         with self._lock:
@@ -82,6 +86,7 @@ class LiveBudget:
             fetched = self._last_fetch.get(org)
             if fetched:
                 fetched.pop(game_id, None)
+            self._expected_pbp_pages.get(org, {}).pop(game_id, None)
 
     def acquire(self, org, game_id, has_snapshot, age_seconds, now):
         """Return fetch, serve, or delay. A fetch reserves one call on every live route."""
@@ -138,6 +143,28 @@ class LiveBudget:
             current = target.get(org, 0.0)
             if until > current:
                 target[org] = until
+            return pause
+
+    def note_pbp_pages(self, org, game_id, pages):
+        with self._lock:
+            if not org or not game_id:
+                return
+            pages = min(max(1, int(pages)), LIVE_ROUTE_LIMIT)
+            if pages >= 2:
+                self._expected_pbp_pages.setdefault(org, {})[game_id] = 2
+            else:
+                self._expected_pbp_pages.get(org, {}).pop(game_id, None)
+
+    def is_cooling(self, org, route, now=None):
+        with self._lock:
+            moment = wall_now() if now is None else now
+            if route == 'summary':
+                return moment < self._summary_cooldown_until.get(org, 0.0)
+            return self._cooling(org, moment)
+
+    def route_count(self, org, route, now=None):
+        with self._lock:
+            return self._count(org, route, wall_now() if now is None else now)
 
     def _note_poll(self, org, game_id, now):
         polls = self._polls.setdefault(org, {})
@@ -148,6 +175,7 @@ class LiveBudget:
             fetched = self._last_fetch.get(org)
             if fetched:
                 fetched.pop(gid, None)
+            self._expected_pbp_pages.get(org, {}).pop(gid, None)
 
     def _watched(self, org, now):
         polls = self._polls.get(org, {})
@@ -165,8 +193,12 @@ class LiveBudget:
             self._origins.pop(key, None)
         return len(fresh)
 
-    def _budget_open(self, org, now):
-        return all(self._count(org, route, now) < LIVE_ROUTE_LIMIT for route in LIVE_ROUTES)
+    def _budget_open(self, org, now, pbp_needed=1):
+        for route in LIVE_ROUTES:
+            need = pbp_needed if route == 'pbp' else 1
+            if LIVE_ROUTE_LIMIT - self._count(org, route, now) < need:
+                return False
+        return True
 
     def _cooling(self, org, now):
         return now < self._cooldown_until.get(org, 0.0)
@@ -187,6 +219,7 @@ class LiveBudget:
         self._holds[org] = self._holds.get(org, 0) + 1
 
     def _decide(self, org, game_id, has_snapshot, age_seconds, now):
+        pbp_needed = self._expected_pbp_pages.get(org, {}).get(game_id, 1)
         watched = self._watched(org, now)
         multi = len(watched) >= 2
         our_turn = (not multi) or game_id == self._next_game(org, watched)
@@ -198,7 +231,7 @@ class LiveBudget:
             not has_snapshot
             and never_reserved
             and not self._cooling(org, now)
-            and self._budget_open(org, now)
+            and self._budget_open(org, now, pbp_needed)
         ):
             return 'fetch'
         if not our_turn:
@@ -209,7 +242,7 @@ class LiveBudget:
             return 'serve'
         if self._cooling(org, now):
             return 'delay' if has_snapshot else 'fail'
-        if not self._budget_open(org, now):
+        if not self._budget_open(org, now, pbp_needed):
             return 'serve' if has_snapshot else 'fail'
         return 'fetch'
 

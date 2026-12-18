@@ -11,7 +11,10 @@ import requests_cache
 from inbound.cache.wall_clock import wall_now
 from synergy_inbounder.game_status import normalize_status
 from synergy_inbounder.settings import LOGGER
-from synergy_inbounder.live_budget import BUDGET, SHORT_CACHE_SECONDS, LONG_CACHE_SECONDS, live_route
+from synergy_inbounder.live_budget import (
+    BUDGET, SHORT_CACHE_SECONDS, LONG_CACHE_SECONDS, LIVE_ROUTE_LIMIT, live_route,
+)
+from synergy_inbounder.logs import budget as budget_log
 from synergy_inbounder.runtime_cache import LIVE_PBP_HTTP_TTL_SECONDS
 from synergy_inbounder.settings import SYNERGY_TOKEN_URL, \
         SYNERGY_SEASON_GAME_LIST_URL, \
@@ -32,6 +35,7 @@ TOKEN_HTTP_TIMEOUT = (5, 15)
 LIVE_HTTP_TIMEOUT = (5, 15)
 OFFICIAL_HTTP_TIMEOUT = (5, 30)
 MAX_DATACORE_LIMIT = 1000
+MAX_PBP_DATACORE_LIMIT = 2000
 MAX_DATACORE_PAGES = 25
 _SAFE_FIXTURE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 
@@ -166,6 +170,10 @@ class SynergyAuthError(SynergyApiError):
 
 class LiveBudgetWait(Exception):
     """This game has no snapshot because the shared live slot is not open."""
+
+
+class LiveBudgetExhaustedError(SynergyApiError):
+    pass
 
 
 def drop_cached_live_urls(game_id):
@@ -349,12 +357,24 @@ class Communicator:
                 BUDGET.refund(org_id, route)
             return response
         if response.status_code == 429:
-            header = getattr(response, 'headers', {}) or {}
-            BUDGET.note_429(org_id, header.get('Retry-After'), route=route)
+            headers = getattr(response, 'headers', None) or {}
+            retry_after = None
+            ratelimit = {}
+            for key, value in headers.items():
+                lower = str(key).lower()
+                if lower == 'retry-after':
+                    retry_after = value
+                elif lower.startswith('x-ratelimit') or lower.startswith('ratelimit'):
+                    ratelimit[lower] = value
+            pause = BUDGET.note_429(org_id, retry_after, route=route)
+            budget_log.warning(
+                'live 429 org=%s route=%s url=%s retry_after=%s cooldown_s=%.1f local_count=%d ratelimit=%s',
+                org_id, route, url, retry_after, pause, BUDGET.route_count(org_id, route), ratelimit,
+            )
         return response
 
     @staticmethod
-    def get_synergy(url, params=None, headers=None, organization_id=None, cached=True, expire_after=None, **kwargs):
+    def get_synergy(url, params=None, headers=None, organization_id=None, cached=True, expire_after=None, prepaid=True, **kwargs):
         params = {} if params is None else params
         headers = {} if headers is None else headers
         org_id = organization_id or SYNERGY_ORGANIZATION_ID
@@ -366,9 +386,11 @@ class Communicator:
             expire_after = forced_expire
         force_refresh = bool(_force_refresh.get())
         route = live_route(url)
-        if route and not BUDGET.in_hold(org_id, route):
+        if route and not (prepaid and BUDGET.in_hold(org_id, route)):
             if not BUDGET.try_spend(org_id, route):
-                raise SynergyApiError('Live budget exhausted for {url}'.format(url=url))
+                if BUDGET.is_cooling(org_id, route):
+                    raise SynergyApiError('Live budget paused by 429 cooldown for {url}'.format(url=url))
+                raise LiveBudgetExhaustedError('Live budget exhausted for {url}'.format(url=url))
         r = Communicator.get(
             url, params=params, headers=headers, auth=BearerAuth(token), cached=cached,
             expire_after=expire_after, force_refresh=force_refresh, **kwargs,
@@ -396,8 +418,10 @@ class Communicator:
         return live_url if live else official_url
 
     @staticmethod
-    def _paged_payload(org_id, url, params=None, limit=MAX_DATACORE_LIMIT, expire_after=None, max_pages=MAX_DATACORE_PAGES):
-        page_limit = min(max(1, int(limit)), MAX_DATACORE_LIMIT)
+    def _paged_payload_with_pages(
+            org_id, url, params=None, limit=MAX_DATACORE_LIMIT, expire_after=None,
+            max_pages=MAX_DATACORE_PAGES, max_limit=MAX_DATACORE_LIMIT):
+        page_limit = min(max(1, int(limit)), max_limit)
         base_params = dict(params or {})
         next_url = url
         next_params = dict(base_params, limit=page_limit)
@@ -405,22 +429,35 @@ class Communicator:
         rows = []
         offset = 0
         pages = 0
+        has_more = False
         while pages < max_pages:
             pages += 1
-            r = Communicator.get_synergy(
-                next_url, params=next_params, organization_id=org_id, expire_after=expire_after,
-            )
+            call = {
+                'params': next_params,
+                'organization_id': org_id,
+                'expire_after': expire_after,
+            }
+            if pages >= 2:
+                call['prepaid'] = False
+            try:
+                r = Communicator.get_synergy(next_url, **call)
+            except LiveBudgetExhaustedError as exc:
+                exc.page = pages
+                raise
             payload = payload_from_response(r, url=next_url)
             if first_payload is None:
                 first_payload = payload
             data = payload.get('data')
             if not isinstance(data, list):
-                return payload
+                return payload, pages, False
             rows.extend(data)
             links = payload.get('links') if isinstance(payload.get('links'), dict) else {}
             next_link = links.get('next')
             if isinstance(next_link, str) and next_link.strip():
-                if not data or pages >= max_pages:
+                if not data:
+                    break
+                if pages >= max_pages:
+                    has_more = True
                     break
                 next_url = urllib.parse.urljoin(next_url, next_link.strip())
                 next_params = None
@@ -430,22 +467,41 @@ class Communicator:
                 count = int(meta.get('count'))
             except (TypeError, ValueError):
                 count = None
+            try:
+                server_limit = int(meta.get('limit'))
+            except (TypeError, ValueError):
+                server_limit = page_limit
+            if server_limit <= 0:
+                server_limit = page_limit
+            effective = min(page_limit, server_limit)
             offset += len(data)
-            if not data or len(data) < page_limit:
+            if not data or len(data) < effective:
                 break
             if count is not None and offset >= count:
                 break
-            if offset > 20000 or pages >= max_pages:
+            if offset > 20000:
+                break
+            if pages >= max_pages:
+                has_more = True
                 break
             next_url = url
             next_params = dict(base_params, limit=page_limit, offset=offset)
         if first_payload is None:
-            return {'data': []}
+            return {'data': []}, 0, False
         if pages == 1:
-            return first_payload
+            return first_payload, 1, False
         out = dict(first_payload)
         out['data'] = rows
-        return out
+        return out, pages, has_more
+
+    @staticmethod
+    def _paged_payload(
+            org_id, url, params=None, limit=MAX_DATACORE_LIMIT, expire_after=None,
+            max_pages=MAX_DATACORE_PAGES, max_limit=MAX_DATACORE_LIMIT):
+        return Communicator._paged_payload_with_pages(
+            org_id, url, params=params, limit=limit, expire_after=expire_after,
+            max_pages=max_pages, max_limit=max_limit,
+        )[0]
 
     @staticmethod
     def get_season_game_list(org_id, season_id):
@@ -559,10 +615,24 @@ class Communicator:
         url = Communicator._stats_url(SYNERGY_PLAY_BY_PLAY_URL, SYNERGY_PLAY_BY_PLAY_LIVE_URL, live)
         url = url.format(organizationId=org_id, fixtureId=safe_id)
         params = {'periodId': period_id} if period_id else {}
-        return Communicator._paged_payload(
-            org_id, url, params=params, limit=MAX_DATACORE_LIMIT,
-            expire_after=fixture_body_expire(fixture_status, live),
-        )
+        max_pages = LIVE_ROUTE_LIMIT if live else MAX_DATACORE_PAGES
+        try:
+            payload, pages, has_more = Communicator._paged_payload_with_pages(
+                org_id, url, params=params, limit=MAX_PBP_DATACORE_LIMIT,
+                max_limit=MAX_PBP_DATACORE_LIMIT,
+                expire_after=fixture_body_expire(fixture_status, live), max_pages=max_pages,
+            )
+        except LiveBudgetExhaustedError as exc:
+            if live and getattr(exc, 'page', 1) >= 2:
+                BUDGET.note_pbp_pages(org_id, str(game_id), 2)
+            raise
+        if live:
+            if has_more:
+                BUDGET.note_pbp_pages(org_id, str(game_id), 2)
+                raise SynergyApiError('Live play-by-play needs more than {n} pages for {game}'.format(
+                    n=LIVE_ROUTE_LIMIT, game=game_id))
+            BUDGET.note_pbp_pages(org_id, str(game_id), pages)
+        return payload
 
     @staticmethod
     def get_fixture_live_summary(org_id, game_id):

@@ -27,7 +27,7 @@ class _FakeResp:
 
 
 class DataCorePaginationTests(unittest.TestCase):
-    def test_play_by_play_uses_limit_1000_and_follows_links_next(self):
+    def test_play_by_play_uses_limit_2000_and_follows_links_next(self):
         calls = []
 
         def fake_get_synergy(url, params=None, **kwargs):
@@ -43,7 +43,7 @@ class DataCorePaginationTests(unittest.TestCase):
             payload = communicator.Communicator.get_game_play_by_play_synergy('org1', 'fix1', live=False)
 
         self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][1]['limit'], 1000)
+        self.assertEqual(calls[0][1]['limit'], 2000)
         self.assertEqual(calls[1][0], 'https://api.example/pbp?limit=1000&offset=2')
         self.assertIsNone(calls[1][1])
         self.assertEqual([r['sequence'] for r in payload['data']], [1, 2, 3])
@@ -65,6 +65,37 @@ class DataCorePaginationTests(unittest.TestCase):
 
         self.assertEqual(len(calls), 2)
         self.assertEqual(rows, [{'id': 1}, {'id': 2}])
+
+    def test_season_game_list_stays_at_limit_1000(self):
+        calls = []
+
+        def fake_get_synergy(url, params=None, **kwargs):
+            calls.append(params)
+            return _FakeResp({'data': []})
+
+        with patch.object(communicator.Communicator, 'get_synergy', side_effect=fake_get_synergy):
+            communicator.Communicator.get_season_game_list('org1', 'season')
+
+        self.assertEqual(calls[0]['limit'], 1000)
+
+    def test_a_short_page_at_the_server_limit_keeps_paging(self):
+        calls = []
+
+        def fake_get_synergy(url, params=None, **kwargs):
+            calls.append((url, params))
+            if len(calls) == 1:
+                return _FakeResp({
+                    'data': [{'sequence': 1}, {'sequence': 2}],
+                    'meta': {'limit': 2},
+                })
+            return _FakeResp({'data': [{'sequence': 3}]})
+
+        with patch.object(communicator.Communicator, 'get_synergy', side_effect=fake_get_synergy):
+            payload = communicator.Communicator.get_game_play_by_play_synergy('org1', 'fix1', live=False)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1], {'limit': 2000, 'offset': 2})
+        self.assertEqual([row['sequence'] for row in payload['data']], [1, 2, 3])
 
 
 class FrameStoreAndWaveTests(unittest.TestCase):
