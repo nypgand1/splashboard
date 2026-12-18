@@ -316,6 +316,23 @@ def get_cached_report(game_id, organization_id=None, pin=None):
             _report_inflight.pop(key, None)
 
 
+def _keep_after_budget_block(key, game_id, org, future, exc):
+    from synergy_inbounder.communicator import LiveBudgetWait
+    from synergy_inbounder.logs import budget
+    _drop_partial_live_http(game_id, True)
+    with _report_lock:
+        entry = _report_cache.get(key)
+        report = entry['report'] if entry else None
+    if report is not None:
+        budget.info('live page budget block, keeping last snapshot org=%s game=%s', org, game_id)
+        future.set_result(report)
+        return report
+    _note_budget_wait(org, game_id)
+    wait = LiveBudgetWait('No live snapshot for {game}'.format(game=game_id))
+    future.set_exception(wait)
+    raise wait from exc
+
+
 def _build_report(key, game_id, org, now, live, future=None, observed_status=None):
     from synergy_inbounder.communicator import SynergyAuthError
     from synergy_reporter.post_game_report import PostGameReport
@@ -355,6 +372,9 @@ def _build_report(key, game_id, org, now, live, future=None, observed_status=Non
         future.set_exception(exc)
         raise
     except Exception as exc:
+        from synergy_inbounder.communicator import LiveBudgetExhaustedError
+        if live and isinstance(exc, LiveBudgetExhaustedError):
+            return _keep_after_budget_block(key, game_id, org, future, exc)
         from synergy_inbounder.logs import build
         build.exception('live report build failed game=%s', game_id)
         _drop_partial_live_http(game_id, live)

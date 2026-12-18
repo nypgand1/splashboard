@@ -8,6 +8,7 @@ import pandas as pd
 
 from synergy_inbounder.communicator import (
     Communicator,
+    LiveBudgetExhaustedError,
     LiveBudgetWait,
     SynergyApiError,
     SynergyAuthError,
@@ -64,6 +65,41 @@ class LiveBudgetTests(unittest.TestCase):
         self.assertEqual(parse_retry_after(-3), 60.0)
         self.assertEqual(parse_retry_after('86400'), 300.0)
         self.assertEqual(parse_retry_after('nan'), 60.0)
+        self.assertEqual(parse_retry_after(0), 60.0)
+        self.assertEqual(parse_retry_after('0'), 60.0)
+        self.assertEqual(parse_retry_after(True), 60.0)
+        self.assertEqual(parse_retry_after(False), 60.0)
+
+    def test_note_429_returns_the_parsed_pause(self):
+        self.assertEqual(BUDGET.note_429('p429', '12', now=0), 12.0)
+        self.assertEqual(BUDGET.note_429('p429', None, now=0), 60.0)
+
+    def test_a_two_page_game_waits_for_two_pbp_slots(self):
+        self.assertEqual(BUDGET.acquire('pp', 'g', False, 0, 0), 'fetch')
+        BUDGET.release('pp')
+        BUDGET.note_pbp_pages('pp', 'g', 2)
+        self.assertEqual(BUDGET.acquire('pp', 'g', True, 40, 40), 'serve')
+        self.assertEqual(BUDGET.acquire('pp', 'g', True, 40, 61), 'fetch')
+        BUDGET.release('pp')
+        BUDGET.note_pbp_pages('pp', 'g', 1)
+        self.assertEqual(BUDGET.acquire('pp', 'g', True, 40, 100), 'fetch')
+
+    def test_forget_clears_expected_pages(self):
+        BUDGET.note_pbp_pages('fp', 'g', 2)
+        BUDGET.forget('fp', 'g')
+        self.assertNotIn('g', BUDGET._expected_pbp_pages.get('fp', {}))
+
+    def test_is_cooling_separates_summary(self):
+        BUDGET.note_429('ic', '30', now=0, route='summary')
+        self.assertTrue(BUDGET.is_cooling('ic', 'summary', 10))
+        self.assertFalse(BUDGET.is_cooling('ic', 'pbp', 10))
+        BUDGET.note_429('ic', '30', now=0)
+        self.assertTrue(BUDGET.is_cooling('ic', 'pbp', 10))
+
+    def test_route_count_reports_the_window(self):
+        self.assertTrue(BUDGET.try_spend('rc', 'pbp', 0))
+        self.assertEqual(BUDGET.route_count('rc', 'pbp', 10), 1)
+        self.assertEqual(BUDGET.route_count('rc', 'pbp', 61), 0)
 
     def test_in_hold_scopes_to_five_bundle_routes_only(self):
         self.assertEqual(BUDGET.acquire('hold', 'a', False, 0, 0), 'fetch')
@@ -365,6 +401,65 @@ class LiveReportFailureTests(unittest.TestCase):
         note_applied('g', 'org-paint', 'pbp', 1)
         self.assertEqual(applied_generation('g', 'org-paint', 'pbp'), 1)
 
+    def test_a_warm_budget_block_keeps_the_snapshot_without_delay(self):
+        clock, monotonic = _clock()
+
+        class Scripted:
+            mode = 'ok'
+
+            def __init__(self, game_id, organization_id=None):
+                if Scripted.mode == 'block':
+                    raise LiveBudgetExhaustedError('Live budget exhausted for x')
+                self.game_id = game_id
+
+        with patch('synergy_reporter.post_game_report.PostGameReport', Scripted), \
+                patch('synergy_inbounder.runtime_cache.lookup_game_status', return_value='IN_PROGRESS'), \
+                patch('synergy_inbounder.runtime_cache.wall_now', side_effect=monotonic), \
+                patch('synergy_inbounder.logs.build.exception') as logged:
+            first = get_cached_report('g', 'org-block')
+            Scripted.mode = 'block'
+            clock['now'] = 1030.0
+            with self.assertLogs('synergy.live.budget', level='INFO') as budget_logs:
+                second = get_cached_report('g', 'org-block')
+        self.assertIs(second, first)
+        self.assertFalse(report_refresh_state('g', 'org-block')['delayed'])
+        logged.assert_not_called()
+        self.assertTrue(any(line.startswith('INFO:') for line in budget_logs.output))
+
+    def test_a_cold_budget_block_settles_the_future_with_wait(self):
+        import concurrent.futures
+
+        from synergy_inbounder import runtime_cache
+
+        class Scripted:
+            def __init__(self, game_id, organization_id=None):
+                raise LiveBudgetExhaustedError('Live budget exhausted for x')
+
+        org = 'org-cold-block'
+        key = runtime_cache._report_key('g', org)
+        fut = concurrent.futures.Future()
+        with patch('synergy_reporter.post_game_report.PostGameReport', Scripted):
+            with self.assertRaises(LiveBudgetWait):
+                runtime_cache._build_report(key, 'g', org, 0, live=True, future=fut)
+        self.assertIsInstance(fut.exception(), LiveBudgetWait)
+
+    def test_a_non_live_budget_block_uses_the_generic_path(self):
+        import concurrent.futures
+
+        from synergy_inbounder import runtime_cache
+
+        class Scripted:
+            def __init__(self, game_id, organization_id=None):
+                raise LiveBudgetExhaustedError('Live budget exhausted for x')
+
+        org = 'org-official-block'
+        key = runtime_cache._report_key('g', org)
+        fut = concurrent.futures.Future()
+        with patch('synergy_reporter.post_game_report.PostGameReport', Scripted):
+            with self.assertRaises(LiveBudgetExhaustedError) as caught:
+                runtime_cache._build_report(key, 'g', org, 0, live=False, future=fut)
+        self.assertNotIsInstance(caught.exception, LiveBudgetWait)
+
 
 class SeasonMetaTests(unittest.TestCase):
     def setUp(self):
@@ -657,6 +752,110 @@ class LiveHttpBudgetTests(unittest.TestCase):
         with patch('synergy_inbounder.communicator.requests_cache.get_cache', return_value=cache):
             drop_cached_live_urls('game-1')
         self.assertEqual(cache.deleted, ['https://x/fixtures/game-1/playbyplay/live'])
+
+    def test_live_page_two_spends_a_pbp_slot(self):
+        from inbound.cache.wall_clock import wall_now
+        now = wall_now()
+        self.assertEqual(BUDGET.acquire('o2', 'g', False, 30, now), 'fetch')
+        calls = []
+
+        def get(url, params=None, headers=None, **kwargs):
+            calls.append((url, params))
+            if len(calls) == 1:
+                return FakeResponse(200, {
+                    'data': [{'sequence': 1}],
+                    'links': {'next': 'https://example.test/o/o2/fixtures/g/playbyplay/live?offset=1'},
+                })
+            return FakeResponse(200, {'data': [{'sequence': 2}]})
+
+        with self._token(), patch.object(Communicator, 'get', side_effect=get):
+            Communicator.get_game_play_by_play_synergy('o2', 'g', live=True)
+        BUDGET.release('o2')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(BUDGET.route_count('o2', 'pbp'), 2)
+        self.assertEqual(BUDGET._expected_pbp_pages['o2']['g'], 2)
+
+    def test_a_blocked_page_two_raises_budget_exhausted(self):
+        from inbound.cache.wall_clock import wall_now
+        now = wall_now()
+        org = 'o2b'
+        self.assertEqual(BUDGET.acquire(org, 'g', False, 30, now), 'fetch')
+        self.assertTrue(BUDGET.try_spend(org, 'pbp', now))
+        calls = []
+
+        def get(url, params=None, headers=None, **kwargs):
+            calls.append(url)
+            return FakeResponse(200, {
+                'data': [{'sequence': 1}],
+                'links': {'next': 'https://example.test/o/o2b/fixtures/g/playbyplay/live?offset=1'},
+            })
+
+        with self._token(), patch.object(Communicator, 'get', side_effect=get):
+            with self.assertRaises(LiveBudgetExhaustedError) as caught:
+                Communicator.get_game_play_by_play_synergy(org, 'g', live=True)
+        self.assertEqual(caught.exception.page, 2)
+        self.assertIn('budget', str(caught.exception).lower())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(BUDGET._expected_pbp_pages[org]['g'], 2)
+        BUDGET.release(org)
+
+    def test_a_cooldown_on_page_one_is_not_a_budget_block(self):
+        org = 'o429'
+        BUDGET.note_429(org, '30')
+        calls = []
+
+        def get(url, params=None, headers=None, **kwargs):
+            calls.append(url)
+            return FakeResponse(200, {'data': []})
+
+        with self._token(), patch.object(Communicator, 'get', side_effect=get):
+            with self.assertRaises(SynergyApiError) as caught:
+                Communicator.get_game_play_by_play_synergy(org, 'g', live=True)
+        self.assertNotIsInstance(caught.exception, LiveBudgetExhaustedError)
+        message = str(caught.exception).lower()
+        self.assertIn('budget', message)
+        self.assertIn('429', message)
+        self.assertEqual(calls, [])
+        self.assertNotIn('g', BUDGET._expected_pbp_pages.get(org, {}))
+
+    def test_more_than_two_live_pages_fails_visibly(self):
+        from inbound.cache.wall_clock import wall_now
+        now = wall_now()
+        org = 'o3'
+        self.assertEqual(BUDGET.acquire(org, 'g', False, 30, now), 'fetch')
+        calls = []
+
+        def get(url, params=None, headers=None, **kwargs):
+            calls.append(url)
+            return FakeResponse(200, {
+                'data': [{'sequence': len(calls)}],
+                'links': {'next': 'https://example.test/o/o3/fixtures/g/playbyplay/live?offset=1'},
+            })
+
+        with self._token(), patch.object(Communicator, 'get', side_effect=get):
+            with self.assertRaises(SynergyApiError) as caught:
+                Communicator.get_game_play_by_play_synergy(org, 'g', live=True)
+        self.assertNotIsInstance(caught.exception, LiveBudgetExhaustedError)
+        self.assertEqual(len(calls), 2)
+        BUDGET.release(org)
+
+    def test_a_live_429_logs_rate_limit_headers(self):
+        def get(url, params=None, headers=None, **kwargs):
+            response = FakeResponse(429)
+            response.headers = {
+                'Retry-After': '25',
+                'X-RateLimit-Limit': '2',
+                'X-RateLimit-Remaining': '0',
+            }
+            return response
+
+        with self._token(), patch.object(Communicator, 'get', side_effect=get), \
+                self.assertLogs('synergy.live.budget', level='WARNING') as logged:
+            Communicator.get_synergy(LIVE_PBP, organization_id='org-rate')
+        text = '\n'.join(logged.output)
+        self.assertIn('retry_after=25', text)
+        self.assertIn('cooldown_s=25.0', text)
+        self.assertIn('x-ratelimit-limit', text)
 
 
 if __name__ == '__main__':
