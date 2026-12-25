@@ -79,6 +79,45 @@ class IntervalGateTests(unittest.TestCase):
         self.assertFalse(game_page.set_interval_disabled('not-json'))
         self.assertFalse(game_page.set_interval_disabled(None))
 
+    def test_poll_active_helper_and_store_stamping(self):
+        for active_status in ('IN_PROGRESS', ' in_progress ', 'FINISHED', 'PENDING', 'ABOUT_TO_START', 'WARM_UP', 'ON_PITCH'):
+            self.assertTrue(game_page._is_poll_active_info({'status': active_status}), active_status)
+        for idle_status in ('CONFIRMED', ' confirmed ', 'SCHEDULED', 'CANCELLED', 'ABANDONED', 'DRAFT'):
+            self.assertFalse(game_page._is_poll_active_info({'status': idle_status}), idle_status)
+        self.assertTrue(game_page._is_poll_active_info({}))
+        self.assertTrue(game_page._is_poll_active_info({'_ui': 'error'}))
+
+        row = {
+            'startTimeLocal': '2026-03-01T19:00:00',
+            'startTimeUTC': '2026-03-01T11:00:00Z',
+            'status': 'CONFIRMED',
+            'teamIdHome': 'h1',
+            'teamIdAway': 'a1',
+            'venueId': 'v1',
+            'fixtureType': 'REGULAR',
+            'seasonId': 's1',
+        }
+        info = game_page._info_from_row('org', row, {'h1': 'Home', 'a1': 'Away', 'v1': 'Arena'})
+        self.assertIs(info['poll_active'], False)
+
+        with patch.object(game_page, 'cached_id_table', return_value={}), \
+                patch('synergy_inbounder.communicator.Communicator.get_fixture_roster_synergy', return_value={'data': []}):
+            snap = game_page._build_pregame_snapshot('org', 'g1', 'PENDING', {'status': 'PENDING'})
+        self.assertIs(json.loads(snap['stores']['info'])['poll_active'], True)
+
+        with patch.object(game_page, '_box_payload', return_value='{}'), \
+                patch.object(game_page, '_pbp_split_json', return_value='{}'), \
+                patch.object(game_page, '_lineup_payload', return_value='{}'), \
+                patch.object(game_page, '_matchup_payload', return_value='{}'), \
+                patch.object(game_page, '_rotation_payload', return_value='{}'):
+            finished = game_page._finish_outputs('g1', 'org', None, {'status': 'CONFIRMED'})
+        self.assertIs(json.loads(finished[5])['poll_active'], False)
+
+        updated = game_page.update_match_info_store(
+            1, 'g1', 'plg', previous=None, _info={'status': 'PENDING', 'date': '2026-03-01'},
+        )
+        self.assertIs(json.loads(updated)['poll_active'], True)
+
 
 class PregameRosterViewTests(unittest.TestCase):
     def test_pregame_roster_component_handles_four_states_and_missing_bib(self):
