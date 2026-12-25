@@ -115,7 +115,7 @@ def last_update_line(label=None, delayed=False):
             size='sm',
             c='dimmed',
             mb=8,
-            className='no-print',
+            className='no-print poll-server-delayed',
         ),
     ]
 

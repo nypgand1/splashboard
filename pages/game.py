@@ -13,7 +13,10 @@ import pandas as pd
 from auth.config import load_config
 from auth.current import get as current_principal
 from inbound.cache.catalog_cache import cached_fixture_match, cached_id_table
+from inbound.cache.wall_clock import elapsed_since, wall_now
+from poll_log import set_poll_response_meta
 from synergy_inbounder.communicator import LiveBudgetWait, SynergyAuthError, is_valid_fixture_id
+from synergy_inbounder.live_budget import BUDGET
 from synergy_inbounder.logs import auth as log_auth
 from synergy_inbounder.logs import build as log_build
 from synergy_inbounder.logs import data as log_data
@@ -239,6 +242,13 @@ def layout(game_id=None, league='plg'):
         
         # Game Info Banner Card (visible across all tabs)
         html.Div(id='game-info-banner-wrap'),
+
+        html.Div(
+            id='game-poll-status',
+            className='poll-status-slot no-print',
+            role='status',
+            **{'aria-live': 'polite'},
+        ),
 
         # Pre-tipoff Minimal Roster view (visible only while pre-tipoff)
         html.Div(id='wrap-pregame', children=pregame_roster_skeleton(), style={'display': 'none'}),
@@ -503,7 +513,7 @@ def _info_from_row(org, row, id_table, season_id=None):
     except (TypeError, ValueError):
         utc_missing = False
     names = id_table if isinstance(id_table, dict) else {}
-    return {
+    info = {
         'date': date_display,
         'time': time_display,
         'start_time_local': dt_str,
@@ -519,6 +529,8 @@ def _info_from_row(org, row, id_table, season_id=None):
         'organization_id': org,
         'season_id': None if season_missing else str(season_raw),
     }
+    info['poll_active'] = _is_poll_active_info(info)
+    return info
 
 
 def _paint_info(match_info, game_id, league):
@@ -773,6 +785,7 @@ def update_match_info_store(n, game_id, league='plg', previous=None, *, _info=No
         return json.dumps({})
     if not is_live_play_status(info.get('status')):
         return no_update
+    info['poll_active'] = _is_poll_active_info(info)
     if info.get('status') != 'IN_PROGRESS':
         if safe_loads(previous) == info:
             return no_update
@@ -829,6 +842,17 @@ def render_game_info_banner(match_info_store):
         venue=info.get('venue') or '',
     )
 
+def _is_poll_active_info(info):
+    if not info or info.get('_ui') == 'error':
+        return True
+    status = normalize_status(info.get('status')).upper()
+    if not status:
+        return True
+    if status == 'CONFIRMED':
+        return False
+    return is_live_play_status(status) or status == 'FINISHED'
+
+
 @callback(
     Output('interval-component', 'disabled'),
     Input('match_info_store', 'data'),
@@ -836,15 +860,7 @@ def render_game_info_banner(match_info_store):
 )
 def set_interval_disabled(match_info_store):
     """Keep polling on for live-play and unconfirmed FINISHED; stop on CONFIRMED/unplayed/void."""
-    info = safe_loads(match_info_store)
-    if not info or info.get('_ui') == 'error':
-        return False
-    status = normalize_status(info.get('status'))
-    if status == 'CONFIRMED':
-        return True
-    if is_live_play_status(status) or status == 'FINISHED':
-        return False
-    return True
+    return not _is_poll_active_info(safe_loads(match_info_store))
 
 
 @callback(
@@ -868,17 +884,9 @@ clientside_callback(
         } else if (match_info_store && typeof match_info_store === 'object') {
             info = match_info_store;
         }
-        var status = String(info.status || '').trim();
-        var active = (
-            !status
-            || info._ui === 'error'
-            || status === 'PENDING'
-            || status === 'ABOUT_TO_START'
-            || status === 'WARM_UP'
-            || status === 'ON_PITCH'
-            || status === 'IN_PROGRESS'
-            || status === 'FINISHED'
-        );
+        var active = typeof info.poll_active === 'boolean'
+            ? info.poll_active
+            : (!info.status || info._ui === 'error');
         if (document.body) {
             document.body.setAttribute('data-game-poll-active', active ? '1' : '0');
         }
@@ -953,6 +961,9 @@ def _live_report(game_id, org, status=None):
 
 
 def _finish_outputs(game_id, org, report, info):
+    if isinstance(info, dict):
+        info = dict(info)
+        info['poll_active'] = _is_poll_active_info(info)
     return (
         _box_payload(report, game_id),
         _pbp_split_json(report),
@@ -1268,6 +1279,7 @@ def _build_pregame_snapshot(org, game_id, status, shared_info):
         log_data.warning('pregame id table lookup failed game=%s org=%s: %s', game_id, org, exc)
         id_table = {}
     info['pregame'] = True
+    info['poll_active'] = _is_poll_active_info(info)
     info['roster'] = build_pregame_roster_payload(
         roster_rows,
         id_table,
@@ -1333,6 +1345,7 @@ def background_game_snapshot(org, game_id, league, previous, fingerprint, prefet
                     if isinstance(shared_info, dict):
                         shared_info = dict(shared_info)
                         shared_info['status'] = 'IN_PROGRESS'
+                        shared_info['poll_active'] = _is_poll_active_info(shared_info)
                 else:
                     t_pre = time.monotonic()
                     snap = _build_pregame_snapshot(org, game_id, status, shared_info)
@@ -1528,6 +1541,14 @@ def read_game_drawer(
     """Note the watch and copy only active-tab + info stores. Never calls Synergy."""
     hold = (no_update, no_update, no_update, no_update, no_update, no_update)
     if not game_id:
+        set_poll_response_meta(
+            route='game',
+            has_live=0,
+            snap_age_s=None,
+            cadence_s=None,
+            cooldown_s=0,
+            delayed=0,
+        )
         return hold + (no_update, no_update)
     triggered = _triggered_id()
     game_changed = triggered in ('game_id', 'game_league')
@@ -1541,6 +1562,14 @@ def read_game_drawer(
 
     org = _organization(league)
     if org is None or not is_valid_fixture_id(game_id):
+        set_poll_response_meta(
+            route='game',
+            has_live=0,
+            snap_age_s=None,
+            cadence_s=None,
+            cooldown_s=0,
+            delayed=0,
+        )
         err = _error_store(game_id=game_id)
         err_hash = _store_hash(err)
         out = []
@@ -1566,11 +1595,40 @@ def read_game_drawer(
         interval, pending or snap is None, pregame=is_pregame, n_intervals=n, reset=game_changed,
     )
     if snap is None:
+        set_poll_response_meta(
+            route='game',
+            has_live=0,
+            snap_age_s=None,
+            cadence_s=BUDGET.expected_cadence_seconds(org, game_id),
+            cooldown_s=BUDGET.cooldown_remaining_seconds(org),
+            delayed=0,
+        )
         hashes_out = hashes if hashes != prev_hashes else no_update
         return hold + (interval_out, hashes_out)
 
     stores = snap.get('stores') or {}
     tab_key = active_tab or 'tab-bs'
+    norm_status = normalize_status(snap_info.get('status')).upper()
+    has_live = 1 if norm_status == 'IN_PROGRESS' else 0
+    refresh = report_refresh_state(game_id, org)
+    snap_ts = (
+        refresh.get('fetched_at')
+        if refresh.get('fetched_at') is not None
+        else snap.get('updated_at')
+    )
+    snap_age_s = int(elapsed_since(snap_ts, now=wall_now())) if snap_ts is not None else None
+    delayed = 1 if (
+        refresh.get('delayed')
+        or (tab_key == 'tab-bs' and refresh.get('stats_delayed'))
+    ) else 0
+    set_poll_response_meta(
+        route='game',
+        has_live=has_live,
+        snap_age_s=snap_age_s,
+        cadence_s=BUDGET.expected_cadence_seconds(org, game_id),
+        cooldown_s=BUDGET.cooldown_remaining_seconds(org),
+        delayed=delayed,
+    )
     emit_keys = {'info'} | set(_TAB_STORE_KEYS.get(tab_key, ('bs',)))
     new_status = snap_info.get('status')
     prev_status = hashes.get('_status')

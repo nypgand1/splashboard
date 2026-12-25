@@ -909,6 +909,7 @@ class HomeScheduleTests(unittest.TestCase):
 
     def test_later_tick_keeps_an_empty_upcoming_view(self):
         filters = home_page.initial_home_filters()
+        filters['loaded'] = True
         filters['show'] = 'upcoming'
         filters['game_type'] = 'PLAYOFF'
         page, stored = self._load_filtered([
@@ -929,6 +930,7 @@ class HomeScheduleTests(unittest.TestCase):
 
     def test_later_tick_does_not_follow_a_new_stage(self):
         filters = home_page.initial_home_filters()
+        filters['loaded'] = True
         filters['show'] = 'upcoming'
         filters['game_type'] = 'REGULAR'
         page, stored = self._load_filtered([
@@ -984,6 +986,7 @@ class HomeScheduleTests(unittest.TestCase):
 
     def test_stored_all_stays_on_a_later_tick(self):
         filters = home_page.initial_home_filters()
+        filters['loaded'] = True
         filters['show'] = 'all'
         filters['game_type'] = 'REGULAR'
         page, stored = self._load_filtered([
