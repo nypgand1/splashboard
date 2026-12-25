@@ -284,6 +284,7 @@ def _store_game_snap_locked(key, stores, fingerprint, kind=None):
         'stores': dict(stores),
         'fingerprint': fingerprint,
         'kind': kind,
+        'updated_at': wall_now(),
     }
     org = key[0]
     org_keys = [k for k in _game_snaps.keys() if k[0] == org]
@@ -310,6 +311,7 @@ def peek_game(org, game_id):
             'stores': dict(snap.get('stores') or {}),
             'fingerprint': snap.get('fingerprint'),
             'kind': snap.get('kind'),
+            'updated_at': snap.get('updated_at'),
         }
 
 

@@ -16,6 +16,9 @@ _LOCK = threading.Lock()
 _CLOCKS = {}
 _LAST_ATTEMPT = {}
 _PREGAME_ATTEMPT = {}
+_LAST_OK = {}
+_FIRST_SEEN_LIVE = {}
+_LAST_VISIBLE = {}
 _SUMMARY_FLIGHT = SingleflightGroup()
 
 
@@ -24,6 +27,9 @@ def clear_live_clocks():
         _CLOCKS.clear()
         _LAST_ATTEMPT.clear()
         _PREGAME_ATTEMPT.clear()
+        _LAST_OK.clear()
+        _FIRST_SEEN_LIVE.clear()
+        _LAST_VISIBLE.clear()
 
 
 def format_period_clock(period_id, clock):
@@ -175,6 +181,9 @@ def forget_finished(org_id, records):
         for fixture_id in ended:
             _CLOCKS.pop((org, fixture_id), None)
             _LAST_ATTEMPT.pop((org, fixture_id), None)
+            _LAST_OK.pop((org, fixture_id), None)
+            _FIRST_SEEN_LIVE.pop((org, fixture_id), None)
+            _LAST_VISIBLE.pop((org, fixture_id), None)
 
 
 def _least_recent_first(org, candidates):
@@ -187,7 +196,7 @@ def _least_recent_first(org, candidates):
     return [candidates[index] for index in order]
 
 
-def refresh_summaries(org_id, candidates):
+def refresh_summaries(org_id, candidates, budget_seconds=15.0):
     from synergy_inbounder.communicator import (
         Communicator,
         SynergyApiError,
@@ -197,14 +206,30 @@ def refresh_summaries(org_id, candidates):
     if not org_id:
         return
     org = str(org_id)
-    for row in _least_recent_first(org, list(candidates or [])):
+    ordered = _least_recent_first(org, list(candidates or []))
+    started = wall_now()
+    with _LOCK:
+        for row in ordered:
+            fid = str(row.get('fixtureId') or '')
+            if not fid:
+                continue
+            key = (org, fid)
+            _FIRST_SEEN_LIVE.setdefault(key, started)
+            _LAST_VISIBLE[key] = started
+    deadline = started + float(budget_seconds)
+    for row in ordered:
         fixture_id = str(row.get('fixtureId') or '')
         if not fixture_id:
             continue
+        if wall_now() >= deadline:
+            break
+        key = (org, fixture_id)
+        if _SUMMARY_FLIGHT.is_inflight(key) and recall(org_id, fixture_id):
+            continue
         try:
             payload = _SUMMARY_FLIGHT.do(
-                (str(org_id), fixture_id),
-                lambda: Communicator.get_fixture_live_summary(org_id, fixture_id),
+                key,
+                lambda fid=fixture_id: Communicator.get_fixture_live_summary(org_id, fid),
             )
         except SynergyAuthError:
             return
@@ -213,19 +238,52 @@ def refresh_summaries(org_id, candidates):
             if 'budget' in text or '429' in text:
                 return
             with _LOCK:
-                _LAST_ATTEMPT[(org, fixture_id)] = wall_now()
+                _LAST_ATTEMPT[key] = wall_now()
             continue
         except Exception as exc:
             from synergy_inbounder.logs import data as log_data
             log_data.debug('live summary unavailable fixture=%s: %s', fixture_id, exc)
             with _LOCK:
-                _LAST_ATTEMPT[(org, fixture_id)] = wall_now()
+                _LAST_ATTEMPT[key] = wall_now()
             continue
+        now = wall_now()
         with _LOCK:
-            _LAST_ATTEMPT[(org, fixture_id)] = wall_now()
+            _LAST_ATTEMPT[key] = now
+            if isinstance(payload, dict) and 'data' in payload:
+                _LAST_OK[key] = now
         label = label_from_summary(payload)
         if label:
             remember(org_id, fixture_id, label)
+
+
+def summary_last_ok_epoch(org_id, fixture_ids, cadence_s=35):
+    """Oldest effective summary timestamp across visible IN_PROGRESS fixtures."""
+    if not org_id or not fixture_ids:
+        return None
+    org = str(org_id)
+    now = wall_now()
+    grace = 2.0 * float(cadence_s)
+    values = []
+    with _LOCK:
+        for raw_fid in fixture_ids:
+            fid = str(raw_fid or '')
+            if not fid:
+                continue
+            key = (org, fid)
+            last_vis = _LAST_VISIBLE.get(key)
+            if last_vis is not None and elapsed_since(last_vis, now=now) > grace:
+                _LAST_OK.pop(key, None)
+                _FIRST_SEEN_LIVE[key] = now
+                _LAST_VISIBLE[key] = now
+                values.append(now)
+                continue
+            stamp = _LAST_OK.get(key)
+            if stamp is None:
+                stamp = _FIRST_SEEN_LIVE.get(key)
+            _LAST_VISIBLE[key] = now
+            if stamp is not None:
+                values.append(stamp)
+    return min(values) if values else None
 
 
 def _summary_clock(payload):

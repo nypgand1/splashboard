@@ -18,8 +18,14 @@ from synergy_inbounder.runtime_cache import (
 
 class Parser:
     @staticmethod
-    def parse_season_game_list_df(org_id, season_id):
-        return get_cached_season_df(org_id, season_id, lambda: Parser._load_season_game_list_df(org_id, season_id))
+    def parse_season_game_list_df(org_id, season_id, allow_stale=False, wait_timeout=None):
+        return get_cached_season_df(
+            org_id,
+            season_id,
+            lambda: Parser._load_season_game_list_df(org_id, season_id),
+            allow_stale=allow_stale,
+            wait_timeout=wait_timeout,
+        )
 
     @staticmethod
     def _load_season_game_list_df(org_id, season_id):
@@ -379,8 +385,13 @@ class Parser:
         return pd.DataFrame(rows)
 
     @staticmethod
-    def parse_id_tables(org_id):
-        return get_cached_id_table(org_id, lambda: Parser._load_id_tables(org_id))
+    def parse_id_tables(org_id, allow_stale=False, wait_timeout=None):
+        return get_cached_id_table(
+            org_id,
+            lambda: Parser._load_id_tables(org_id),
+            allow_stale=allow_stale,
+            wait_timeout=wait_timeout,
+        )
 
     @staticmethod
     def _load_id_tables(org_id):

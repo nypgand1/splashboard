@@ -78,6 +78,7 @@ def report_refresh_state(game_id, organization_id=None):
                 'stats_label': None,
                 'stats_delayed': False,
                 'generation': 0,
+                'fetched_at': None,
             }
         return {
             'label': entry.get('label'),
@@ -85,6 +86,7 @@ def report_refresh_state(game_id, organization_id=None):
             'stats_label': entry.get('stats_label'),
             'stats_delayed': bool(entry.get('stats_delayed')),
             'generation': int(entry.get('generation') or 0),
+            'fetched_at': entry.get('fetched_at'),
         }
 
 

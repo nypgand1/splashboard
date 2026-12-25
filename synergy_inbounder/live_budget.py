@@ -166,6 +166,28 @@ class LiveBudget:
         with self._lock:
             return self._count(org, route, wall_now() if now is None else now)
 
+    def expected_cadence_seconds(self, org, game_id, now=None):
+        with self._lock:
+            moment = wall_now() if now is None else now
+            watched = self._watched(org, moment)
+            base = LIVE_CADENCE_SECONDS * max(1, len(watched))
+            gid = str(game_id) if game_id is not None else ''
+            pbp_map = self._expected_pbp_pages.get(org, {})
+            if (
+                any(pbp_map.get(g, 1) >= 2 or pbp_map.get(str(g), 1) >= 2 for g in watched)
+                or pbp_map.get(game_id, 1) >= 2
+                or pbp_map.get(gid, 1) >= 2
+            ):
+                return base * 2
+            return base
+
+    def cooldown_remaining_seconds(self, org, route=None, now=None):
+        with self._lock:
+            moment = wall_now() if now is None else now
+            target = self._summary_cooldown_until if route == 'summary' else self._cooldown_until
+            until = target.get(org, 0.0)
+            return max(0, int(math.ceil(until - moment)))
+
     def _note_poll(self, org, game_id, now):
         polls = self._polls.setdefault(org, {})
         polls[game_id] = now
