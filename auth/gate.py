@@ -167,6 +167,7 @@ class AuthGate:
                     return
                 await _redirect(send, _login_location(scope))
                 return
+            scope['splashboard_authed'] = True
             await self.app(scope, receive, _nostore(send))
         finally:
             reset(token)

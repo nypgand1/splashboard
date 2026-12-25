@@ -19,6 +19,7 @@ app = Dash(
     external_stylesheets=[],
     external_scripts=[],
     title='Splashboard TFB',
+    update_title=None,
     use_pages=True,
     suppress_callback_exceptions=True,
     backend="fastapi"
@@ -134,6 +135,7 @@ from auth.cookie import COOKIE_NAME
 from auth.gate import AuthGate
 from auth.policy import SESSION_MAX_AGE
 from auth.routes import mount as mount_auth
+from poll_log import PollObservabilityMiddleware
 
 
 def _should_emit_hsts(cfg):
@@ -189,8 +191,9 @@ _auth_config = load_config()
 prepare_storage()
 mount_auth(server)
 # add_middleware inserts at the front. Register inner middlewares first so a
-# request flows SecurityHeaders -> GZip -> Session -> Gate -> Dash.
+# request flows SecurityHeaders -> GZip -> Session -> PollObservability -> Gate -> Dash.
 server.add_middleware(AuthGate)
+server.add_middleware(PollObservabilityMiddleware)
 server.add_middleware(
     SessionMiddleware,
     secret_key=_auth_config.session_secret,
