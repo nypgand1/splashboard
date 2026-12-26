@@ -909,6 +909,7 @@ class HomeScheduleTests(unittest.TestCase):
 
     def test_later_tick_keeps_an_empty_upcoming_view(self):
         filters = home_page.initial_home_filters()
+        filters['loaded'] = True
         filters['show'] = 'upcoming'
         filters['game_type'] = 'PLAYOFF'
         page, stored = self._load_filtered([
@@ -929,6 +930,7 @@ class HomeScheduleTests(unittest.TestCase):
 
     def test_later_tick_does_not_follow_a_new_stage(self):
         filters = home_page.initial_home_filters()
+        filters['loaded'] = True
         filters['show'] = 'upcoming'
         filters['game_type'] = 'REGULAR'
         page, stored = self._load_filtered([
@@ -984,6 +986,7 @@ class HomeScheduleTests(unittest.TestCase):
 
     def test_stored_all_stays_on_a_later_tick(self):
         filters = home_page.initial_home_filters()
+        filters['loaded'] = True
         filters['show'] = 'all'
         filters['game_type'] = 'REGULAR'
         page, stored = self._load_filtered([
@@ -1759,3 +1762,35 @@ class HomeListCallbackTests(unittest.TestCase):
         self.assertNotIn('setInterval', html)
         self.assertIn('{%app_entry%}', html)
         self.assertIn('{%scripts%}', html)
+
+    def test_poll_status_slots_delayed_class_and_update_title_disabled(self):
+        from ui.components import last_update_line
+
+        self.assertIsNone(app.app.config.update_title)
+
+        home_layout = home_page.layout()
+        home_ids = [_node_id(node) for node in home_layout.children]
+        self.assertIn('home-poll-status', home_ids)
+        self.assertIn('home-game-list', home_ids)
+        self.assertLess(home_ids.index('home-poll-status'), home_ids.index('home-game-list'))
+        home_slot = home_layout.children[home_ids.index('home-poll-status')]
+        self.assertIn('poll-status-slot', home_slot.className)
+        self.assertIn('no-print', home_slot.className)
+
+        game_layout = game_page.layout('abc')
+        game_ids = [_node_id(node) for node in game_layout.children]
+        self.assertIn('game-info-banner-wrap', game_ids)
+        self.assertIn('game-poll-status', game_ids)
+        self.assertIn('wrap-pregame', game_ids)
+        self.assertIn('game-tabs-shell', game_ids)
+        self.assertLess(game_ids.index('game-info-banner-wrap'), game_ids.index('game-poll-status'))
+        self.assertLess(game_ids.index('game-poll-status'), game_ids.index('wrap-pregame'))
+        self.assertLess(game_ids.index('game-poll-status'), game_ids.index('game-tabs-shell'))
+        game_slot = game_layout.children[game_ids.index('game-poll-status')]
+        self.assertIn('poll-status-slot', game_slot.className)
+        self.assertIn('no-print', game_slot.className)
+
+        delayed_nodes = last_update_line('Last Update: 2026-10-03 15:00:00+08:00', delayed=True)
+        self.assertIn('poll-server-delayed', delayed_nodes[1].className)
+        home_delayed = home_page._last_update_line('Last Update: 2026-10-03 15:00:00+08:00', delayed=True)
+        self.assertIn('poll-server-delayed', home_delayed.children[1].className)

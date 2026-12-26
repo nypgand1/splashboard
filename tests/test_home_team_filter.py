@@ -185,8 +185,44 @@ class HomeTeamFilterTests(unittest.TestCase):
         self.assertIsNotNone(scope)
         self.assertEqual(data['show'], 'results')
 
+    def test_same_league_or_season_trigger_preserves_loaded_and_filters(self):
+        stored = home_page.initial_home_filters()
+        stored['loaded'] = True
+        stored['show'] = 'all'
+        stored['game_type'] = 'REGULAR'
+        stored['team'] = 'kings'
+
+        data, scope = home_page.apply_home_filters(
+            'all', 'REGULAR', 'PLG', stored['seasons']['PLG'], stored,
+            'home-league', team='all',
+        )
+        self.assertIsNone(scope)
+        self.assertTrue(data['loaded'])
+        self.assertEqual(data['show'], 'all')
+        self.assertEqual(data['game_type'], 'REGULAR')
+        self.assertEqual(data['team'], 'kings')
+
+        data, scope = home_page.apply_home_filters(
+            'all', 'REGULAR', 'PLG', stored['seasons']['PLG'], stored,
+            'home-season', team='all',
+        )
+        self.assertIsNone(scope)
+        self.assertTrue(data['loaded'])
+        self.assertEqual(data['game_type'], 'REGULAR')
+        self.assertEqual(data['team'], 'kings')
+
+        data, scope = home_page.apply_home_filters(
+            'all', 'REGULAR', 'EASL', stored['seasons']['PLG'], stored,
+            'home-league', team='kings',
+        )
+        self.assertIsNotNone(scope)
+        self.assertFalse(data['loaded'])
+        self.assertIsNone(data['game_type'])
+        self.assertEqual(data['team'], 'all')
+
     def test_reload_keeps_a_live_team_and_drops_a_missing_one(self):
         filters = home_page.initial_home_filters()
+        filters['loaded'] = True
         filters['show'] = 'upcoming'
         filters['game_type'] = 'REGULAR'
         filters['team'] = 'kings'

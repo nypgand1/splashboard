@@ -55,14 +55,15 @@
     }
 
     function syncPageNav(pathname) {
-        if (typeof pathname === 'string' && pathname) {
-            currentPath = pathname;
-        } else if (!currentPath) {
-            currentPath = window.location.pathname;
-        }
+        currentPath = normalizeNavPath(pathname);
         applyNavCurrentState(currentPath);
+        var pg = window.dash_clientside && window.dash_clientside.poll_guard;
+        if (pg && typeof pg.onRouteChange === 'function') {
+            pg.onRouteChange(currentPath);
+        }
     }
 
+    window.dash_clientside.page_nav.normalizeNavPath = normalizeNavPath;
     window.dash_clientside.page_nav.sync = syncPageNav;
 
     window.addEventListener('popstate', function () {

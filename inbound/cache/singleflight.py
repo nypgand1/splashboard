@@ -27,6 +27,11 @@ class SingleflightGroup:
         with self._lock:
             self._inflight.clear()
 
+    def is_inflight(self, key):
+        """True while a builder for ``key`` is currently running."""
+        with self._lock:
+            return key in self._inflight
+
     def do(self, key, builder):
         """Run ``builder()`` once per concurrent ``key``."""
         with self._lock:

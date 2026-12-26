@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """Cache Module 1: Organization Catalog & Season Schedule Cache (TTL 2h / 30s).
 
-Uses ``SingleflightGroup`` to coalesce concurrent requests for ``season_df``
+Uses manual singleflight dicts to coalesce concurrent requests for ``season_df``
 and ``id_table``, with stale-on-error fallback (`delayed=True`).
 """
+import concurrent.futures
 from concurrent.futures import Future
 import datetime
 import threading
@@ -26,7 +27,7 @@ def taipei_now_label():
     return 'Last Update: {when}'.format(when=when)
 
 
-def load_meta(cache, inflight, key, ttl, builder, now):
+def load_meta(cache, inflight, key, ttl, builder, now, allow_stale=False, wait_timeout=None):
     from synergy_inbounder.communicator import SynergyAuthError
 
     with _meta_lock:
@@ -38,10 +39,23 @@ def load_meta(cache, inflight, key, ttl, builder, now):
             fut = Future()
             inflight[key] = fut
             is_builder = True
+        elif allow_stale and entry is not None:
+            return entry['value']
         else:
             is_builder = False
     if not is_builder:
-        return fut.result()
+        if wait_timeout is None:
+            return fut.result()
+        try:
+            return fut.result(timeout=wait_timeout)
+        except concurrent.futures.TimeoutError:
+            with _meta_lock:
+                entry = cache.get(key)
+                if entry is not None:
+                    if elapsed_since(entry['fetched_at'], now=wall_now()) >= ttl:
+                        entry['delayed'] = True
+                    return entry['value']
+            raise
     try:
         value = builder()
         with _meta_lock:
@@ -74,7 +88,7 @@ def load_meta(cache, inflight, key, ttl, builder, now):
             inflight.pop(key, None)
 
 
-def get_cached_season_df(org_id, season_id, builder, now_fn=None):
+def get_cached_season_df(org_id, season_id, builder, now_fn=None, allow_stale=False, wait_timeout=None):
     moment = wall_now() if now_fn is None else now_fn()
     return load_meta(
         _season_cache,
@@ -83,10 +97,12 @@ def get_cached_season_df(org_id, season_id, builder, now_fn=None):
         SEASON_LIST_TTL_SECONDS,
         builder,
         moment,
+        allow_stale=allow_stale,
+        wait_timeout=wait_timeout,
     )
 
 
-def get_cached_id_table(org_id, builder, now_fn=None):
+def get_cached_id_table(org_id, builder, now_fn=None, allow_stale=False, wait_timeout=None):
     moment = wall_now() if now_fn is None else now_fn()
     return load_meta(
         _id_table_cache,
@@ -95,6 +111,8 @@ def get_cached_id_table(org_id, builder, now_fn=None):
         ID_TABLE_TTL_SECONDS,
         builder,
         moment,
+        allow_stale=allow_stale,
+        wait_timeout=wait_timeout,
     )
 
 
@@ -107,10 +125,11 @@ def season_refresh_state(org_id, season_id):
     with _meta_lock:
         entry = _season_cache.get((org_id, season_id))
         if not entry:
-            return {'label': None, 'delayed': False}
+            return {'label': None, 'delayed': False, 'fetched_at': None}
         return {
             'label': entry.get('label'),
             'delayed': bool(entry.get('delayed')),
+            'fetched_at': entry.get('fetched_at'),
         }
 
 

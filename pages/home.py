@@ -1,4 +1,6 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import datetime
 import json
 import time
@@ -20,13 +22,21 @@ import dash_mantine_components as dmc
 import pandas as pd
 
 from inbound.cache.catalog_cache import cached_id_table
+from inbound.cache.wall_clock import elapsed_since, wall_now
+from poll_log import set_poll_response_meta
 from synergy_inbounder.communicator import SynergyAuthError
 from synergy_inbounder.http_wave import run_wave
+from synergy_inbounder.live_budget import BUDGET
 from synergy_inbounder.logs import auth as log_auth
 from synergy_inbounder.logs import data as log_data
 from synergy_inbounder.logs import season as log_season
 from synergy_inbounder.logs import unexpected as log_unexpected
-from synergy_inbounder.live_clock import forget_finished, recall, refresh_summaries
+from synergy_inbounder.live_clock import (
+    forget_finished,
+    recall,
+    refresh_summaries,
+    summary_last_ok_epoch,
+)
 from synergy_inbounder.names import TEAM_TBD, display_name
 from synergy_inbounder.runtime_cache import (
     LIVE_CADENCE_SECONDS,
@@ -71,6 +81,7 @@ from ui_kit import (
     filter_control,
     filter_pack,
     join_meta,
+    last_update_line,
     loading_skeleton,
     matchup_line,
     matchup_score_parts,
@@ -99,6 +110,7 @@ TEAM_ALL = 'all'
 TEAM_ALL_LABEL = 'All Teams'
 HOME_LAST_UPDATE_PENDING = 'Last Update: —'
 _TAIPEI = datetime.timezone(datetime.timedelta(hours=8))
+_HOME_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix='home-sync')
 
 
 def initial_home_filters():
@@ -111,6 +123,7 @@ def initial_home_filters():
             LEAGUE_PLG: SYNERGY_SEASON_ID,
             LEAGUE_EASL: EASL_SEASON_ID,
         },
+        'loaded': False,
     }
 
 
@@ -129,6 +142,12 @@ def layout():
         dcc.Store(id='home-scope-store', data=initial_home_scope()),
         dcc.Store(id='home-filter-pack-sync'),
         dcc.Store(id='home-poll-active-sync'),
+        html.Div(
+            id='home-poll-status',
+            className='poll-status-slot no-print',
+            role='status',
+            **{'aria-live': 'polite'},
+        ),
         html.Div(
             id='home-game-list',
             children=loading_skeleton(),
@@ -219,22 +238,29 @@ def apply_home_filters(
             next_team = coerce_team(records, next_team)
             next_type = game_type_for_show(records, next_show, game_type, next_team)
     elif triggered == 'home-league':
-        current = league if league in (LEAGUE_PLG, LEAGUE_EASL) else LEAGUE_PLG
-        next_type = None
-        next_team = TEAM_ALL
-        scope = {'league': current, 'season_id': seasons[current]}
+        next_league = league if league in (LEAGUE_PLG, LEAGUE_EASL) else LEAGUE_PLG
+        if next_league != current:
+            current = next_league
+            next_type = None
+            next_team = TEAM_ALL
+            scope = {'league': current, 'season_id': seasons[current]}
+        else:
+            next_team = _active_team(None, filters)
     elif triggered == 'home-season':
-        if season_id:
+        if season_id and season_id != seasons[current]:
             seasons[current] = season_id
-        next_type = None
-        next_team = TEAM_ALL
-        scope = {'league': current, 'season_id': seasons[current]}
+            next_type = None
+            next_team = TEAM_ALL
+            scope = {'league': current, 'season_id': seasons[current]}
+        else:
+            next_team = _active_team(None, filters)
     data = {
         'show': next_show,
         'game_type': next_type,
         'team': next_team,
         'league': current,
         'seasons': seasons,
+        'loaded': False if scope is not None else bool(filters.get('loaded', False)),
     }
     return data, scope
 
@@ -282,9 +308,41 @@ def should_poll_home(records, now_utc=None):
     return False
 
 
+def _home_poll_meta(rows, show, game_type, league, team, delayed):
+    org = _organization_for_home_league(league)
+    dict_rows = [row for row in (rows or ()) if isinstance(row, dict)]
+    visible_live = [
+        str(row['fixtureId'])
+        for row in filter_schedule_records(
+            candidates_for_team(dict_rows, team), show, game_type,
+        )
+        if str(row.get('status') or '').strip().upper() == 'IN_PROGRESS' and row.get('fixtureId')
+    ]
+    all_live = [
+        str(row['fixtureId'])
+        for row in dict_rows
+        if str(row.get('status') or '').strip().upper() == 'IN_PROGRESS' and row.get('fixtureId')
+    ]
+    has_live = 1 if visible_live else 0
+    cadence_s = LIVE_CADENCE_SECONDS * len(all_live) if has_live else LIVE_CADENCE_SECONDS
+    snap_ts = summary_last_ok_epoch(org, visible_live, cadence_s=cadence_s) if has_live else None
+    snap_age_s = int(elapsed_since(snap_ts, now=wall_now())) if snap_ts is not None else None
+    cooldown_s = BUDGET.cooldown_remaining_seconds(org, 'summary')
+    set_poll_response_meta(
+        route='home',
+        has_live=has_live,
+        snap_age_s=snap_age_s,
+        cadence_s=cadence_s,
+        cooldown_s=cooldown_s,
+        delayed=1 if delayed else 0,
+    )
+
+
 def load_home_game_list(n_intervals=0, scope=None, filters=None):
     t_total = time.monotonic()
-    first = _first_home_load(n_intervals)
+    first = _first_home_load(n_intervals) or (
+        isinstance(filters, dict) and filters.get('loaded') is False
+    )
     triggered = _triggered_id()
     scope_change = triggered == 'home-scope-store'
     show, game_type = _home_filter_values(filters)
@@ -299,6 +357,14 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
         names = id_refresh_state(org)
     except SynergyAuthError:
         log_auth.exception('home game list auth failed')
+        set_poll_response_meta(
+            route='home',
+            has_live=0,
+            snap_age_s=None,
+            cadence_s=LIVE_CADENCE_SECONDS,
+            cooldown_s=0,
+            delayed=0,
+        )
         return render_home_page(
             None,
             show=show,
@@ -310,6 +376,14 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
     except Exception:
         log_unexpected.exception('home game list failed')
         if first or scope_change:
+            set_poll_response_meta(
+                route='home',
+                has_live=0,
+                snap_age_s=None,
+                cadence_s=LIVE_CADENCE_SECONDS,
+                cooldown_s=0,
+                delayed=0,
+            )
             return render_home_page(
                 None,
                 show=show,
@@ -318,6 +392,16 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
                 season_id=season_id,
                 failed=True,
             ), no_update, False
+        set_poll_response_meta(
+            route='home',
+            has_live=0,
+            snap_age_s=None,
+            cadence_s=LIVE_CADENCE_SECONDS,
+            cooldown_s=BUDGET.cooldown_remaining_seconds(
+                _organization_for_home_league(league), 'summary',
+            ),
+            delayed=1,
+        )
         return no_update, no_update, no_update
     df_attrs = getattr(df, 'attrs', None) if df is not None else None
     raw_timings = df_attrs.get('timings') if isinstance(df_attrs, dict) else None
@@ -337,6 +421,7 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
     records = _apply_live_clocks(records, show, game_type, league, team)
     clocks_ms = (time.monotonic() - t_clocks) * 1000.0
     total_ms = (time.monotonic() - t_total) * 1000.0
+    _home_poll_meta(records, show, game_type, league, team, delayed)
     log_season.info(
         'home load league=%s season=%s season_ms=%.0f id_table_ms=%.0f clocks_ms=%.0f total_ms=%.0f rows=%d',
         league,
@@ -357,6 +442,7 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
             season_id=season_id,
             stamp=stamp,
             delayed=delayed,
+            poll_active=not poll_disabled,
         )
         return page, home_filters_after_default(
             filters, league, season_id, show, game_type,
@@ -370,6 +456,7 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
         season_id=season_id,
         stamp=stamp,
         delayed=delayed,
+        poll_active=not poll_disabled,
     )
     stored_team = _active_team(None, filters)
     if team != stored_team and isinstance(filters, dict):
@@ -391,8 +478,10 @@ def load_home_game_list(n_intervals=0, scope=None, filters=None):
     prevent_initial_call='initial_duplicate',
 )
 async def serve_home_game_list(n_intervals=0, scope=None, filters=None):
-    return await asyncio.to_thread(
-        load_home_game_list, n_intervals, scope, filters,
+    loop = asyncio.get_running_loop()
+    ctx_copy = contextvars.copy_context()
+    return await loop.run_in_executor(
+        _HOME_EXECUTOR, ctx_copy.run, load_home_game_list, n_intervals, scope, filters,
     )
 
 
@@ -410,12 +499,20 @@ async def serve_home_game_list(n_intervals=0, scope=None, filters=None):
     prevent_initial_call=True,
 )
 def remember_home_filters(show, game_type, league, season_id, team, filters, records):
+    triggered = ctx.triggered_id
     data, scope = apply_home_filters(
-        show, game_type, league, season_id, filters, ctx.triggered_id, records, team=team,
+        show, game_type, league, season_id, filters, triggered, records, team=team,
     )
     type_out = no_update
     if scope is None and data.get('game_type') != game_type:
         type_out = data.get('game_type')
+    if (
+        scope is None
+        and isinstance(filters, dict)
+        and data == filters
+        and type_out is no_update
+    ):
+        return no_update, no_update, no_update
     if scope is None:
         return data, no_update, type_out
     return data, scope, no_update
@@ -427,10 +524,19 @@ def remember_home_filters(show, game_type, league, season_id, team, filters, rec
     Input('home-show', 'value'),
     Input('home-game-type', 'value'),
     Input('home-team', 'value'),
+    State('home-scope-store', 'data'),
     prevent_initial_call=True,
 )
-def update_home_view(records, show, game_type, team=None):
+def update_home_view(records, show, game_type, team=None, scope=None):
     if isinstance(records, dict) and records.get('_ui') == 'error':
+        set_poll_response_meta(
+            route='home',
+            has_live=0,
+            snap_age_s=None,
+            cadence_s=LIVE_CADENCE_SECONDS,
+            cooldown_s=0,
+            delayed=0,
+        )
         return error_alert(ERROR_HOME)
     rows = list(records or [])
     team = _active_team(team, None)
@@ -440,21 +546,31 @@ def update_home_view(records, show, game_type, team=None):
             team = coerce_team(rows, team)
         game_type = game_type_for_show(rows, show, game_type, team)
     head = rows[0] if rows else None
-    league = head.get('league') if isinstance(head, dict) and head.get('league') else LEAGUE_PLG
+    if isinstance(scope, dict) and scope.get('league'):
+        league, season_id = _scope_values(scope, None)
+    else:
+        league = head.get('league') if isinstance(head, dict) and head.get('league') else LEAGUE_PLG
+        season_id = default_season_id(league)
+    org = _organization_for_home_league(league)
     if triggered in ('home-team', 'home-game-type', 'home-show') and rows:
         try:
             from synergy_inbounder.runtime_cache import prefetch_latest_games
             prefetch_latest_games(
                 rows,
                 max_games=2,
-                organization_id=_organization_for_home_league(league),
+                organization_id=org,
                 team=team,
                 game_type=game_type,
                 league=league,
             )
         except Exception:
             log_unexpected.exception('home adaptive prefetch failed')
-    rows = _apply_live_clocks(rows, show, game_type, league, team)
+    rows = _apply_live_clocks(rows, show, game_type, league, team, refresh=False)
+    delayed = bool(
+        season_refresh_state(org, season_id).get('delayed')
+        or id_refresh_state(org).get('delayed')
+    )
+    _home_poll_meta(rows, show, game_type, league, team, delayed)
     return render_schedule_list(rows, show, game_type, team)
 
 
@@ -484,15 +600,17 @@ clientside_callback(
 
 clientside_callback(
     """
-    function(disabled) {
+    function(children) {
+        var props = children && children.props;
+        var val = props && props['data-home-poll-active'];
         if (document.body) {
-            document.body.setAttribute('data-home-poll-active', disabled ? '0' : '1');
+            document.body.setAttribute('data-home-poll-active', val === '0' ? '0' : '1');
         }
         return window.dash_clientside.no_update;
     }
     """,
     Output('home-poll-active-sync', 'data'),
-    Input('home-interval', 'disabled'),
+    Input('home-game-list', 'children'),
 )
 
 
@@ -575,7 +693,7 @@ def _row_meta_time(record):
     return format_row_time(start)
 
 
-def _apply_live_clocks(records, show, game_type, league, team=None):
+def _apply_live_clocks(records, show, game_type, league, team=None, refresh=True):
     rows = list(records or [])
     dict_rows = [row for row in rows if isinstance(row, dict)]
     org = _organization_for_home_league(league)
@@ -586,7 +704,8 @@ def _apply_live_clocks(records, show, game_type, league, team=None):
         )
         if str(row.get('status') or '').strip() == 'IN_PROGRESS' and row.get('fixtureId')
     ])
-    refresh_summaries(org, visible)
+    if refresh:
+        refresh_summaries(org, visible)
     for row in dict_rows:
         if str(row.get('status') or '').strip() != 'IN_PROGRESS':
             row.pop('liveClock', None)
@@ -842,6 +961,7 @@ def home_filters_after_default(filters, league, season_id, show, game_type):
         'team': TEAM_ALL,
         'league': league,
         'seasons': seasons,
+        'loaded': True,
     }
 
 
@@ -884,23 +1004,8 @@ def _last_update_stamp():
 
 
 def _last_update_line(text, delayed=False):
-    children = [
-        dmc.Text(
-            text,
-            size='sm',
-            c='dimmed',
-            mb=0 if delayed else 8,
-            className='no-print',
-        ),
-    ]
-    if delayed:
-        children.append(dmc.Text(
-            REFRESH_DELAYED,
-            size='sm',
-            c='dimmed',
-            mb=8,
-            className='no-print',
-        ))
+    node = last_update_line(text, delayed=delayed)
+    children = node if isinstance(node, list) else [node]
     return html.Div(children, id='home-last-update')
 
 
@@ -1009,6 +1114,7 @@ def render_home_page(
     failed=False,
     stamp=None,
     delayed=False,
+    poll_active=None,
 ):
     if league not in (LEAGUE_PLG, LEAGUE_EASL):
         league = LEAGUE_PLG
@@ -1062,6 +1168,10 @@ def render_home_page(
             stamp = _last_update_stamp()
         store_data = rows
         list_body = render_schedule_list(rows, show, game_type, selected_team)
+    active = (
+        True if failed
+        else (should_poll_home(rows) if poll_active is None else bool(poll_active))
+    )
     return dmc.Stack(
         [
             dcc.Store(id='home-schedule-store', data=store_data),
@@ -1109,6 +1219,7 @@ def render_home_page(
             ),
         ],
         gap=0,
+        **{'data-home-poll-active': '1' if active else '0'},
     )
 
 
@@ -1155,13 +1266,15 @@ def df_data(prefetch=True, league=LEAGUE_PLG, season_id=None):
 
     def _fetch_season():
         t0 = time.monotonic()
-        res = Parser.parse_season_game_list_df(org, resolved_season)
+        res = Parser.parse_season_game_list_df(
+            org, resolved_season, allow_stale=True, wait_timeout=25.0,
+        )
         timings['season_ms'] = (time.monotonic() - t0) * 1000.0
         return res
 
     def _fetch_ids():
         t0 = time.monotonic()
-        res = Parser.parse_id_tables(org)
+        res = Parser.parse_id_tables(org, allow_stale=True, wait_timeout=25.0)
         timings['id_table_ms'] = (time.monotonic() - t0) * 1000.0
         return res
 
